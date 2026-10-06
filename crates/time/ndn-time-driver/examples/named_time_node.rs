@@ -7,12 +7,9 @@
 //! Args: `<node_id> <chip> [channel] [secs] [pid_hex]`
 //!   chip = `8733` (RTL8731BU/8733BU, the *radiating* transmitter) or `8812` (RTL8812EU/8822E).
 //!   pid_hex pins a specific 8812-class dongle when several are attached (e.g. `a81a`).
-use ndn_frame_io::{FrameFormat, FrameIo};
-use ndn_radio_drivers::bringup::{PowerRequest, ProofRequirement, Role};
-use ndn_radio_drivers::{
-    FreqAction, FreqDiscipline, LibUsbRtl88xxBackend, PowerTracker, Rtl8733buBackend,
-    Rtl8812auBackend,
-};
+use ndn_frame_io::FrameIo;
+use ndn_radio_drivers::bringup::{ProofRequirement, Role};
+use ndn_radio_drivers::{FreqAction, FreqDiscipline, PowerTracker, Rtl8733buBackend};
 use ndn_time::{ClockCapability, KeyId, TimePolicy};
 use ndn_time_driver::ClockSteer;
 use ndn_time_driver::wifi::FrameIoTransport;
@@ -110,46 +107,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             r
         } else if chip == "8812au" {
-            // RTL8812AU — full-IQK great TX/RX. Route it through RawNdn framing (its default is
-            // NAN/Raw80211) + legacy 6M inject, so it interops with the 8733b/8812EU beacons.
-            let r = Arc::new(
-                Rtl8812auBackend::open()?.with_format(FrameFormat::RawNdn { ethertype: 0x8624 }),
-            );
-            // ★ M8: `bring_up_monitor` is deleted. The role and the power regime are named at
-            // the call site; `PowerRequest::ceiling()` is byte-identical to what the wrapper passed.
-            r.bring_up_planned(
-                ch,
-                Role::TransmitAndReceive,
-                PowerRequest::ceiling(),
-                None,
-                ProofRequirement::BestAvailable,
+            // The one door: `open_radio` claims the RTL8812AU (selected by
+            // `NDN_USB_ADDR`/`NDN_USB_INDEX`), runs `PLAN_8812AU_MONITOR` and starts the RX pump.
+            // RawNdn framing + `TxIntent::ROBUST` beacons at legacy 6 Mb/s interoperate with the
+            // 8733b/8812EU nodes.
+            let mut req = ndn_radio_drivers::BringUpRequest::from_env(ch);
+            req.pump = ndn_radio_drivers::bringup::PumpPolicy::Start(4);
+            let opened = ndn_radio_drivers::open_radio(
+                ndn_radio_drivers::RTL8812AU_PID,
+                &ndn_radio_drivers::DeviceSelect::from_env(),
+                &req,
             )?;
-            r.spawn_rx_pump(4);
+            println!("{}", opened.report.render());
             println!("named-time node {id} up: 8812AU ch{ch} (RawNdn, legacy 6M), RX pump depth 4");
-            r
+            opened.io
         } else {
-            // ★ M8: `open_monitor*` are deleted. Claim, then run the ONE plan (`PLAN_A81A`);
-            // `open_pid_select` honours `NDN_USB_ADDR`/`NDN_USB_INDEX`, which `open_monitor` did
-            // not, and the report is kept rather than discarded.
-            let r = Arc::new(match pid {
-                Some(p) => LibUsbRtl88xxBackend::open_pid(p)?,
-                None => LibUsbRtl88xxBackend::open()?,
-            });
-            let (report, _guards) = r.bring_up_planned(
-                ch,
-                Role::TransmitAndReceive,
-                ndn_radio_drivers::a81a_env_deviation(),
-                ProofRequirement::BestAvailable,
+            // The one door: `open_radio` claims the 8812EU (`pid_hex`, default a81a, selected by
+            // `NDN_USB_ADDR`/`NDN_USB_INDEX`), runs `PLAN_A81A` and starts the RX pump. Beacons go
+            // out as `TxIntent::ROBUST`, which this part sends at legacy 6 Mb/s, so a legacy-only
+            // receiver (the 8733b, no HT/VHT demod) decodes them.
+            let mut req = ndn_radio_drivers::BringUpRequest::from_env(ch);
+            req.pump = ndn_radio_drivers::bringup::PumpPolicy::Start(4);
+            let opened = ndn_radio_drivers::open_radio(
+                pid.unwrap_or(0xa81a),
+                &ndn_radio_drivers::DeviceSelect::from_env(),
+                &req,
             )?;
-            println!("{}", report.render());
-            // Beacon at robust legacy 6 Mbps (0x04), like real 802.11 beacons — so a legacy-only
-            // receiver (the 8733b, no HT/VHT demod) can decode us. Default HT/VHT would be deaf to it.
-            r.set_fixed_desc_rate(Some(0x04));
-            r.spawn_rx_pump(4);
+            println!("{}", opened.report.render());
             println!(
-                "named-time node {id} up: 8812-class ch{ch} (legacy 6M beacons), RX pump depth 4"
+                "named-time node {id} up: 8812EU ch{ch} (legacy 6M beacons), RX pump depth 4"
             );
-            r
+            opened.io
         };
 
         let clock = Arc::new(PrintClock(Mutex::new(None)));

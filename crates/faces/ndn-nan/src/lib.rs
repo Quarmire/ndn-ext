@@ -106,7 +106,7 @@ impl<K: RadioKnobs + 'static> RadioChannel for KnobsChannel<K> {
 /// port — without `ndn-nan` depending on any particular driver.
 ///
 /// ```ignore
-/// let radio = Arc::new(Rtl8812auBackend::open()?);
+/// let radio: Arc<R> = /* a concrete radio that is both FrameIo and RadioKnobs */;
 /// let nan = ndn_nan::spawn(radio.clone(), cfg, Some(knobs_channel(radio)));
 /// ```
 pub fn knobs_channel<K: RadioKnobs + 'static>(knobs: Arc<K>) -> Arc<dyn RadioChannel> {
