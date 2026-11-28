@@ -17,6 +17,14 @@
 //!   slot_stride = 4 (length prefix) + slot_size (payload area)
 //! ```
 //!
+//! A face made with **channel lanes** ([`SpscFace::create_anon_channel_with`]) has two more ring
+//! pairs of its own, each in a region of its own (its own memfd and wake pipes, the same layout
+//! as above): the stream lane and the datagram lane, handed over with the NDN rings' descriptors
+//! (nine in all, [`CHANNEL_FDS`]). Word 16 of cache line 0 of the main region is the app's
+//! `channel_open` flag (an engine without lanes leaves it zero). The app's datagram frames ride
+//! the NDN a2e ring; every other channel frame is on a lane, as a record toward the app (marker,
+//! ingress face id, frame; [`CHANNEL_RECORD_HEAD`]) and as the frame itself toward the engine.
+//!
 //! Wakeup protocol: producer loads `parked` with `SeqCst` after the ring
 //! push; consumer stores `parked` with `SeqCst` before its second ring
 //! check. The total order prevents the producer from missing a sleeping

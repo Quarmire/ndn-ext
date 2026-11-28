@@ -5,6 +5,12 @@
 //! `ShmFace` is the engine side (register with `ForwarderEngine::add_face`);
 //! `ShmHandle` is the application side.
 //!
+//! **Channel lanes.** An anonymous face made with [`spsc::SpscFace::create_anon_channel`]
+//! also carries channel frames (channel.md §14.14), on two ring pairs of their own beside the
+//! NDN rings (a stream lane and a datagram lane), once the app has opened them
+//! ([`spsc::SpscHandle::open_channel`]): the one plane carries a node's packets and frames,
+//! a full stream lane holds only the stream, and no NDN packet waits behind a channel frame.
+//!
 //! ```no_run
 //! # use ndn_face_shm::{ShmFace, ShmHandle};
 //! # use ndn_transport::FaceId;
