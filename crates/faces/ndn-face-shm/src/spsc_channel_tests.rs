@@ -385,10 +385,7 @@ async fn side_room_for_a_frame_reads_what_forward_side_checks() {
         assert!(face.side_room_for(&fits, class), "an empty lane has room");
     }
     for _ in 0..DATAGRAM_LANE_CAPACITY {
-        assert_eq!(
-            face.forward_side(fits.clone(), SideClass::Datagram),
-            Ok(())
-        );
+        assert_eq!(face.forward_side(fits.clone(), SideClass::Datagram), Ok(()));
     }
     assert!(!face.side_room_for(&fits, SideClass::Datagram));
     assert!(
@@ -472,11 +469,8 @@ async fn concurrent_producers_never_tear_or_lose_a_frame_on_a_lane() {
             for seq in 0..EACH {
                 let frame = tagged(p, seq);
                 loop {
-                    match face.forward_side_from(
-                        frame.clone(),
-                        SideClass::Stream,
-                        FaceId(p as u64),
-                    ) {
+                    match face.forward_side_from(frame.clone(), SideClass::Stream, FaceId(p as u64))
+                    {
                         Ok(()) => break,
                         Err(SideRefused::Full) if !stop.load(Ordering::Relaxed) => {
                             std::thread::yield_now()

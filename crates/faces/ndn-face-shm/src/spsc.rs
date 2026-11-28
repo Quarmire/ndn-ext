@@ -3455,7 +3455,17 @@ impl SpscHandle {
     /// descriptors of [`SpscFace::create_anon_channel_with`], in that order. The lanes' geometry
     /// is read from their own headers, as the NDN rings' is.
     pub fn from_channel_fds(fds: [OwnedFd; CHANNEL_FDS]) -> Result<Self, ShmError> {
-        let [region, a2e_w, e2a_r, s_region, s_a2e_w, s_e2a_r, d_region, d_a2e_w, d_e2a_r] = fds;
+        let [
+            region,
+            a2e_w,
+            e2a_r,
+            s_region,
+            s_a2e_w,
+            s_e2a_r,
+            d_region,
+            d_a2e_w,
+            d_e2a_r,
+        ] = fds;
         let mut handle = Self::from_fds(region, a2e_w, e2a_r)?;
         let stream = Self::from_fds(s_region, s_a2e_w, s_e2a_r)?;
         let datagram = Self::from_fds(d_region, d_a2e_w, d_e2a_r)?;
