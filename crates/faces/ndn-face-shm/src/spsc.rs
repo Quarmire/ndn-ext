@@ -2984,6 +2984,12 @@ pub struct SpscHandle {
     /// Set when the engine side wrote a cursor out of range: the handle reads nothing
     /// more (see [`RingCorrupt`]).
     corrupt: std::sync::OnceLock<String>,
+    /// Held for the length of one push into the a2e ring. The ring has one producer in law,
+    /// but the connection's sender (`send_bytes`, `send_with`, `send_batch`) and the node's
+    /// channel hub (`try_send_datagram`, which rides this ring) push on this handle from
+    /// their own tasks, so a push is exclusive. A push copies at most one slot under it and
+    /// never waits.
+    tx: std::sync::Mutex<()>,
     /// The app's end of the face's channel lanes, if the engine made the face with them.
     lanes: Option<Box<HandleLanes>>,
 }
@@ -3063,6 +3069,7 @@ impl SpscHandle {
             a2e_tx,
             cancel: tokio_util::sync::CancellationToken::new(),
             corrupt: std::sync::OnceLock::new(),
+            tx: std::sync::Mutex::new(()),
             lanes: None,
         })
     }
@@ -3134,6 +3141,7 @@ impl SpscHandle {
             a2e_tx: a2e_write,
             cancel: tokio_util::sync::CancellationToken::new(),
             corrupt: std::sync::OnceLock::new(),
+            tx: std::sync::Mutex::new(()),
             lanes: None,
         })
     }
@@ -3149,6 +3157,7 @@ impl SpscHandle {
     }
 
     fn try_push_a2e(&self, data: &[u8]) -> bool {
+        let _push = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             ring_push(
                 self.shm.as_ptr(),
@@ -3198,6 +3207,7 @@ impl SpscHandle {
     }
 
     fn try_push_batch_a2e(&self, pkts: &[&[u8]]) -> usize {
+        let _push = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             ring_push_batch(
                 self.shm.as_ptr(),
@@ -3382,21 +3392,26 @@ impl SpscHandle {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut f = Some(f);
         loop {
-            if self.a2e_has_space() {
-                let committed = unsafe {
-                    ring_reserve_commit(
-                        self.shm.as_ptr(),
-                        self.a2e_off,
-                        OFF_A2E_TAIL,
-                        OFF_A2E_HEAD,
-                        self.capacity,
-                        self.slot_size,
-                        len,
-                        f.take().unwrap(),
-                    )
-                };
-                debug_assert!(committed);
-                break;
+            {
+                let _push = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+                if self.a2e_has_space() {
+                    // The lock makes this the only producer: space can't vanish,
+                    // so the commit succeeds.
+                    let committed = unsafe {
+                        ring_reserve_commit(
+                            self.shm.as_ptr(),
+                            self.a2e_off,
+                            OFF_A2E_TAIL,
+                            OFF_A2E_HEAD,
+                            self.capacity,
+                            self.slot_size,
+                            len,
+                            f.take().unwrap(),
+                        )
+                    };
+                    debug_assert!(committed);
+                    break;
+                }
             }
             if self.cancel.is_cancelled() {
                 return Err(ShmError::Closed);

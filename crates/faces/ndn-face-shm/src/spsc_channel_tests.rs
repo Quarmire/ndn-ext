@@ -515,6 +515,100 @@ async fn concurrent_producers_never_tear_or_lose_a_frame_on_a_lane() {
     );
 }
 
+/// The app's NDN ring (a2e) has one producer in law and, on a handle, several in fact: the
+/// connection's sender pushes NDN packets (`send_bytes`) while the node's channel hub, on
+/// its own thread, sends datagram frames that ride the same ring (`try_send_datagram`). Two
+/// pushes that load the write cursor together both store `tail + 1`, and a later push rewinds
+/// the cursor behind the read cursor the forwarder's reader has already advanced: the reader
+/// sees more "unread" slots than the ring holds, closes the face as corrupted, and the
+/// device's node loses the forwarder for good (the e2e `stolen` scenario failed that way in
+/// about half its runs). Four threads send datagram frames and four send NDN packets at
+/// once; the face reads every one of them once, whole, in each producer's order, and never
+/// closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_handle_senders_never_corrupt_the_apps_ring() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    const PRODUCERS: usize = 8;
+    const EACH: u32 = 2_000;
+    let (face, handle) = channel_pair(102, 16, 64);
+    assert!(handle.open_channel());
+    let handle = Arc::new(handle);
+    let tagged = |p: usize, seq: u32| {
+        let mut v = vec![p as u8; 48];
+        v[0] = if p.is_multiple_of(2) {
+            ndn_transport::SIDE_MARKER
+        } else {
+            0x06
+        };
+        v[1..5].copy_from_slice(&seq.to_be_bytes());
+        Bytes::from(v)
+    };
+    struct Stop(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _stop_on_exit = Stop(Arc::clone(&stop));
+    let rt = tokio::runtime::Handle::current();
+    let mut pushers = Vec::new();
+    for p in 0..PRODUCERS {
+        let (handle, stop, rt) = (Arc::clone(&handle), Arc::clone(&stop), rt.clone());
+        pushers.push(tokio::task::spawn_blocking(move || {
+            for seq in 0..EACH {
+                let frame = tagged(p, seq);
+                if !p.is_multiple_of(2) {
+                    if rt.block_on(handle.send_bytes(frame)).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                loop {
+                    match handle.try_send_datagram(&frame) {
+                        Ok(()) => break,
+                        Err(SideRefused::Full) if !stop.load(Ordering::Relaxed) => {
+                            std::thread::yield_now()
+                        }
+                        Err(_) => return,
+                    }
+                }
+            }
+        }));
+    }
+    let mut next = [0u32; PRODUCERS];
+    let mut seen = 0u32;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while seen < PRODUCERS as u32 * EACH {
+        assert_eq!(
+            face.closed_reason(),
+            None,
+            "the face closed on its app's ring after {seen} frames"
+        );
+        assert!(Instant::now() < deadline, "only {seen} frames arrived");
+        let Some(got) = face.try_recv() else {
+            tokio::task::yield_now().await;
+            continue;
+        };
+        assert_eq!(got.len(), 48, "a frame is whole");
+        let p = got[5] as usize;
+        assert!(
+            p < PRODUCERS && got[5..].iter().all(|b| *b == p as u8),
+            "a frame is one producer's, not two interleaved"
+        );
+        let seq = u32::from_be_bytes(got[1..5].try_into().unwrap());
+        assert_eq!(seq, next[p], "producer {p}'s frames arrive in its order");
+        next[p] += 1;
+        seen += 1;
+    }
+    for pusher in pushers {
+        pusher.await.unwrap();
+    }
+    assert_eq!(face.try_recv(), None, "no frame twice");
+    assert_eq!(face.closed_reason(), None);
+}
+
 /// A record that is none: on the datagram lane it is dropped and counted and the next frame
 /// is read; on the stream lane, which cannot skip a frame and keep its order, it closes the
 /// lane with a reason.
