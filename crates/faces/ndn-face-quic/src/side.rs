@@ -42,7 +42,7 @@ use quinn::{SendDatagramError, VarInt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, trace};
 
-use ndn_transport::{FaceId, SIDE_MARKER, SideClass, SideRefused};
+use ndn_transport::{FaceId, FramePool, PoolBuf, SIDE_MARKER, SWEEP_EVERY, SideClass, SideRefused};
 
 use crate::link::DATAGRAM_FLOOR;
 use crate::message::{CHANNEL_CAPS_V1, CloseReason};
@@ -127,6 +127,13 @@ const INBOX_BYTES: usize = 4 * 1024 * 1024;
 // The permit for a record is taken at its length prefix, and `acquire_many_owned` of more than the
 // whole budget would wait for ever.
 const _: () = assert!(STREAM_FRAME_MAX <= INBOX_BYTES);
+
+/// Octets of idle record buffers one link keeps for the next record to be read into
+/// ([`FramePool`]): two inboxes' worth, apart from the records in flight. A pooled buffer may
+/// be up to twice (and 64 octets over) the record it is read into, so the [`INBOX_BYTES`] the
+/// reader may hold can pin up to twice that in buffers, and no more than this when idle. A
+/// record past the bound is freed, as it was before there was a pool.
+const RECORD_POOL_BYTES: usize = 2 * INBOX_BYTES;
 
 /// Octets one write of the stream writer task takes from its queue (frames are
 /// not split, so a write may pass this by one frame).
@@ -228,6 +235,15 @@ pub struct SideStats {
     /// The most octets that waited in the connection's datagram send buffer
     /// when a channel datagram was handed to it.
     pub queued_peak: u64,
+    /// Stream records of 32 KiB or more the reader took a buffer for, and of those the ones it
+    /// read into a buffer an earlier record freed (no allocation). A busy stream reuses nearly
+    /// all: each fresh buffer is memory the allocator may give back and the next record fault
+    /// in again.
+    pub record_buffers: u64,
+    pub record_buffers_reused: u64,
+    /// Octets of idle record buffers the link holds now (at most [`RECORD_POOL_BYTES`]; empty
+    /// within two seconds of no record being read).
+    pub record_idle_bytes: u64,
 }
 
 impl SideStats {
@@ -267,6 +283,9 @@ impl std::ops::AddAssign for SideStats {
         self.sink_full += other.sink_full;
         self.refused += other.refused;
         self.queued_peak = self.queued_peak.max(other.queued_peak);
+        self.record_buffers += other.record_buffers;
+        self.record_buffers_reused += other.record_buffers_reused;
+        self.record_idle_bytes += other.record_idle_bytes;
     }
 }
 
@@ -330,6 +349,7 @@ impl Counters {
             sink_full: get(&self.sink_full),
             refused: get(&self.refused),
             queued_peak: get(&self.queued_peak),
+            ..SideStats::default()
         }
     }
 }
@@ -394,6 +414,13 @@ pub(crate) struct SideCarrier {
     /// Where the stream reader puts frames; taken by [`Self::spawn`].
     inbox: Mutex<Option<mpsc::Sender<Inbound>>>,
     inbox_budget: Arc<Semaphore>,
+    /// The buffers the stream reader reads records into: a record is up to a megabyte, a busy
+    /// stream reads one every few microseconds, and a buffer freed after each would be given
+    /// back to the kernel by the allocator and faulted in again by the next. A record's buffer
+    /// returns here when the last handle of its frame is dropped, wherever that is (the heap
+    /// keeps the frame for its checkpoint). Bounded by [`RECORD_POOL_BYTES`], emptied by
+    /// [`side_pool_sweeper`] when no record is read.
+    record_pool: FramePool,
     /// What this side said when it closed the link, shared with the handle.
     local_close: Arc<OnceLock<(CloseReason, String)>>,
 }
@@ -432,6 +459,7 @@ impl SideCarrier {
             stream_rx: tokio::sync::Mutex::new(rx),
             inbox: Mutex::new(Some(tx)),
             inbox_budget: Arc::new(Semaphore::new(INBOX_BYTES)),
+            record_pool: FramePool::new(RECORD_POOL_BYTES),
             local_close,
         })
     }
@@ -454,7 +482,13 @@ impl SideCarrier {
     }
 
     pub(crate) fn stats(&self) -> SideStats {
-        self.counters.snapshot()
+        let pool = self.record_pool.stats();
+        SideStats {
+            record_buffers: pool.taken,
+            record_buffers_reused: pool.reused,
+            record_idle_bytes: pool.idle_bytes as u64,
+            ..self.counters.snapshot()
+        }
     }
 
     /// Change [`STREAM_STALL`] for this link (at least a millisecond).
@@ -480,6 +514,7 @@ impl SideCarrier {
             .set_max_concurrent_uni_streams(VarInt::from_u32(1));
         tokio::spawn(side_stream(Arc::clone(self), face, inbox));
         tokio::spawn(side_writer(Arc::clone(self)));
+        tokio::spawn(side_pool_sweeper(Arc::clone(self)));
     }
 
     pub(crate) fn limits(&self) -> SideLimits {
@@ -1026,6 +1061,21 @@ async fn side_writer(side: Arc<SideCarrier>) {
     }
 }
 
+/// Empty the link's record pool of what no record has used, for the life of the link: a
+/// timer of its own, not the reader's, since the buffers of the last frames come back after
+/// the reader has stopped (the peer finished its stream, the link stopped carrying, the
+/// reader is held up handing a frame on) and nothing else would free them.
+async fn side_pool_sweeper(side: Arc<SideCarrier>) {
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(SWEEP_EVERY) => {
+                side.record_pool.sweep();
+            }
+            _ = side.connection.closed() => return,
+        }
+    }
+}
+
 /// Accept the peer's one stream and read its records into the face's inbound
 /// queue, for the life of the link. A record over the limit closes the link
 /// (the peer sent more than this side granted); a malformed one stops the
@@ -1044,10 +1094,10 @@ async fn side_stream(side: Arc<SideCarrier>, face: FaceId, inbox: mpsc::Sender<I
     // The record's length prefix, as far as it has been read.
     let mut head = [0u8; 4];
     let mut head_len = 0usize;
-    // The record being read: the buffer its octets go into (allocated once, at its length, and
-    // handed on as the frame: a frame the reader has not taken yet pins its own octets and not
-    // a buffer they were read into, and no octet is copied twice), its length and its permit.
-    let mut record: Option<(BytesMut, usize, OwnedSemaphorePermit)> = None;
+    // The record being read: the buffer its octets go into (from the pool, at least its length;
+    // only the octets read are ever exposed, so a recycled buffer's old contents are never seen,
+    // and handed on as the frame: no octet is copied twice), its length and its permit.
+    let mut record: Option<(PoolBuf, usize, OwnedSemaphorePermit)> = None;
     // What is left of the last chunk the stream gave: a slice of quinn's own buffer, not a copy.
     let mut chunk = Bytes::new();
     loop {
@@ -1089,7 +1139,7 @@ async fn side_stream(side: Arc<SideCarrier>, face: FaceId, inbox: mpsc::Sender<I
                     },
                     _ = side.connection.closed() => return,
                 };
-                record = Some((BytesMut::with_capacity(len), len, permit));
+                record = Some((side.record_pool.take(len), len, permit));
                 continue;
             };
             let take = (*len - buf.len()).min(chunk.len());
