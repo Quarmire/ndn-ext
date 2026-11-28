@@ -73,6 +73,90 @@ const OFF_A2E_PARKED: usize = 320;
 const OFF_E2A_PARKED: usize = 384;
 const HEADER_SIZE: usize = 448;
 
+/// Where an app says it reads **channel frames**: one word of the first cache line of the main
+/// region, after the magic, the capacity and the slot size. An engine that predates the channel
+/// lanes leaves it zero and never reads it; a client that predates them never writes it, so the
+/// engine of this build carries no channel frame to it (the lanes are for an app that opted in,
+/// as the unix socket's hello is).
+const OFF_CHANNEL_OPEN: usize = 16;
+
+/// The octets a channel record carries before the frame, on a lane toward the app: the marker
+/// (`0x00`, so a record is never mistaken for an NDN packet) and the id of the face the frame
+/// arrived over at the forwarder (8 octets, big-endian; `u64::MAX` when none), as the unix
+/// socket's side record carries it (channel.md §14.9).
+pub const CHANNEL_RECORD_HEAD: usize = 9;
+
+/// Slots of the **datagram lane** (toward the app), and the slot size: a frame is at most
+/// `DATAGRAM_LANE_SLOT - CHANNEL_RECORD_HEAD` octets, 8,951, which holds the 1,200-octet
+/// datagram frames a node sends to a forwarder it cannot see the sinks of (channel.md §14.10).
+/// The lane holds at most 512 frames (4.4 MiB of address space, and the octets of the frames it
+/// holds in memory); past it the forwarder drops a datagram frame for this face and counts it.
+pub const DATAGRAM_LANE_CAPACITY: u32 = 512;
+/// See [`DATAGRAM_LANE_CAPACITY`].
+pub const DATAGRAM_LANE_SLOT: u32 = DEFAULT_SLOT_SIZE;
+
+/// Slots of the **stream lane** (each direction) and its slot size: a stream frame is at most
+/// 128 KiB, so a message of 64 KiB is one frame, and the lane holds at most
+/// `STREAM_LANE_CAPACITY` of them, 4 MiB, the bound of a QUIC link's stream inbox
+/// (channel.md §14.4).
+pub const STREAM_LANE_CAPACITY: u32 = 32;
+/// See [`STREAM_LANE_CAPACITY`].
+pub const STREAM_LANE_SLOT: u32 = (128 * 1024 + CHANNEL_RECORD_HEAD) as u32;
+
+/// Descriptors handed over for a face made with channel lanes ([`SpscFace::create_anon_channel_with`]):
+/// the three of the NDN ring pair, the three of the stream lane's, the three of the datagram
+/// lane's, in that order.
+pub const CHANNEL_FDS: usize = 9;
+
+/// The head of the record that carries a frame from `ingress` on a lane toward the app.
+fn channel_record_head(ingress: FaceId) -> [u8; CHANNEL_RECORD_HEAD] {
+    let mut head = [0u8; CHANNEL_RECORD_HEAD];
+    head[1..].copy_from_slice(&ingress.0.to_be_bytes());
+    head
+}
+
+/// The frame a channel record carries, and the id of the face it arrived over at the forwarder;
+/// `None` for a record that is not one (shorter than its head, or without the marker at its
+/// start and at the start of its frame).
+pub fn parse_channel_record(record: &Bytes) -> Option<(FaceId, Bytes)> {
+    let marker = ndn_transport::SIDE_MARKER;
+    if record.len() <= CHANNEL_RECORD_HEAD
+        || record[0] != marker
+        || record[CHANNEL_RECORD_HEAD] != marker
+    {
+        return None;
+    }
+    let ingress = u64::from_be_bytes(record[1..CHANNEL_RECORD_HEAD].try_into().ok()?);
+    Some((FaceId(ingress), record.slice(CHANNEL_RECORD_HEAD..)))
+}
+
+/// How a sender that found a ring full looks again: it yields 256 times and then sleeps, 1 ms
+/// doubling every 32 looks to 16 ms, so a sender held for seconds by a reader that does not
+/// read costs no core (the ring has no wake for the writer: a free slot is only a read).
+struct RoomWait {
+    looks: u32,
+}
+
+impl RoomWait {
+    const YIELDS: u32 = 256;
+    const EVERY: u32 = 32;
+
+    fn new() -> Self {
+        RoomWait { looks: 0 }
+    }
+
+    async fn look_again(&mut self) {
+        if self.looks < Self::YIELDS {
+            self.looks += 1;
+            tokio::task::yield_now().await;
+        } else {
+            let doublings = ((self.looks - Self::YIELDS) / Self::EVERY).min(4);
+            self.looks = self.looks.saturating_add(1);
+            tokio::time::sleep(std::time::Duration::from_millis(1 << doublings)).await;
+        }
+    }
+}
+
 const fn slot_stride(slot_size: u32) -> usize {
     4 + slot_size as usize
 }
@@ -905,14 +989,14 @@ unsafe fn ring_peek_consume<R, F: FnOnce(&[u8]) -> R>(
 
 /// Send file descriptors to a connected Unix-socket peer via `SCM_RIGHTS`,
 /// alongside one byte of normal data (the kernel requires ancillary data to
-/// ride with ≥1 data byte). Up to 8 fds in one message. This is how an
+/// ride with ≥1 data byte). Up to 16 fds in one message (a face with channel lanes hands 9). This is how an
 /// anonymous (`ShmRegion::create_anon`) region + its wakeup channels are
 /// handed to the peer **without ever appearing in a shared namespace**. Also the
 /// low-level utility for passing a [`SharedBuffer`]'s fd (zero-copy large-buffer
 /// delivery).
 pub fn send_fds(sock: RawFd, fds: &[RawFd]) -> std::io::Result<()> {
-    if fds.is_empty() || fds.len() > 8 {
-        return Err(std::io::Error::other("send_fds: 1..=8 fds required"));
+    if fds.is_empty() || fds.len() > 16 {
+        return Err(std::io::Error::other("send_fds: 1..=16 fds required"));
     }
     let mut dummy: [u8; 1] = [0xED];
     let mut iov = libc::iovec {
@@ -1751,8 +1835,9 @@ fn note_unauthorized(gate: &mut UnauthGate, peer: Peer, what: &str) {
     }
 }
 
-/// **Engine side of the Option-A handshake:** serve the face's three fds
-/// (`[region, a2e_write, e2a_read]` from [`SpscFace::create_anon_with`]) to the
+/// **Engine side of the Option-A handshake:** serve the face's fds
+/// (`[region, a2e_write, e2a_read]` from [`SpscFace::create_anon_with`], or the nine of
+/// [`SpscFace::create_anon_channel_with`]) to the
 /// first client that presents `token`, via `SCM_RIGHTS`, then return. Takes
 /// ownership of `listener` (unbinds on drop). **The token is the capability**
 /// (constant-time compared), so the socket may be world-connectable; an
@@ -1766,12 +1851,12 @@ fn note_unauthorized(gate: &mut UnauthGate, peer: Peer, what: &str) {
 pub async fn serve_fd_handoff(
     listener: tokio::net::UnixListener,
     token: ShmToken,
-    fds: [OwnedFd; 3],
+    fds: impl AsRef<[OwnedFd]> + Send,
 ) -> std::io::Result<()> {
     let mut hs = Handoff::new(listener, token, "shm control");
     loop {
         let s = hs.next_authorized().await?;
-        let raw = [fds[0].as_raw_fd(), fds[1].as_raw_fd(), fds[2].as_raw_fd()];
+        let raw: Vec<RawFd> = fds.as_ref().iter().map(AsRawFd::as_raw_fd).collect();
         match on_blocking(s, move |s| send_fds(s.as_raw_fd(), &raw)).await {
             Ok(()) => return Ok(()),
             Err(e) => hs.handover_failed("could not hand the fds to an authorized client", &e),
@@ -1931,8 +2016,11 @@ fn recv_fds_by(
 }
 
 /// **Client side of the Option-A handshake:** connect to the control socket at
-/// `path`, present `token`, receive the face's three fds, and build the
-/// [`SpscHandle`]. Blocking — call via `spawn_blocking` from async code. The whole
+/// `path`, present `token`, receive the face's fds, and build the [`SpscHandle`]: the three
+/// of the NDN rings, or nine when the engine made the face with its channel lanes
+/// ([`SpscFace::create_anon_channel_with`]; an engine that predates them hands three, and the
+/// handle then carries no channel frame, [`SpscHandle::has_channel_lanes`]). Blocking — call via
+/// `spawn_blocking` from async code. The whole
 /// exchange is bounded by [`HANDSHAKE_TIMEOUT`]: a producer that does not answer is a
 /// `TimedOut` error saying so.
 pub fn connect_fd_handoff(
@@ -1940,17 +2028,25 @@ pub fn connect_fd_handoff(
     token: &ShmToken,
 ) -> Result<SpscHandle, ShmError> {
     let (mut s, end) = client_session(path, token, "shm control")?;
-    let mut fds = recv_fds_by(&mut s, end, 3)?;
-    if fds.len() != 3 {
-        return Err(ShmError::Io(std::io::Error::other(
-            "shm control: expected 3 fds",
-        )));
+    let mut fds = recv_fds_by(&mut s, end, CHANNEL_FDS)?;
+    match fds.len() {
+        3 => {
+            // order: [region, a2e_write, e2a_read]
+            let e2a_read = fds.pop().unwrap();
+            let a2e_write = fds.pop().unwrap();
+            let region = fds.pop().unwrap();
+            SpscHandle::from_fds(region, a2e_write, e2a_read)
+        }
+        CHANNEL_FDS => {
+            let fds: [OwnedFd; CHANNEL_FDS] = fds
+                .try_into()
+                .map_err(|_| ShmError::Io(std::io::Error::other("shm control: expected 9 fds")))?;
+            SpscHandle::from_channel_fds(fds)
+        }
+        n => Err(ShmError::Io(std::io::Error::other(format!(
+            "shm control: expected 3 or {CHANNEL_FDS} fds, the owner handed {n}"
+        )))),
     }
-    // order: [region, a2e_write, e2a_read]
-    let e2a_read = fds.pop().unwrap();
-    let a2e_write = fds.pop().unwrap();
-    let region = fds.pop().unwrap();
-    SpscHandle::from_fds(region, a2e_write, e2a_read)
 }
 
 /// **Sealed handoff (producer side):** hand one authorized consumer the three
@@ -2104,8 +2200,30 @@ pub struct SpscFace {
     /// correct peer writes (see [`RingCorrupt`]). Set once; `recv_bytes` answers
     /// [`FaceError::Closed`] from then on, which ends the forwarder's reader for the face.
     corrupt: std::sync::OnceLock<String>,
+    /// The channel lanes: the rings that carry this face's channel frames beside the NDN
+    /// rings, so that a channel frame never waits behind an NDN packet nor an NDN packet behind
+    /// a channel frame. `None` for a face made without them (`create`, `create_anon_with`):
+    /// it carries no channel frame.
+    lanes: Option<Box<ChannelLanes>>,
     /// Packets handed out, so a hot ring yields to the runtime every [`POPS_PER_YIELD`].
     pops: AtomicU32,
+}
+
+/// The engine's end of a face's channel lanes: one ring pair each, made as a face of its own
+/// that is never added to the engine (it has its own region and wake pipes).
+///
+/// - **stream**: both directions carry stream-class frames. A frame toward the app is a record
+///   (marker, ingress, frame), one slot, and a full ring is what makes the engine wait
+///   ([`SideTable::stream_room`]-style, channel.md §14.4); a frame from the app is the frame
+///   itself, read by the engine's stream lane ([`Transport::recv_side_stream`]), which waits for
+///   room at the sinks before it routes the frame, so a full a2e ring is what makes the app's
+///   `send_stream` wait.
+/// - **datagram**: only its engine-to-app ring is used. The datagram frames of the app ride the
+///   NDN a2e ring, where the face's reader peels them by their marker as it does on the unix
+///   socket, and never wait.
+struct ChannelLanes {
+    stream: SpscFace,
+    datagram: SpscFace,
 }
 
 impl SpscFace {
@@ -2167,6 +2285,7 @@ impl SpscFace {
             a2e_pipe_path: Some(a2e_path),
             e2a_pipe_path: Some(e2a_path),
             corrupt: std::sync::OnceLock::new(),
+            lanes: None,
             pops: AtomicU32::new(0),
         })
     }
@@ -2211,6 +2330,7 @@ impl SpscFace {
             a2e_pipe_path: None,
             e2a_pipe_path: None,
             corrupt: std::sync::OnceLock::new(),
+            lanes: None,
             pops: AtomicU32::new(0),
         };
         Ok((face, [region_fd, a2e_w, e2a_r]))
@@ -2230,6 +2350,50 @@ impl SpscFace {
     pub fn create_anon_for_mtu(id: FaceId, mtu: usize) -> Result<(Self, [OwnedFd; 3]), ShmError> {
         let ss = slot_size_for_mtu(mtu);
         Self::create_anon_with(id, capacity_for_slot(ss), ss)
+    }
+
+    /// An anonymous face **with its channel lanes**: the NDN ring pair of
+    /// [`create_anon_with`](Self::create_anon_with) and the two lanes that carry channel frames
+    /// (the stream lane, [`STREAM_LANE_CAPACITY`] slots of [`STREAM_LANE_SLOT`], and the
+    /// datagram lane, [`DATAGRAM_LANE_CAPACITY`] slots of [`DATAGRAM_LANE_SLOT`]), channel.md
+    /// §14.9. Returns the face and the [`CHANNEL_FDS`] descriptors to hand the peer, in the order
+    /// `[region, a2e_write, e2a_read, stream_region, stream_a2e_write, stream_e2a_read,
+    /// datagram_region, datagram_a2e_write, datagram_e2a_read]`; the peer rebuilds with
+    /// [`SpscHandle::from_channel_fds`]. The face carries no channel frame until the peer says it
+    /// reads them ([`SpscHandle::open_channel`]).
+    pub fn create_anon_channel_with(
+        id: FaceId,
+        capacity: u32,
+        slot_size: u32,
+    ) -> Result<(Self, [OwnedFd; CHANNEL_FDS]), ShmError> {
+        let (mut face, [region, a2e_w, e2a_r]) = Self::create_anon_with(id, capacity, slot_size)?;
+        let (stream, [s_region, s_a2e_w, s_e2a_r]) =
+            Self::create_anon_with(id, STREAM_LANE_CAPACITY, STREAM_LANE_SLOT)?;
+        let (datagram, [d_region, d_a2e_w, d_e2a_r]) =
+            Self::create_anon_with(id, DATAGRAM_LANE_CAPACITY, DATAGRAM_LANE_SLOT)?;
+        face.lanes = Some(Box::new(ChannelLanes { stream, datagram }));
+        Ok((
+            face,
+            [
+                region, a2e_w, e2a_r, s_region, s_a2e_w, s_e2a_r, d_region, d_a2e_w, d_e2a_r,
+            ],
+        ))
+    }
+
+    /// [`create_anon_channel_with`](Self::create_anon_channel_with) with the default ring
+    /// geometry.
+    pub fn create_anon_channel(id: FaceId) -> Result<(Self, [OwnedFd; CHANNEL_FDS]), ShmError> {
+        Self::create_anon_channel_with(id, DEFAULT_CAPACITY, DEFAULT_SLOT_SIZE)
+    }
+
+    /// [`create_anon_channel_with`](Self::create_anon_channel_with) with the NDN rings sized
+    /// for Data with up to `mtu` content bytes, as [`create_anon_for_mtu`](Self::create_anon_for_mtu).
+    pub fn create_anon_channel_for_mtu(
+        id: FaceId,
+        mtu: usize,
+    ) -> Result<(Self, [OwnedFd; CHANNEL_FDS]), ShmError> {
+        let ss = slot_size_for_mtu(mtu);
+        Self::create_anon_channel_with(id, capacity_for_slot(ss), ss)
     }
 
     /// The a2e ring's next packet. The face is closed (`Err(Closed)`, from then on) when
@@ -2464,12 +2628,11 @@ impl SpscFace {
 }
 
 impl SpscFace {
-    /// The refusals every side call shares: not a side frame, or longer than a slot.
-    fn check_side(&self, frame: &[u8]) -> Result<(), SideRefused> {
+    /// The refusals every side call shares: not a side frame, or longer than `max`.
+    fn check_frame(frame: &[u8], max: usize) -> Result<(), SideRefused> {
         if frame.first() != Some(&ndn_transport::SIDE_MARKER) {
             return Err(SideRefused::Malformed);
         }
-        let max = self.slot_size as usize;
         if frame.len() > max {
             return Err(SideRefused::TooLarge {
                 size: frame.len(),
@@ -2477,6 +2640,84 @@ impl SpscFace {
             });
         }
         Ok(())
+    }
+
+    /// Whether the app said it reads channel frames, on a face that has the lanes for them.
+    fn channel_open(&self) -> bool {
+        self.lanes.is_some() && {
+            // SAFETY: the word is inside the header every region has; the peer writes it.
+            let open =
+                unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_CHANNEL_OPEN) as *mut u32) };
+            open.load(Ordering::Acquire) != 0
+        }
+    }
+
+    /// The longest datagram frame the face carries each way: a slot of the NDN ring (the app's
+    /// frames) and of the datagram lane (the engine's), less the record head.
+    fn datagram_frame_max(&self) -> usize {
+        match &self.lanes {
+            Some(l) => (self.slot_size.min(l.datagram.slot_size) as usize)
+                .saturating_sub(CHANNEL_RECORD_HEAD),
+            None => 0,
+        }
+    }
+
+    /// The lane a frame of `class` toward the app goes through and the longest frame it takes:
+    /// `NotCarried` until the app opened the lanes (and always for a face made without them).
+    fn lane_for(&self, class: SideClass) -> Result<(&SpscFace, usize), SideRefused> {
+        let lanes = self
+            .lanes
+            .as_deref()
+            .filter(|_| self.channel_open())
+            .ok_or(SideRefused::NotCarried)?;
+        Ok(match class {
+            SideClass::Datagram => (&lanes.datagram, self.datagram_frame_max()),
+            SideClass::Stream => (
+                &lanes.stream,
+                (lanes.stream.slot_size as usize).saturating_sub(CHANNEL_RECORD_HEAD),
+            ),
+        })
+    }
+
+    /// Push `head` then `frame` as one slot of the e2a ring if a slot is free, and wake a reader
+    /// parked on it; `false` when the ring is full. The push is exclusive (the engine's reader
+    /// tasks of every face that routes here push on this face), copies at most one slot and
+    /// never waits.
+    fn try_push_record(&self, head: &[u8], frame: &[u8]) -> bool {
+        let len = head.len() + frame.len();
+        debug_assert!(len <= self.slot_size as usize);
+        let pushed = {
+            let _push = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: the lock makes this the only producer; `len` fits a slot (callers check).
+            unsafe {
+                ring_reserve_commit(
+                    self.shm.as_ptr(),
+                    self.e2a_off,
+                    OFF_E2A_TAIL,
+                    OFF_E2A_HEAD,
+                    self.capacity,
+                    self.slot_size,
+                    len,
+                    |slot| {
+                        slot[..head.len()].copy_from_slice(head);
+                        slot[head.len()..].copy_from_slice(frame);
+                    },
+                )
+            }
+        };
+        if pushed {
+            self.wake_e2a();
+        }
+        pushed
+    }
+
+    /// Wake the reader of the e2a ring if it parked.
+    fn wake_e2a(&self) {
+        let parked =
+            unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_E2A_PARKED) as *mut u32) };
+        if parked.load(Ordering::SeqCst) != 0 {
+            pipe_write(&self.e2a_tx);
+        }
     }
 }
 
@@ -2559,54 +2800,106 @@ impl Transport for SpscFace {
         Err(ndn_transport::PersistencyError::Immutable)
     }
 
-    /// A side frame is one ring slot: the longest it can be is the slot size.
-    /// (`send_mtu` stays `None`: the link service of a local face never
-    /// fragments, and NDN packets are bounded by the slot at the sender.)
+    /// The longest **datagram** frame this face carries toward the app, and `0` until the app
+    /// said it reads channel frames ([`SpscHandle::open_channel`]), and for a face made without
+    /// lanes: a face that carries nothing is no sink and no source of a route (channel.md §14.2,
+    /// `NotCarried`). The stream class has its own, larger slot ([`STREAM_LANE_SLOT`]); the
+    /// forwarder sizes datagram frames by this number, which a stream frame is not bound by.
     fn side_frame_max(&self) -> usize {
-        self.slot_size as usize
-    }
-
-    /// A ring push. The ring is reliable and ordered (a full ring waits), so
-    /// both classes are served and `class` is ignored. Refuses what the default
-    /// refuses, with the slot as the limit: a frame that does not start with the
-    /// marker is [`Malformed`](SideRefused::Malformed) (an NDN packet never takes
-    /// the side path) and one over a slot [`TooLarge`](SideRefused::TooLarge)
-    /// (this face has no `send_mtu`, so the default would surface the slot check
-    /// as an I/O error).
-    async fn send_side(&self, frame: Bytes, _class: SideClass) -> Result<(), SideRefused> {
-        self.check_side(&frame)?;
-        self.send_bytes(frame).await.map_err(Into::into)
-    }
-
-    /// The non-blocking twin of [`send_side`](Self::send_side), for a forwarder
-    /// that must not stall its reader: a push into the ring if a slot is free,
-    /// else [`Full`](SideRefused::Full) at once (the frame is dropped by the
-    /// caller, who counts it). A reader parked on the ring is woken as `send_side`
-    /// wakes it. `class` is ignored: the ring is one reliable, ordered carrier.
-    fn forward_side(&self, frame: Bytes, _class: SideClass) -> Result<(), SideRefused> {
-        self.check_side(&frame)?;
-        if !self.try_push_e2a(&frame) {
-            return Err(SideRefused::Full);
+        if self.channel_open() {
+            self.datagram_frame_max()
+        } else {
+            0
         }
-        let parked =
-            unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_E2A_PARKED) as *mut u32) };
-        if parked.load(Ordering::SeqCst) != 0 {
-            pipe_write(&self.e2a_tx);
+    }
+
+    /// Both classes, once the app opened the lanes: the stream lane is an ordered, reliable ring.
+    fn side_carries(&self, _class: SideClass) -> bool {
+        self.channel_open()
+    }
+
+    /// A push toward the app on the lane of `class`, **waiting for a free slot**: the ring is
+    /// reliable and ordered, so a sender that may wait does, and a stream frame waits for as
+    /// long as the app does not read (the forwarder's own sends do not use this call; the
+    /// side table hands frames to [`forward_side_from`](Self::forward_side_from) and never
+    /// waits). Refuses `NotCarried` before the app opened the lanes, a frame without the marker
+    /// [`Malformed`](SideRefused::Malformed) (an NDN packet never takes the side path) and one
+    /// over the lane's slot [`TooLarge`](SideRefused::TooLarge).
+    async fn send_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
+        let (lane, max) = self.lane_for(class)?;
+        Self::check_frame(&frame, max)?;
+        let head = channel_record_head(FaceId::INVALID);
+        let mut wait = RoomWait::new();
+        loop {
+            if lane.try_push_record(&head, &frame) {
+                return Ok(());
+            }
+            lane.check_e2a().map_err(|_| SideRefused::Closed)?;
+            wait.look_again().await;
         }
-        Ok(())
     }
 
-    /// Whether the e2a ring has a free slot: what `forward_side` reads first.
-    fn side_room(&self, _class: SideClass) -> bool {
-        self.has_room_e2a()
+    /// [`forward_side_from`](Self::forward_side_from) with no ingress (`u64::MAX`).
+    fn forward_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
+        self.forward_side_from(frame, class, FaceId::INVALID)
     }
 
-    /// [`side_room`](Self::side_room) for this frame, with the refusals `forward_side` makes
-    /// first ([`check_side`](Self::check_side)): a frame it refuses another way (an NDN packet,
-    /// one over a slot) is no frame to wait for a free slot for, since waiting would end in the
-    /// same refusal, later. A slot takes any frame that fits it, so a free slot is room.
-    fn side_room_for(&self, frame: &[u8], _class: SideClass) -> bool {
-        self.check_side(frame).is_err() || self.has_room_e2a()
+    /// The non-blocking hand-over for a forwarder that must not stall its reader: a push into
+    /// the lane of `class` toward the app, as a record that says which face the frame arrived
+    /// over, if a slot is free, else [`Full`](SideRefused::Full) at once (the caller counts the
+    /// frame lost, as for any sink). A reader parked on the lane is woken. The datagram class
+    /// and the stream class are different rings, so a full stream lane never refuses a datagram
+    /// frame nor the reverse, and neither touches the NDN ring.
+    fn forward_side_from(
+        &self,
+        frame: Bytes,
+        class: SideClass,
+        ingress: FaceId,
+    ) -> Result<(), SideRefused> {
+        let (lane, max) = self.lane_for(class)?;
+        Self::check_frame(&frame, max)?;
+        if lane.try_push_record(&channel_record_head(ingress), &frame) {
+            return Ok(());
+        }
+        lane.check_e2a().map_err(|_| SideRefused::Closed)?;
+        Err(SideRefused::Full)
+    }
+
+    /// Whether the lane of `class` toward the app has a free slot: what `forward_side_from` reads
+    /// first. A lane the app has not opened has nothing to wait for.
+    fn side_room(&self, class: SideClass) -> bool {
+        match self.lane_for(class) {
+            Ok((lane, _)) => lane.has_room_e2a(),
+            Err(_) => true,
+        }
+    }
+
+    /// [`side_room`](Self::side_room) for this frame, with the refusals `forward_side_from`
+    /// makes first: a frame it refuses another way (an NDN packet, one over the lane's slot) is
+    /// no frame to wait for a free slot for, since waiting would end in the same refusal, later.
+    /// A slot takes any frame that fits it, so a free slot is room.
+    fn side_room_for(&self, frame: &[u8], class: SideClass) -> bool {
+        match self.lane_for(class) {
+            Ok((lane, max)) => Self::check_frame(frame, max).is_err() || lane.has_room_e2a(),
+            Err(_) => true,
+        }
+    }
+
+    /// The stream lane is read apart from the NDN ring: the forwarder holds a stream frame
+    /// until every sink of its route has room for it without ever holding an NDN packet back
+    /// (channel.md §14.4).
+    fn side_stream_lane(&self) -> bool {
+        self.lanes.is_some()
+    }
+
+    /// The next frame the app wrote to the stream lane, in order. While the engine's lane waits
+    /// for room at a sink it reads no more, the ring fills, and the app's `send_stream` waits:
+    /// the back pressure of a stream.
+    async fn recv_side_stream(&self) -> Result<Bytes, FaceError> {
+        match &self.lanes {
+            Some(lanes) => lanes.stream.recv_bytes().await,
+            None => std::future::pending().await,
+        }
     }
 
     /// The next packet of the a2e ring. A peer that corrupts the ring's cursors closes
@@ -2683,6 +2976,20 @@ pub struct SpscHandle {
     /// Set when the engine side wrote a cursor out of range: the handle reads nothing
     /// more (see [`RingCorrupt`]).
     corrupt: std::sync::OnceLock<String>,
+    /// The app's end of the face's channel lanes, if the engine made the face with them.
+    lanes: Option<Box<HandleLanes>>,
+}
+
+/// The app's end of a face's channel lanes ([`ChannelLanes`] is the engine's).
+struct HandleLanes {
+    /// The stream lane: stream frames each way.
+    stream: SpscHandle,
+    /// The datagram lane: datagram frames toward the app (the app's own ride the NDN ring).
+    datagram: SpscHandle,
+    /// Why the stream lane was given up: a record that is none, which a stream cannot skip.
+    failed: std::sync::OnceLock<String>,
+    /// Datagram records that were none, dropped.
+    malformed: AtomicU64,
 }
 
 impl SpscHandle {
@@ -2748,6 +3055,7 @@ impl SpscHandle {
             a2e_tx,
             cancel: tokio_util::sync::CancellationToken::new(),
             corrupt: std::sync::OnceLock::new(),
+            lanes: None,
         })
     }
 
@@ -2818,10 +3126,17 @@ impl SpscHandle {
             a2e_tx: a2e_write,
             cancel: tokio_util::sync::CancellationToken::new(),
             corrupt: std::sync::OnceLock::new(),
+            lanes: None,
         })
     }
 
+    /// End this handle's waits and reads when `cancel` fires (the connection to the
+    /// forwarder ended): on the NDN rings and on the channel lanes alike.
     pub fn set_cancel(&mut self, cancel: tokio_util::sync::CancellationToken) {
+        if let Some(lanes) = self.lanes.as_deref_mut() {
+            lanes.stream.cancel = cancel.clone();
+            lanes.datagram.cancel = cancel.clone();
+        }
         self.cancel = cancel;
     }
 
@@ -3132,6 +3447,244 @@ impl SpscHandle {
                 }
             }
         }
+    }
+}
+
+impl SpscHandle {
+    /// Rebuild the handle of a face made with its channel lanes from the [`CHANNEL_FDS`]
+    /// descriptors of [`SpscFace::create_anon_channel_with`], in that order. The lanes' geometry
+    /// is read from their own headers, as the NDN rings' is.
+    pub fn from_channel_fds(fds: [OwnedFd; CHANNEL_FDS]) -> Result<Self, ShmError> {
+        let [region, a2e_w, e2a_r, s_region, s_a2e_w, s_e2a_r, d_region, d_a2e_w, d_e2a_r] = fds;
+        let mut handle = Self::from_fds(region, a2e_w, e2a_r)?;
+        let stream = Self::from_fds(s_region, s_a2e_w, s_e2a_r)?;
+        let datagram = Self::from_fds(d_region, d_a2e_w, d_e2a_r)?;
+        // A lane whose slot cannot hold a record head and a marked frame carries nothing.
+        let least = CHANNEL_RECORD_HEAD + 1;
+        if (stream.slot_size as usize) < least || (datagram.slot_size as usize) < least {
+            return Err(ShmError::InvalidGeometry);
+        }
+        handle.lanes = Some(Box::new(HandleLanes {
+            stream,
+            datagram,
+            failed: std::sync::OnceLock::new(),
+            malformed: AtomicU64::new(0),
+        }));
+        Ok(handle)
+    }
+
+    /// Whether the engine made the face with channel lanes (a forwarder that predates them
+    /// hands three descriptors, and a face made with [`SpscFace::create_anon_with`] none).
+    pub fn has_channel_lanes(&self) -> bool {
+        self.lanes.is_some()
+    }
+
+    fn open_flag(&self) -> &AtomicU32 {
+        // SAFETY: the word is inside the header every region has; both ends write it.
+        unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_CHANNEL_OPEN) as *mut u32) }
+    }
+
+    /// Say to the engine that this end reads channel frames, which it must before it carries
+    /// one in either direction (the engine sends none to a client that did not, and installs no
+    /// route to it): the word is written before anything this end sends after the call, so
+    /// it is seen by the engine before the Interest that makes this end a sink. `false` when
+    /// the face has no lanes.
+    pub fn open_channel(&self) -> bool {
+        if self.lanes.is_none() {
+            return false;
+        }
+        self.open_flag().store(1, Ordering::Release);
+        true
+    }
+
+    /// Whether the lanes have been opened by this end ([`open_channel`](Self::open_channel)).
+    pub fn channel_open(&self) -> bool {
+        self.lanes.is_some() && self.open_flag().load(Ordering::Acquire) != 0
+    }
+
+    /// The longest datagram frame either direction carries (a slot of the NDN ring and of the
+    /// datagram lane, less the record head); `0` without lanes.
+    pub fn datagram_frame_max(&self) -> usize {
+        match &self.lanes {
+            Some(l) => (self.slot_size.min(l.datagram.slot_size) as usize)
+                .saturating_sub(CHANNEL_RECORD_HEAD),
+            None => 0,
+        }
+    }
+
+    /// The longest stream frame either direction carries; `0` without lanes.
+    pub fn stream_frame_max(&self) -> usize {
+        match &self.lanes {
+            Some(l) => (l.stream.slot_size as usize).saturating_sub(CHANNEL_RECORD_HEAD),
+            None => 0,
+        }
+    }
+
+    /// The refusals every send shares, in the order of the unix socket's side lane: no lanes or
+    /// not opened (`NotCarried`), closed, not a side frame (`Malformed`), over `max`
+    /// (`TooLarge`).
+    fn check_frame(&self, frame: &[u8], max: usize) -> Result<(), SideRefused> {
+        if !self.channel_open() {
+            return Err(SideRefused::NotCarried);
+        }
+        if self.cancel.is_cancelled() || self.corrupt.get().is_some() {
+            return Err(SideRefused::Closed);
+        }
+        SpscFace::check_frame(frame, max)
+    }
+
+    /// The engine wrote this ring's read cursor out of range: the ring never has room, and the
+    /// handle is closed with the reason.
+    fn check_a2e(&self) -> Result<(), SideRefused> {
+        let tail = unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_A2E_TAIL) as *mut u32) };
+        let head = unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_A2E_HEAD) as *mut u32) };
+        match ring_unread(
+            head.load(Ordering::Acquire),
+            tail.load(Ordering::Relaxed),
+            self.capacity,
+        ) {
+            Ok(_) => Ok(()),
+            Err(c) => {
+                self.close_corrupt(c);
+                Err(SideRefused::Closed)
+            }
+        }
+    }
+
+    /// Wake the engine's reader of the a2e ring if it parked.
+    fn wake_a2e(&self) {
+        let parked =
+            unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_A2E_PARKED) as *mut u32) };
+        if parked.load(Ordering::SeqCst) != 0 {
+            pipe_write(&self.a2e_tx);
+        }
+    }
+
+    /// Send one datagram frame without waiting: [`Full`](SideRefused::Full) when the NDN ring
+    /// has no free slot. The frame rides the NDN a2e ring, where the engine's reader peels it by
+    /// its marker (a frame is never an NDN packet) before the NDN pipeline and routes it
+    /// without ever waiting, so a datagram frame is never held behind channel back pressure and
+    /// the NDN packets behind it are never held by it.
+    pub fn try_send_datagram(&self, frame: &[u8]) -> Result<(), SideRefused> {
+        self.check_frame(frame, self.datagram_frame_max())?;
+        if !self.try_push_a2e(frame) {
+            self.check_a2e()?;
+            return Err(SideRefused::Full);
+        }
+        self.wake_a2e();
+        Ok(())
+    }
+
+    /// Whether [`try_send_datagram`](Self::try_send_datagram) would find a free slot now (a
+    /// hint: the slot is not reserved).
+    pub fn datagram_room(&self) -> bool {
+        !self.channel_open() || self.a2e_has_space()
+    }
+
+    /// Completes when [`datagram_room`](Self::datagram_room) holds, or the handle is cancelled.
+    pub async fn datagram_ready(&self) {
+        let mut wait = RoomWait::new();
+        while !self.datagram_room() && !self.cancel.is_cancelled() {
+            wait.look_again().await;
+        }
+    }
+
+    /// Send one stream frame without waiting: [`Full`](SideRefused::Full) when the stream
+    /// lane has no free slot.
+    pub fn try_send_stream(&self, frame: &[u8]) -> Result<(), SideRefused> {
+        let lanes = self.lanes.as_deref().ok_or(SideRefused::NotCarried)?;
+        self.check_frame(frame, self.stream_frame_max())?;
+        if !lanes.stream.try_push_a2e(frame) {
+            lanes.stream.check_a2e()?;
+            return Err(SideRefused::Full);
+        }
+        lanes.stream.wake_a2e();
+        Ok(())
+    }
+
+    /// Whether [`try_send_stream`](Self::try_send_stream) would find a free slot now (a hint).
+    pub fn stream_room(&self) -> bool {
+        match &self.lanes {
+            Some(l) if self.channel_open() => l.stream.a2e_has_space(),
+            _ => true,
+        }
+    }
+
+    /// Send one stream frame, **waiting for a free slot for as long as the engine's stream
+    /// lane does not take frames**: the lane waits for room at the sinks of the frame's route
+    /// before it reads on (at most `STREAM_HOLD_MAX` per sink, channel.md §14.4), so a stream
+    /// frame is never dropped for want of room and the sender is held instead. Ends `Closed`
+    /// when the handle is cancelled (the connection to the forwarder ended). The wait costs no
+    /// core: it yields and then sleeps ([`RoomWait`]).
+    pub async fn send_stream(&self, frame: &[u8]) -> Result<(), SideRefused> {
+        let mut wait = RoomWait::new();
+        loop {
+            match self.try_send_stream(frame) {
+                Err(SideRefused::Full) => {}
+                other => return other,
+            }
+            tokio::select! {
+                _ = self.cancel.cancelled() => return Err(SideRefused::Closed),
+                _ = wait.look_again() => {}
+            }
+        }
+    }
+
+    /// The next datagram frame the engine routed to this end, with the id of the face it arrived
+    /// over at the forwarder; `None` when the handle is closed. A record that is none is dropped
+    /// and counted ([`malformed_records`](Self::malformed_records)).
+    pub async fn recv_datagram(&self) -> Option<(FaceId, Bytes)> {
+        let lanes = self.lanes.as_deref()?;
+        loop {
+            let record = lanes.datagram.recv_bytes().await?;
+            match parse_channel_record(&record) {
+                Some(frame) => return Some(frame),
+                None => {
+                    lanes.malformed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// The next stream frame the engine routed to this end, in order, with the id of the face it
+    /// arrived over at the forwarder; `None` when the handle is closed. **Not reading is the back
+    /// pressure**: the ring fills and the engine's sinks lack room for this face, so the engine
+    /// holds the frames of a stream lane that feeds it (channel.md §14.4). A record that is none
+    /// closes the lane (a stream cannot skip a frame and keep its order), with a reason
+    /// ([`channel_failure`](Self::channel_failure)).
+    pub async fn recv_stream(&self) -> Option<(FaceId, Bytes)> {
+        let lanes = self.lanes.as_deref()?;
+        if lanes.failed.get().is_some() {
+            return None;
+        }
+        let record = lanes.stream.recv_bytes().await?;
+        match parse_channel_record(&record) {
+            Some(frame) => Some(frame),
+            None => {
+                let _ = lanes.failed.set(
+                    "a record on the stream lane has no marker or no frame: the forwarder and \
+                     this client do not speak the same lane (update the older of the two), so \
+                     the stream lane is closed"
+                        .to_owned(),
+                );
+                tracing::error!("shm stream lane closed: a record that is none");
+                None
+            }
+        }
+    }
+
+    /// Datagram records the engine wrote that were none, dropped.
+    pub fn malformed_records(&self) -> u64 {
+        self.lanes
+            .as_deref()
+            .map_or(0, |l| l.malformed.load(Ordering::Relaxed))
+    }
+
+    /// Why the stream lane was closed, if it was: a record the lane's reader could not read.
+    pub fn channel_failure(&self) -> Option<&str> {
+        self.lanes
+            .as_deref()
+            .and_then(|l| l.failed.get().map(String::as_str))
     }
 }
 
@@ -4113,6 +4666,11 @@ pub fn connect_broadcast_handoff(
     Ok((data, reg, wake, u32::from_le_bytes(idx_buf)))
 }
 
+/// The channel lanes' tests, a child module of this one: they reach the lanes themselves.
+#[cfg(test)]
+#[path = "spsc_channel_tests.rs"]
+mod channel_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4659,327 +5217,6 @@ mod tests {
         assert_eq!(&down[..], b"down");
 
         drop((a, b));
-    }
-
-    /// A side frame crosses the ring byte-identical in both directions, for both
-    /// classes; one over a slot is refused `TooLarge` and nothing is pushed.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_side_frame_crosses_the_ring_unchanged_and_over_a_slot_is_refused() {
-        use ndn_transport::SIDE_MARKER;
-        use std::os::unix::net::UnixStream;
-        use std::time::Duration;
-
-        const SLOT: u32 = 256;
-        let (face, fds) = SpscFace::create_anon_with(FaceId(90), 16, SLOT).unwrap();
-        assert_eq!(face.side_frame_max(), SLOT as usize);
-        let (a, b) = UnixStream::pair().unwrap();
-        send_fds(
-            a.as_raw_fd(),
-            &[fds[0].as_raw_fd(), fds[1].as_raw_fd(), fds[2].as_raw_fd()],
-        )
-        .unwrap();
-        drop(fds);
-        let mut recvd = recv_fds(b.as_raw_fd(), 3).unwrap();
-        let e2a_read = recvd.pop().unwrap();
-        let a2e_write = recvd.pop().unwrap();
-        let region = recvd.pop().unwrap();
-        let handle = SpscHandle::from_fds(region, a2e_write, e2a_read).unwrap();
-
-        let frame = |len: usize, fill: u8| {
-            let mut v = vec![fill; len];
-            v[0] = SIDE_MARKER;
-            Bytes::from(v)
-        };
-
-        // face → handle, both classes, the largest frame that fits.
-        for (class, fill) in [(SideClass::Datagram, 0x11), (SideClass::Stream, 0x22)] {
-            let f = frame(SLOT as usize, fill);
-            face.send_side(f.clone(), class).await.unwrap();
-            let got =
-                tokio::time::timeout(Duration::from_secs(2), handle.recv_with(|s| s.to_vec()))
-                    .await
-                    .expect("timed out")
-                    .expect("closed");
-            assert_eq!(got, f.to_vec());
-        }
-
-        // handle → face: the ring is the same carrier in the other direction.
-        let up = frame(40, 0x33);
-        handle.send_bytes(up.clone()).await.unwrap();
-        let got = tokio::time::timeout(Duration::from_secs(2), face.recv_bytes())
-            .await
-            .expect("timed out")
-            .unwrap();
-        assert_eq!(got, up);
-
-        // One octet over a slot is refused, not an I/O error, and nothing is pushed.
-        assert_eq!(
-            face.send_side(frame(SLOT as usize + 1, 0x44), SideClass::Stream)
-                .await,
-            Err(SideRefused::TooLarge {
-                size: SLOT as usize + 1,
-                max: SLOT as usize
-            })
-        );
-        assert!(handle.try_recv().is_none());
-        drop((a, b));
-    }
-
-    /// An anonymous face and the handle of its peer, over a ring of `capacity` slots of
-    /// `slot` octets.
-    fn anon_pair(id: u64, capacity: u32, slot: u32) -> (SpscFace, SpscHandle) {
-        use std::os::unix::net::UnixStream;
-        let (face, fds) = SpscFace::create_anon_with(FaceId(id), capacity, slot).unwrap();
-        let (a, b) = UnixStream::pair().unwrap();
-        send_fds(
-            a.as_raw_fd(),
-            &[fds[0].as_raw_fd(), fds[1].as_raw_fd(), fds[2].as_raw_fd()],
-        )
-        .unwrap();
-        drop(fds);
-        let mut recvd = recv_fds(b.as_raw_fd(), 3).unwrap();
-        let e2a_read = recvd.pop().unwrap();
-        let a2e_write = recvd.pop().unwrap();
-        let region = recvd.pop().unwrap();
-        let handle = SpscHandle::from_fds(region, a2e_write, e2a_read).unwrap();
-        (face, handle)
-    }
-
-    fn marked(len: usize, fill: u8) -> Bytes {
-        let mut v = vec![fill; len];
-        v[0] = ndn_transport::SIDE_MARKER;
-        Bytes::from(v)
-    }
-
-    /// A full ring refuses `forward_side` as `Full` at once and keeps every frame it took;
-    /// `send_side` on the same full ring waits for room and then lands, in order, behind
-    /// them (the ring is reliable and ordered, so a sender that may wait does).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_full_ring_refuses_forward_side_without_blocking_and_send_side_waits_for_room() {
-        use std::time::Duration;
-        let (face, handle) = anon_pair(91, 4, 128);
-        assert!(
-            face.side_room(SideClass::Datagram),
-            "an empty ring has room"
-        );
-        for (i, class) in [
-            SideClass::Datagram,
-            SideClass::Stream,
-            SideClass::Datagram,
-            SideClass::Stream,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            assert_eq!(
-                face.forward_side(marked(60, i as u8 + 1), class),
-                Ok(()),
-                "frame {i} fits a ring of 4"
-            );
-        }
-        for class in [SideClass::Datagram, SideClass::Stream] {
-            assert_eq!(
-                face.forward_side(marked(60, 9), class),
-                Err(SideRefused::Full),
-                "a full ring is refused, never waited on"
-            );
-        }
-        assert!(
-            !face.side_room(SideClass::Datagram),
-            "a full ring has no room"
-        );
-        // send_side waits: nothing lands while the ring is full.
-        let mut waiting = Box::pin(face.send_side(marked(61, 5), SideClass::Stream));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(150), &mut waiting)
-                .await
-                .is_err(),
-            "send_side on a full ring waits"
-        );
-        // The peer takes one frame: the waiting send lands behind the four.
-        let first = handle.recv_bytes().await.unwrap();
-        assert_eq!(first, marked(60, 1));
-        tokio::time::timeout(Duration::from_secs(2), &mut waiting)
-            .await
-            .expect("room made, the waiting send completes")
-            .unwrap();
-        for want in [marked(60, 2), marked(60, 3), marked(60, 4), marked(61, 5)] {
-            assert_eq!(handle.recv_bytes().await.unwrap(), want, "in order");
-        }
-        assert!(
-            handle.try_recv().is_none(),
-            "the refused frames were not pushed"
-        );
-    }
-
-    /// `side_room_for` answers for the frame in hand with the refusals `forward_side` makes
-    /// first: a full ring has no room for a frame it would take, and a frame it refuses another
-    /// way (an NDN packet, one over a slot) is no frame to wait for room for, since waiting
-    /// would end in the same refusal, later.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn side_room_for_a_frame_reads_what_forward_side_checks() {
-        let (face, _handle) = anon_pair(94, 2, 100);
-        let fits = marked(60, 1);
-        let over = marked(101, 1);
-        let ndn = Bytes::from_static(&[0x06, 0x05, 1, 2, 3, 4, 5]);
-        for class in [SideClass::Datagram, SideClass::Stream] {
-            assert!(face.side_room_for(&fits, class), "an empty ring has room");
-        }
-        for _ in 0..2 {
-            assert_eq!(face.forward_side(fits.clone(), SideClass::Datagram), Ok(()));
-        }
-        for class in [SideClass::Datagram, SideClass::Stream] {
-            assert!(!face.side_room_for(&fits, class), "a full ring has no room");
-            assert!(
-                face.side_room_for(&over, class),
-                "TooLarge, not Full: nothing to wait for"
-            );
-            assert!(
-                face.side_room_for(&ndn, class),
-                "Malformed, not Full: nothing to wait for"
-            );
-        }
-        assert_eq!(
-            face.forward_side(over, SideClass::Datagram),
-            Err(SideRefused::TooLarge {
-                size: 101,
-                max: 100
-            })
-        );
-    }
-
-    /// `forward_side` meets the same refusals as `send_side`: an NDN packet (first octet
-    /// not the marker) is `Malformed`, a frame over a slot `TooLarge`, and nothing is pushed.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_side_path_of_a_ring_refuses_ndn_packets_and_oversize_frames_on_both_calls() {
-        let (face, handle) = anon_pair(92, 8, 100);
-        let ndn = Bytes::from_static(&[0x06, 0x05, 1, 2, 3, 4, 5]);
-        let over = marked(101, 1);
-        for class in [SideClass::Datagram, SideClass::Stream] {
-            assert_eq!(
-                face.forward_side(ndn.clone(), class),
-                Err(SideRefused::Malformed)
-            );
-            assert_eq!(
-                face.send_side(ndn.clone(), class).await,
-                Err(SideRefused::Malformed)
-            );
-            let too_large = SideRefused::TooLarge {
-                size: 101,
-                max: 100,
-            };
-            assert_eq!(
-                face.forward_side(over.clone(), class),
-                Err(too_large.clone())
-            );
-            assert_eq!(face.send_side(over.clone(), class).await, Err(too_large));
-        }
-        assert_eq!(
-            face.forward_side(Bytes::new(), SideClass::Datagram),
-            Err(SideRefused::Malformed),
-            "an empty frame is not a side frame"
-        );
-        assert!(handle.try_recv().is_none());
-    }
-
-    /// A frame `forward_side` pushes wakes a reader that parked on the ring, as `send_side`
-    /// does: a relay that only ever calls `forward_side` must not strand its peer.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn forward_side_wakes_a_parked_reader() {
-        use std::time::Duration;
-        let (face, handle) = anon_pair(93, 8, 128);
-        let reading = tokio::spawn(async move { handle.recv_bytes().await });
-        // Long enough for the reader to spin out and park on the wake pipe.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        face.forward_side(marked(50, 7), SideClass::Datagram)
-            .unwrap();
-        let got = tokio::time::timeout(Duration::from_secs(2), reading)
-            .await
-            .expect("the parked reader woke")
-            .unwrap();
-        assert_eq!(got, Some(marked(50, 7)));
-    }
-
-    /// `forward_side` is called from the reader tasks of every face that routes to this
-    /// one while the face's own sender task pushes NDN packets: the ring has one producer
-    /// in law and many in fact, so a push must be exclusive. Eight threads push 300 tagged
-    /// frames each, half through `forward_side` and half through `send_bytes`, at once;
-    /// the peer sees every frame once, intact, in each producer's own order.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_producers_never_tear_or_lose_a_frame() {
-        use std::sync::Arc;
-        use std::time::Duration;
-        const PRODUCERS: usize = 8;
-        const EACH: u32 = 300;
-        let (face, handle) = anon_pair(94, 16, 64);
-        let face = Arc::new(face);
-        let tagged = |p: usize, seq: u32| {
-            let mut v = vec![p as u8; 48];
-            v[0] = ndn_transport::SIDE_MARKER;
-            v[1..5].copy_from_slice(&seq.to_be_bytes());
-            Bytes::from(v)
-        };
-        let rt = tokio::runtime::Handle::current();
-        // Producers stop when the test ends, whichever way: a failed assertion must not
-        // leave threads spinning on a ring nobody drains.
-        struct Stop(Arc<std::sync::atomic::AtomicBool>);
-        impl Drop for Stop {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Relaxed);
-            }
-        }
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let _stop_on_exit = Stop(Arc::clone(&stop));
-        let mut pushers = Vec::new();
-        for p in 0..PRODUCERS {
-            let (face, rt, stop) = (Arc::clone(&face), rt.clone(), Arc::clone(&stop));
-            pushers.push(tokio::task::spawn_blocking(move || {
-                for seq in 0..EACH {
-                    let frame = tagged(p, seq);
-                    if p % 2 == 0 {
-                        loop {
-                            match face.forward_side(frame.clone(), SideClass::Datagram) {
-                                Ok(()) => break,
-                                Err(SideRefused::Full) if !stop.load(Ordering::Relaxed) => {
-                                    std::thread::yield_now()
-                                }
-                                Err(_) => return,
-                            }
-                        }
-                    } else if rt
-                        .block_on(tokio::time::timeout(
-                            Duration::from_secs(10),
-                            face.send_bytes(frame),
-                        ))
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            }));
-        }
-        let mut next = [0u32; PRODUCERS];
-        let reading = async {
-            for _ in 0..PRODUCERS as u32 * EACH {
-                let got = handle.recv_bytes().await.expect("the ring is open");
-                assert_eq!(got.len(), 48, "a frame is whole");
-                let p = got[5] as usize;
-                assert!(
-                    got[5..].iter().all(|b| *b == p as u8) && p < PRODUCERS,
-                    "a frame is one producer's, not two interleaved"
-                );
-                let seq = u32::from_be_bytes(got[1..5].try_into().unwrap());
-                assert_eq!(seq, next[p], "producer {p}'s frames arrive in its order");
-                next[p] += 1;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(30), reading)
-            .await
-            .expect("every frame arrived");
-        for pusher in pushers {
-            pusher.await.unwrap();
-        }
-        assert!(handle.try_recv().is_none(), "no frame twice");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -941,11 +941,19 @@ mod tests {
     }
 
     /// What each shared-memory face carries, as the forwarder and a sender that asks see it: the
-    /// ordered, reliable ring of two processes (`SpscFace`) carries both classes, the lossy
-    /// broadcast ring's writer the datagram class only, and its reader nothing.
+    /// ordered, reliable ring pair of two processes (`SpscFace`) carries both classes once its
+    /// app opened the channel lanes, the lossy broadcast ring's writer the datagram class
+    /// only, and its reader nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_shared_memory_faces_report_which_side_classes_they_carry() {
-        let (spsc, _fds) = crate::spsc::SpscFace::create_anon_with(FaceId(90), 16, 256).unwrap();
+        let (spsc, fds) =
+            crate::spsc::SpscFace::create_anon_channel_with(FaceId(90), 16, 256).unwrap();
+        assert!(
+            !spsc.side_carries(SideClass::Datagram) && !spsc.side_carries(SideClass::Stream),
+            "nothing until the app opens the lanes"
+        );
+        let app = crate::spsc::SpscHandle::from_channel_fds(fds).unwrap();
+        assert!(app.open_channel());
         assert!(spsc.side_carries(SideClass::Datagram) && spsc.side_carries(SideClass::Stream));
         let name = ring_name("carries");
         let writer = RingFace::offer(FaceId(1), &name, &SECRET, 300)

@@ -11,9 +11,10 @@ classification = "extension"
 [dependencies]
 ndn-ipc        = { workspace = true }
 ndn-face-shm   = { workspace = true }
+ndn-transport  = { workspace = true }
 async-trait    = { workspace = true }
 bytes          = { workspace = true, features = ["std"] }
-tokio          = { workspace = true, features = ["rt"] }
+tokio          = { workspace = true, features = ["rt", "macros"] }
 tokio-util     = { workspace = true }
 
 [lints]
