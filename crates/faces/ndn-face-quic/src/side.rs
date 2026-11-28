@@ -491,6 +491,12 @@ impl SideCarrier {
         }
     }
 
+    /// The link's record pool (a test takes buffers of it as the reader's records do).
+    #[cfg(test)]
+    pub(crate) fn record_pool(&self) -> FramePool {
+        self.record_pool.clone()
+    }
+
     /// Change [`STREAM_STALL`] for this link (at least a millisecond).
     pub(crate) fn set_stream_stall(&self, stall: Duration) {
         let ms = u64::try_from(stall.as_millis()).unwrap_or(u64::MAX).max(1);
@@ -1064,14 +1070,20 @@ async fn side_writer(side: Arc<SideCarrier>) {
 /// Empty the link's record pool of what no record has used, for the life of the link: a
 /// timer of its own, not the reader's, since the buffers of the last frames come back after
 /// the reader has stopped (the peer finished its stream, the link stopped carrying, the
-/// reader is held up handing a frame on) and nothing else would free them.
+/// reader is held up handing a frame on) and nothing else would free them. When the link
+/// ends the pool is **closed**: a buffer still held in a frame (the heap keeps one for its
+/// checkpoint) comes back after the end, and with no timer left it would sit in the pool for
+/// as long as the link's handle lives.
 async fn side_pool_sweeper(side: Arc<SideCarrier>) {
     loop {
         tokio::select! {
             () = tokio::time::sleep(SWEEP_EVERY) => {
                 side.record_pool.sweep();
             }
-            _ = side.connection.closed() => return,
+            _ = side.connection.closed() => {
+                side.record_pool.close();
+                return;
+            }
         }
     }
 }

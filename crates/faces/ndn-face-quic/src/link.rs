@@ -1633,4 +1633,38 @@ mod tests {
             "a queued datagram takes its payload and one record"
         );
     }
+
+    /// A buffer a record still held when the link ended (the heap keeps a frame for its
+    /// checkpoint) comes back to the link's record pool afterwards, and nothing sweeps the pool
+    /// of a link that ended: it must be freed, not kept, whenever it returns (security review L2).
+    #[tokio::test]
+    async fn a_record_buffer_that_returns_after_the_link_ended_is_freed_not_kept() {
+        let (dialer, listener) = (endpoint(1, false), endpoint(2, true));
+        let (mut d, mut l) = handshaken(&dialer, &listener).await;
+        hellos(&mut d, &mut l, (hello(1), hello(1))).await;
+        let (a, _b) = admitted(d, l, (carrying(), carrying())).await;
+        let pool = a.handle.side.record_pool();
+        // A frame the heap still holds: its buffer is out of the pool when the link ends.
+        let mut held = pool.take(100_000);
+        held.extend_from_slice(&[7u8; 100_000]);
+        let frame = held.freeze();
+        a.handle
+            .close(CloseReason::Shutdown, "the test ends the link");
+        let _ = a.handle.closed().await;
+        // The link's own task has seen the end and closed the pool (a condition, not a delay).
+        let seen = std::time::Instant::now();
+        while !pool.is_closed() {
+            assert!(
+                seen.elapsed() < T,
+                "the link ended and its record pool was never closed"
+            );
+            tokio::task::yield_now().await;
+        }
+        drop(frame);
+        let stats = pool.stats();
+        assert_eq!(
+            stats.idle_bytes, 0,
+            "a buffer returned after the link ended was kept by a pool no task sweeps: {stats:?}"
+        );
+    }
 }
