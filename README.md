@@ -3,7 +3,8 @@
 Extensions for the [ndn-rs](https://github.com/Quarmire/ndn-rs) core library —
 everything non-standard or optional, grouped by domain:
 
-- `crates/faces/` — non-standard faces: serial, SHM, Bluetooth, AF_XDP, QUIC
+- `crates/faces/` — non-standard faces: serial, SHM (`ndn-face-shm`; `ndn-ring-host`
+  runs its same-host channel rings for `ndn-heap` nodes, Linux only), Bluetooth, AF_XDP, QUIC
   (`ndn-face-quic`, with link admission in `ndn-link`), WebSocket, WebRTC,
   WebTransport, monitor-mode Wi-Fi, BLE-adv, Wi-Fi Aware, LoRa, …
   (named-radio docs index:

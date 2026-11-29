@@ -20,6 +20,7 @@ members = [
     "crates/faces/ndn-face-serial",
     "crates/faces/ndn-face-websocket",
     "crates/faces/ndn-face-shm",
+    "crates/faces/ndn-ring-host",
     "crates/faces/ndn-face-bluetooth",
     "crates/faces/ndn-face-afxdp",
     "crates/faces/ndn-face-webtransport",
@@ -63,6 +64,7 @@ default-members = [
     "crates/faces/ndn-face-serial",
     "crates/faces/ndn-face-websocket",
     "crates/faces/ndn-face-shm",
+    "crates/faces/ndn-ring-host",
     "crates/faces/ndn-face-bluetooth",
     "crates/faces/ndn-face-afxdp",
     "crates/faces/ndn-face-webtransport",
@@ -137,6 +139,7 @@ ndn-face-local        = { path = "../ndn-rs/crates/faces/ndn-face-local" }
 ndn-face             = { path = "../ndn-rs/crates/faces/ndn-face" }
 ndn-observability     = { path = "../ndn-rs/crates/platform/ndn-observability" }
 ndn-face-shm         = { path = "crates/faces/ndn-face-shm" }
+ndn-ring-host        = { path = "crates/faces/ndn-ring-host" }
 ndn-face-bluetooth   = { path = "crates/faces/ndn-face-bluetooth" }
 ndn-face-webrtc       = { path = "crates/faces/ndn-face-webrtc" }
 # Radio foundation crates — relocated from ndn-rs crates/core to the radio

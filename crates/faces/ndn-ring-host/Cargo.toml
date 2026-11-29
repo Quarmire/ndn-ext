@@ -1,0 +1,42 @@
+[package]
+name = "ndn-ring-host"
+description = "The host of same-host channel rings for ndn-heap nodes (SHAPES-RING stage 4): a CarrierHost over ndn-face-shm's broadcast ring pair, bound at the host's forwarder so it carries the frames to links; Linux only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.scope]
+classification = "extension"
+
+[dependencies]
+ndn-heap = { workspace = true }
+ndn-engine = { workspace = true }
+ndn-transport = { workspace = true }
+ndn-foundation-types = { workspace = true, features = ["std"] }
+bytes = { workspace = true, features = ["std"] }
+futures = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time", "net", "sync"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+getrandom = { workspace = true }
+
+# The ring exists on Linux only (an eventfd no reader reads, memfd seals): elsewhere the crate
+# builds without it and its host refuses both calls.
+[target.'cfg(target_os = "linux")'.dependencies]
+ndn-face-shm = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full", "test-util"] }
+# tests/node_rings.rs: two data-layer nodes (`ndn-heap`) on forwarders of their own (`ndn-engine`,
+# `ndn-app`, `ndn-namespace`, `ndn-sync`), joined by a real QUIC link, the ring between them.
+ndn-app = { workspace = true }
+ndn-namespace = { workspace = true }
+ndn-sync = { workspace = true }
+ndn-security = { workspace = true }
+ndn-face-quic = { path = "../ndn-face-quic" }
+async-trait = { workspace = true }
+# RUST_LOG shows what the nodes and the forwarders log while a test runs.
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true
