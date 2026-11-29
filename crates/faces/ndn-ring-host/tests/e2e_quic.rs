@@ -963,17 +963,18 @@ async fn nothing_more(who: &str, items: &mut Items) {
 
 // ---- Reliable, 1 KiB x 2,000 and a fragmented 600 KiB message, every item verified ----
 
-/// `Trust::Verified` readers hold what no checkpoint has listed yet, and a reader of small frames
-/// can hold about 1 MiB of it (the sealed copy a checkpoint judges and the opened frame waiting to
-/// be given, both charged): a sender that leaves more uncovered makes the reader shed the oldest,
-/// told `Lagged` (ndn-heap `checkpoint_flow_tests::a_verified_reliable_reader_loses_nothing_of_what_an_honest_sender_leaves_uncovered`,
-/// ignored: the limit is recorded in `/tmp/ring34/RingE2E.md`). So the writer here is paced: 400
-/// messages (about 440 KiB) and then the readers have all of them, which a checkpoint listed. The
-/// unpaced burst is the next test, read with `Trust::Prompt`.
+/// `Trust::Verified` readers hold what no checkpoint has listed yet: the sealed copy a checkpoint
+/// judges and the opened frame waiting to be given, each counted against its own 4 MiB (ndn-heap
+/// `verify.rs`, channel.md §15.4), and the sender cuts a checkpoint every 512 KiB it writes, so
+/// what an honest sender leaves uncovered always fits. The writer is **unpaced**: 2,000 messages
+/// back to back, then a fragmented 600 KiB one, and every reader has all of them, each listed by a
+/// checkpoint before it was given. (Before that cure the reader shed the oldest frames past about
+/// 1 MiB uncovered, told `Lagged`, and this test paced its writer in waves of 400 messages:
+/// channel.md §13.12 item 82.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reliable_verified_reaches_two_local_readers_and_a_remote_node_in_order_once_and_leaves_the_sender_once()
  {
-    let (waves, wave) = (5u32, 400u32);
+    let total = 2_000u32;
     let big_size = 600 * 1024;
     let rig = Rig::new(None).await;
     let items = verified_items(&rig);
@@ -997,30 +998,27 @@ async fn reliable_verified_reaches_two_local_readers_and_a_remote_node_in_order_
 
     let path = name("/r");
     let started = Instant::now();
-    let mut items = items;
-    for w in 0..waves {
-        let range = w * wave..(w + 1) * wave;
-        let emitting = async {
-            for i in range.clone() {
-                rig.bob_heap
-                    .emit(&path, payload(i, 1024), EmitOptions::reliable())
-                    .await
-                    .expect("bob is a writer");
-            }
-        };
-        let [carol, dave, erin] = items;
-        let ((), carol, dave, erin) = tokio::time::timeout(Duration::from_secs(60), async {
+    let emitting = async {
+        for i in 0..total {
+            rig.bob_heap
+                .emit(&path, payload(i, 1024), EmitOptions::reliable())
+                .await
+                .expect("bob is a writer");
+        }
+    };
+    let [carol, dave, erin] = items;
+    let ((), mut carol, mut dave, mut erin) =
+        tokio::time::timeout(Duration::from_secs(80), async {
             tokio::join!(
                 emitting,
-                read_run("carol", carol, &path, 1024, range.clone(), true),
-                read_run("dave", dave, &path, 1024, range.clone(), true),
-                read_run("erin", erin, &path, 1024, range.clone(), true)
+                read_run("carol", carol, &path, 1024, 0..total, true),
+                read_run("dave", dave, &path, 1024, 0..total, true),
+                read_run("erin", erin, &path, 1024, 0..total, true)
             )
         })
         .await
-        .unwrap_or_else(|_| panic!("wave {w}: every reader has every message"));
-        items = [carol, dave, erin];
-    }
+        .expect("every reader has every message, none told lost");
+    let mut items = [&mut carol, &mut dave, &mut erin];
 
     // 600 KiB is a run of fragments, each a stream frame of the ring, put together whole at all
     // three, each checked.
@@ -1042,13 +1040,12 @@ async fn reliable_verified_reaches_two_local_readers_and_a_remote_node_in_order_
         nothing_more(who, it).await;
     }
     eprintln!(
-        "reliable (verified): {} x 1 KiB and a 600 KiB message to 3 readers in {:?}",
-        waves * wave,
+        "reliable (verified): {total} x 1 KiB and a 600 KiB message to 3 readers in {:?}",
         started.elapsed()
     );
 
     let f = converged(&rig, &info, &base, true).await;
-    assert_left_once(&rig, &info, &f, (waves * wave) as u64 + 1);
+    assert_left_once(&rig, &info, &f, total as u64 + 1);
     assert!(
         ring.stats().stream_published >= 5,
         "the big message is a run of stream frames: {:?}",
@@ -1056,17 +1053,16 @@ async fn reliable_verified_reaches_two_local_readers_and_a_remote_node_in_order_
     );
 }
 
-/// The same channel, unpaced and unchecked: 5,000 messages back to back are every message, in
-/// order, once, at the two local readers and over the link, as `Trust::Prompt` takes them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reliable_burst_of_5000_reaches_two_local_readers_and_a_remote_node_in_order_once_and_leaves_the_sender_once()
- {
+/// The same channel, unpaced: 5,000 messages back to back are every message, in order, once, at
+/// the two local readers and over the link, as `trust` takes them (`Prompt` delivers at once,
+/// `Verified` after a checkpoint listed each: the same frames, the same count).
+async fn reliable_burst_of_5000(trust: Trust) {
     let total = 5_000u32;
     let rig = Rig::new(None).await;
     let items = [
-        live(&rig.carol_heap, Trust::Prompt),
-        live(&rig.dave_heap, Trust::Prompt),
-        live(&rig.erin_heap, Trust::Prompt),
+        live(&rig.carol_heap, trust),
+        live(&rig.dave_heap, trust),
+        live(&rig.erin_heap, trust),
     ];
     let info = ask_all(&rig, ChannelMode::Reliable).await;
     for (who, it) in ["carol", "dave", "erin"].into_iter().zip(&items) {
@@ -1076,6 +1072,7 @@ async fn reliable_burst_of_5000_reaches_two_local_readers_and_a_remote_node_in_o
     let base = baseline(&rig, &info).await;
 
     let path = name("/r");
+    let verified_only = trust == Trust::Verified;
     let emitting = async {
         for i in 0..total {
             rig.bob_heap
@@ -1090,15 +1087,15 @@ async fn reliable_burst_of_5000_reaches_two_local_readers_and_a_remote_node_in_o
         tokio::time::timeout(Duration::from_secs(80), async {
             tokio::join!(
                 emitting,
-                read_run("carol", carol, &path, 1024, 0..total, false),
-                read_run("dave", dave, &path, 1024, 0..total, false),
-                read_run("erin", erin, &path, 1024, 0..total, false)
+                read_run("carol", carol, &path, 1024, 0..total, verified_only),
+                read_run("dave", dave, &path, 1024, 0..total, verified_only),
+                read_run("erin", erin, &path, 1024, 0..total, verified_only)
             )
         })
         .await
         .expect("every reader has every message");
     eprintln!(
-        "reliable (burst): {total} x 1 KiB to 3 readers in {:?}",
+        "reliable (burst, {trust:?}): {total} x 1 KiB to 3 readers in {:?}",
         started.elapsed()
     );
     for (who, it) in [
@@ -1110,6 +1107,18 @@ async fn reliable_burst_of_5000_reaches_two_local_readers_and_a_remote_node_in_o
     }
     let f = converged(&rig, &info, &base, true).await;
     assert_left_once(&rig, &info, &f, total as u64);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reliable_burst_of_5000_reaches_two_local_readers_and_a_remote_node_in_order_once_and_leaves_the_sender_once()
+ {
+    reliable_burst_of_5000(Trust::Prompt).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reliable_verified_burst_of_5000_reaches_two_local_readers_and_a_remote_node_in_order_once_and_leaves_the_sender_once()
+ {
+    reliable_burst_of_5000(Trust::Verified).await;
 }
 
 // ---- Latest, 64 B and 64 KiB, a paced writer; frames put into the ring that are not the sender's ----
