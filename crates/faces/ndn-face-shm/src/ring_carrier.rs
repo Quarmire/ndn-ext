@@ -74,6 +74,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 use bytes::Bytes;
 use ndn_foundation_types::Name;
@@ -86,8 +87,8 @@ use ndn_transport::{
 use crate::ShmError;
 use crate::ring_dir::{RingDir, RingDirError};
 use crate::spsc::{
-    BroadcastReader, BroadcastWriter, RING_WATCHDOG, RingAccess, RingRole, RingTiming,
-    STREAM_FRAME_MAX, ShmToken, StreamItem, StreamRefusal, connect_broadcast_handoff,
+    BroadcastReader, BroadcastWriter, RELAY_SLOT_TAKEN, RING_WATCHDOG, RingAccess, RingRole,
+    RingTiming, STREAM_FRAME_MAX, ShmToken, StreamItem, StreamRefusal, connect_broadcast_handoff,
     serve_broadcast_handoff,
 };
 
@@ -120,6 +121,30 @@ pub const ATTACH_TRIES: u32 = 100;
 /// The pause between attach attempts.
 pub const ATTACH_PAUSE: Duration = Duration::from_millis(20);
 
+/// How many frames a reader's receive call skips (malformed, wrong class, a gap) before it yields to
+/// the runtime: a writer that publishes nothing but frames the face drops must not hold the reader's
+/// task, and with it a cancel or a face removal, for as long as it floods. Every skipped frame is
+/// counted.
+const SKIPS_PER_TURN: u32 = 16;
+
+/// File descriptors the **writer's end** of a ring holds, at most: the two sealed lane regions it
+/// hands out, the ring's wake and room eventfds, the room waiter's clone (made at the first wait on
+/// the room eventfd), the control socket's listener and the socket directory: 7. Each reader in place
+/// holds [`FDS_PER_RING_PLACE`] more on this end. A host that offers rings and a forwarder that binds
+/// them cap what they hold by `RLIMIT_NOFILE` with these (the 1 GiB [`RingBudget`] counts octets of
+/// address space, never descriptors): an in-process ring with the forwarder's relay reader costs
+/// `FDS_PER_RING_WRITER + FDS_PER_RING_PLACE + FDS_PER_RING_READER` = 11, and each audience reader of
+/// it, in any process, 1 more on the writer's side.
+pub const FDS_PER_RING_WRITER: usize = 7;
+
+/// File descriptors a **reader's end** of a ring holds: the wake eventfd, the room eventfd and the
+/// liveness link. (Its regions are mapped and their descriptors closed.)
+pub const FDS_PER_RING_READER: usize = 3;
+
+/// File descriptors the writer's end holds for each reader in place: the writer's end of its liveness
+/// link.
+pub const FDS_PER_RING_PLACE: usize = 1;
+
 /// The secret a ring's attach is gated by: 32 octets from a CSPRNG, one per ring.
 pub type RingSecret = [u8; 32];
 
@@ -129,9 +154,19 @@ pub type RingSecret = [u8; 32];
 /// frames touched.
 pub const RING_BUDGET: u64 = 1 << 30;
 
-/// A host's budget of ring capacity: every ring a host offers holds a lease on its capacity for as
-/// long as it lives, and a ring that would take the host past its limit is refused
+/// A host's budget of ring capacity: every ring a host offers holds a lease on its capacity until its
+/// writer end drops, and a ring that would take the host past its limit is refused
 /// ([`RingError::BudgetSpent`]).
+///
+/// **What it does not count.** The lease is returned at the writer's drop, **not at the last
+/// unmap**: the lanes are memfds, and a reader that stays attached (a same-user process that holds
+/// the audience secret and never leaves) keeps them mapped, and so charged to the host's memory
+/// cgroup, after the lease is back and the host has offered more. The budget is also **bytes of
+/// address space and never file descriptors**: a ring costs [`FDS_PER_RING_WRITER`] on the writer
+/// and [`FDS_PER_RING_PLACE`] more for each reader in place, a reader [`FDS_PER_RING_READER`]
+/// ([`RingFace::fds_held`] is the live count); a host and a forwarder cap the rings they hold by
+/// `RLIMIT_NOFILE` with those numbers. Both are residuals of the same-user model (an audience
+/// secret holder is the owner's own user), not defended.
 #[derive(Debug)]
 pub struct RingBudget {
     limit: u64,
@@ -230,6 +265,14 @@ pub enum RingError {
          may have taken the ring's name"
     )]
     Refused,
+    /// The ring's relay slot is held by another forwarder: one forwarder per ring carries it to
+    /// links, and a second is refused by the owner. A kind of its own so that a caller maps it
+    /// without reading the owner's words.
+    #[error(
+        "the ring's relay slot is taken by another forwarder: one forwarder per ring carries it to \
+         links; stop the other, or attach as an audience reader"
+    )]
+    RelaySlotTaken,
     /// The ring's owner had no place for this reader, or could not set one up: it said why.
     #[error("the ring's owner declined the attach: {0}")]
     Declined(String),
@@ -430,7 +473,8 @@ enum End {
         sock: String,
         /// The inode of the socket this ring bound: only that one is removed when the face ends.
         ino: Option<u64>,
-        /// The capacity this ring holds on its host's budget.
+        /// The capacity this ring holds on its host's budget: returned when the writer drops, not
+        /// when the last reader unmaps (see [`RingBudget`]).
         _lease: BudgetLease,
         /// Whether the ring has a relay slot ([`RingConfig::relay_secret`] was set).
         relay: bool,
@@ -457,7 +501,7 @@ pub struct RingFace {
 }
 
 /// What a ring's owner sets beyond its name, its secret and its frame limit.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RingConfig {
     /// The flow-control clocks readers of the stream lane are held to.
     pub timing: RingTiming,
@@ -467,6 +511,20 @@ pub struct RingConfig {
     /// The ring's relay secret: whoever proves it ([`RingFace::attach_relay`]) holds the ring's one
     /// relay slot. `None`: the ring has no relay slot.
     pub relay_secret: Option<RingSecret>,
+}
+
+impl std::fmt::Debug for RingConfig {
+    /// Everything but the relay secret, which is shown as present or absent and never as itself.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RingConfig")
+            .field("timing", &self.timing)
+            .field("budget", &self.budget)
+            .field(
+                "relay_secret",
+                &self.relay_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl Default for RingConfig {
@@ -595,7 +653,7 @@ impl RingFace {
             id,
             ring,
             secret,
-            Some(relay_capability_token(ring, relay_secret)),
+            Some(Zeroizing::new(relay_capability_token(ring, relay_secret))),
         )
         .await
     }
@@ -604,7 +662,7 @@ impl RingFace {
         id: FaceId,
         ring: &Name,
         secret: &[u8],
-        relay: Option<ShmToken>,
+        relay: Option<Zeroizing<ShmToken>>,
     ) -> Result<Self, RingError> {
         let sock = socket_name(ring);
         let dir = match RingDir::open(false)? {
@@ -620,13 +678,13 @@ impl RingFace {
             }
         };
         let path = dir.socket_path(&sock);
-        let capability = capability_token(ring, secret);
+        let capability = Zeroizing::new(capability_token(ring, secret));
         let started = std::time::Instant::now();
         let mut tried = 0u32;
         let fds = loop {
-            let (p, cap, rel) = (path.clone(), capability, relay);
+            let (p, cap, rel) = (path.clone(), capability.clone(), relay.clone());
             let attempt = tokio::task::spawn_blocking(move || {
-                connect_broadcast_handoff(&p, &cap, rel.as_ref())
+                connect_broadcast_handoff(&p, &cap, rel.as_deref())
             })
             .await
             .map_err(|e| RingError::Io(std::io::Error::other(format!("join: {e}"))))?;
@@ -634,6 +692,9 @@ impl RingFace {
                 Ok(parts) => break parts,
                 Err(ShmError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                     return Err(RingError::Refused);
+                }
+                Err(ShmError::Refused(why)) if why == RELAY_SLOT_TAKEN => {
+                    return Err(RingError::RelaySlotTaken);
                 }
                 Err(ShmError::Refused(why)) => return Err(RingError::Declined(why)),
                 Err(ShmError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
@@ -800,6 +861,7 @@ impl RingFace {
         let End::Reader { reader } = &self.end else {
             return std::future::pending().await;
         };
+        let mut skipped = 0u32;
         loop {
             if self.stream_ended.load(Ordering::Acquire) {
                 return Err(FaceError::Closed);
@@ -816,6 +878,11 @@ impl RingFace {
                         return Ok(StreamItem::Frame(frame));
                     }
                     self.malformed.fetch_add(1, Ordering::Relaxed);
+                    skipped += 1;
+                    if skipped >= SKIPS_PER_TURN {
+                        skipped = 0;
+                        tokio::task::yield_now().await;
+                    }
                 }
             }
         }
@@ -870,6 +937,19 @@ impl RingFace {
                 ring: Arc::clone(ring),
             }),
             _ => None,
+        }
+    }
+
+    /// File descriptors this end holds now, for a host's or a forwarder's `RLIMIT_NOFILE` check: a
+    /// reader holds [`FDS_PER_RING_READER`]; a writer holds the ring's lane regions, its eventfds and
+    /// its control socket (up to [`FDS_PER_RING_WRITER`]) and [`FDS_PER_RING_PLACE`] for each reader
+    /// in place. Regions that are mapped hold none; the descriptors of a hand-over in progress are
+    /// transient and not counted.
+    pub fn fds_held(&self) -> usize {
+        match &self.end {
+            // The control socket's listener and the socket directory come with the ring's tasks.
+            End::Writer { ring, .. } => ring.fds_held() + 2,
+            End::Reader { .. } => FDS_PER_RING_READER,
         }
     }
 
@@ -1189,10 +1269,17 @@ impl Transport for RingFace {
     /// sequences; [`recv_stream`](Self::recv_stream) tells a gap in place). `Err(Closed)` once the lane
     /// has ended.
     async fn recv_side_stream(&self) -> Result<Bytes, FaceError> {
+        let mut skipped = 0u32;
         loop {
             match self.recv_stream().await? {
                 StreamItem::Frame(frame) => return Ok(Bytes::from(frame)),
-                StreamItem::Gap(_) => {}
+                StreamItem::Gap(_) => {
+                    skipped += 1;
+                    if skipped >= SKIPS_PER_TURN {
+                        skipped = 0;
+                        tokio::task::yield_now().await;
+                    }
+                }
             }
         }
     }
@@ -1205,6 +1292,7 @@ impl Transport for RingFace {
         let End::Reader { reader } = &self.end else {
             return std::future::pending().await;
         };
+        let mut skipped = 0u32;
         loop {
             if self.ended.load(Ordering::Acquire) {
                 return Err(FaceError::Closed);
@@ -1226,6 +1314,11 @@ impl Transport for RingFace {
                 }
                 Read::Malformed => {
                     self.malformed.fetch_add(1, Ordering::Relaxed);
+                    skipped += 1;
+                    if skipped >= SKIPS_PER_TURN {
+                        skipped = 0;
+                        tokio::task::yield_now().await;
+                    }
                 }
             }
         }
@@ -2009,9 +2102,11 @@ mod tests {
 
         // One forwarder per ring.
         match RingFace::attach_relay(FaceId(5), &name, &SECRET, &[0x33; 32]).await {
-            Err(RingError::Declined(why)) => assert!(
-                why.contains("relay slot is taken by another forwarder"),
-                "{why}"
+            Err(e @ RingError::RelaySlotTaken) => assert!(
+                e.to_string()
+                    .contains("relay slot is taken by another forwarder")
+                    && e.to_string().contains("one forwarder per ring"),
+                "{e}"
             ),
             other => panic!("a second relay got: {:?}", other.map(|f| f.role())),
         }

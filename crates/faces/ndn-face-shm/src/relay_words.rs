@@ -194,9 +194,23 @@ impl BroadcastWriter {
     /// again" and never as a fact, so a stream reader's write costs a look at one word and nothing
     /// else.
     pub async fn datagram_room(&self) {
+        let mut guard = WakeGuard::default();
+        let mut woke = false;
         loop {
+            self.dgram_looks.fetch_add(1, Ordering::Relaxed);
             if !self.relay_datagram_held() {
                 return;
+            }
+            if woke {
+                // Woken, and still held: a wake that cleared nothing (a reader writing the room
+                // eventfd for nothing counts toward the guard that the readers' wake uses).
+                self.dgram_spurious.fetch_add(1, Ordering::Relaxed);
+                guard.note_empty(Instant::now());
+            }
+            woke = false;
+            if guard.polling(Instant::now()) {
+                tokio::time::sleep(POLL_EVERY).await;
+                continue;
             }
             match self.room_rx() {
                 Ok(rx) => {
@@ -204,6 +218,7 @@ impl BroadcastWriter {
                         edge = rx.readable() => {
                             if let Ok(mut g) = edge {
                                 g.clear_ready();
+                                woke = true;
                             }
                         }
                         _ = tokio::time::sleep(RING_WATCHDOG) => {}
@@ -212,5 +227,19 @@ impl BroadcastWriter {
                 Err(_) => tokio::time::sleep(RING_WATCHDOG).await,
             }
         }
+    }
+
+    /// Looks [`datagram_room`](Self::datagram_room) has made at the relay's datagram hold over the
+    /// ring's life: one per wake or poll while a hold is set, so a flood of room writes shows here
+    /// (bounded by the guard at about a thousand a second).
+    pub fn datagram_room_looks(&self) -> u64 {
+        self.dgram_looks.load(Ordering::Relaxed)
+    }
+
+    /// Wakes of [`datagram_room`](Self::datagram_room) that found the hold still set (a reader
+    /// writing the room eventfd without clearing it); 64 in a row inside 10 ms turn the wait into
+    /// a 1 ms poll for 100 ms.
+    pub fn datagram_room_spurious_wakes(&self) -> u64 {
+        self.dgram_spurious.load(Ordering::Relaxed)
     }
 }

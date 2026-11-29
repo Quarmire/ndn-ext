@@ -482,3 +482,139 @@ async fn the_forwarders_stream_wait_is_declared_in_the_stream_hold_word_and_is_n
     });
     assert!(!view.stream_wait_declared());
 }
+
+/// **Review F2.** A hostile writer's frames that the face drops (malformed, wrong class) must not
+/// keep the reader's task in `recv_bytes` for as long as the flood lasts: after a bounded number of
+/// skipped frames the call yields, so a `select!` with a cancel or a timer is polled. One poll of the
+/// future with a hundred skippable frames waiting must come back `Pending`, every frame counted.
+#[tokio::test(flavor = "current_thread")]
+async fn a_flood_of_malformed_frames_makes_recv_bytes_yield_every_few_skips() {
+    use std::task::{Context, Waker};
+    let (writer, relay, _audience) = ring_of("flood", &config()).await;
+    let End::Writer { ring, .. } = &writer.end else {
+        panic!("a writer")
+    };
+    let junk = Bytes::from(vec![0x01u8; 80]);
+    for _ in 0..100 {
+        ring.publish(&junk);
+    }
+    let good = of_kind(SideKind::Data, SideClass::Datagram, 80);
+    ring.publish(&good);
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut recv = std::pin::pin!(relay.recv_bytes());
+    assert!(
+        recv.as_mut().poll(&mut cx).is_pending(),
+        "one poll skipped all hundred frames without yielding: a flood pins the task"
+    );
+    assert!(
+        relay.stats().malformed <= 64,
+        "{} frames skipped in one turn",
+        relay.stats().malformed
+    );
+    // It goes on, and every frame is counted and the good one still arrives.
+    assert_eq!(recv.await.unwrap(), good);
+    assert_eq!(relay.stats().malformed, 100);
+}
+
+/// **Review F2**, the stream lane: the same bound on `recv_side_stream`'s skipped frames (a
+/// datagram-class frame in the stream lane is malformed there).
+#[tokio::test(flavor = "current_thread")]
+async fn a_flood_of_wrong_class_frames_makes_the_stream_read_yield_every_few_skips() {
+    use std::task::{Context, Waker};
+    let (writer, relay, _audience) = ring_of("floodstream", &config()).await;
+    let End::Writer { ring, .. } = &writer.end else {
+        panic!("a writer")
+    };
+    let wrong = of_kind(SideKind::Data, SideClass::Datagram, 80);
+    for _ in 0..25 {
+        ring.try_send_stream(&wrong).unwrap();
+    }
+    let good = of_kind(SideKind::Data, SideClass::Stream, 80);
+    ring.try_send_stream(&good).unwrap();
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut recv = std::pin::pin!(relay.recv_side_stream());
+    assert!(
+        recv.as_mut().poll(&mut cx).is_pending(),
+        "one poll skipped every wrong-class frame without yielding"
+    );
+    assert!(relay.stats().malformed < 25);
+    assert_eq!(recv.await.unwrap(), good);
+    assert_eq!(relay.stats().malformed, 25);
+}
+
+/// **Review F2**, live: under a writer that never stops publishing malformed frames, a `select!`
+/// with a timer (what a cancel or a face removal is) fires on a current-thread runtime.
+#[test]
+fn a_cancel_is_seen_under_a_continuous_flood_of_malformed_frames() {
+    use std::sync::atomic::AtomicBool;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread_stop = Arc::clone(&stop);
+    let runtime = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (writer, relay, _audience) = ring_of("floodcancel", &config()).await;
+            let End::Writer { ring, .. } = &writer.end else {
+                panic!("a writer")
+            };
+            let (ring, flood_stop) = (Arc::clone(ring), Arc::clone(&thread_stop));
+            let flood = std::thread::spawn(move || {
+                let junk = vec![0x01u8; 80];
+                while !flood_stop.load(Ordering::Relaxed) {
+                    ring.publish(&junk);
+                }
+            });
+            let cancelled = tokio::select! {
+                _ = relay.recv_bytes() => false,
+                _ = tokio::time::sleep(Duration::from_millis(100)) => true,
+            };
+            tx.send(cancelled).ok();
+            thread_stop.store(true, Ordering::Relaxed);
+            flood.join().unwrap();
+        });
+    });
+    let seen = rx.recv_timeout(Duration::from_secs(10));
+    stop.store(true, Ordering::Relaxed);
+    runtime.join().unwrap();
+    assert_eq!(
+        seen,
+        Ok(true),
+        "the reader's task never reached its timer under a flood of malformed frames"
+    );
+}
+
+/// **Review F8.** A secret-bearing type's `Debug` shows no secret: not as an array, not as hex.
+#[test]
+fn the_debug_of_a_type_that_holds_a_secret_shows_none() {
+    let config = RingConfig {
+        relay_secret: Some([0xC7; 32]),
+        ..RingConfig::default()
+    };
+    let access = RingAccess {
+        relay: Some([0xC7; 32]),
+    };
+    for (what, shown) in [
+        ("RingConfig", format!("{config:?}")),
+        ("RingConfig {:#?}", format!("{config:#?}")),
+        ("RingAccess", format!("{access:?}")),
+        ("RingAccess {:#?}", format!("{access:#?}")),
+    ] {
+        let lower = shown.to_lowercase();
+        assert!(
+            !shown.contains("199, 199") && !shown.contains("199,\n") && !lower.contains("c7c7"),
+            "{what} shows the secret: {shown}"
+        );
+        assert!(
+            lower.contains("redacted"),
+            "{what} says it holds a secret and hides it: {shown}"
+        );
+    }
+    // A config with no relay secret says so: the absence of a secret is not a secret.
+    let none = format!("{:?}", RingConfig::default());
+    assert!(none.contains("relay_secret: None"), "{none}");
+}

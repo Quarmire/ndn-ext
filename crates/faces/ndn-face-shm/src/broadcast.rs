@@ -69,6 +69,11 @@ pub use stream_lane::{
 #[path = "relay_words.rs"]
 mod relay_words;
 
+/// The owner's refusal of a second relay: the one text a client recognises as a kind of its own
+/// (`RingError::RelaySlotTaken`), so that no caller reads the owner's words.
+pub(crate) const RELAY_SLOT_TAKEN: &str = "the ring's relay slot is taken by another forwarder: one \
+     forwarder per ring carries it to links; stop the other, or attach as an audience reader";
+
 const BCAST_MAGIC: u64 = 0x4E44_4E5F_4243_5354; // b"NDN_BCST"
 const BCAST_OFF_TAIL: usize = 64; // in DATA (own cache line)
 const BCAST_OFF_PUBSEQ: usize = 72; // in DATA, beside the tail: the writer's publish counter
@@ -283,6 +288,10 @@ pub struct BroadcastWriter {
     /// Times the relay slot was granted over the ring's life (the writer's own count: a new forwarder
     /// starts its words at zero, and a gate that compares them compares within one epoch).
     relay_slots: AtomicU64,
+    /// Looks [`datagram_room`](Self::datagram_room) made at the relay's hold (each one a lock and a
+    /// clock read), and the wakes among them that found it still held.
+    dgram_looks: AtomicU64,
+    dgram_spurious: AtomicU64,
 }
 
 impl BroadcastWriter {
@@ -359,6 +368,8 @@ impl BroadcastWriter {
             room_spurious: AtomicU64::new(0),
             relay_reserved: std::sync::atomic::AtomicBool::new(false),
             relay_slots: AtomicU64::new(0),
+            dgram_looks: AtomicU64::new(0),
+            dgram_spurious: AtomicU64::new(0),
         })
     }
 
@@ -411,11 +422,7 @@ impl BroadcastWriter {
             )));
         }
         if role == RingRole::Relay && st.consumers.iter().any(|c| c.role == RingRole::Relay) {
-            return Err(ShmError::Refused(
-                "the ring's relay slot is taken by another forwarder: one forwarder per ring \
-                 carries it to links; stop the other, or attach as an audience reader"
-                    .to_owned(),
-            ));
+            return Err(ShmError::Refused(RELAY_SLOT_TAKEN.to_owned()));
         }
         let Some(idx) = (0..self.max_consumers).find(|i| st.consumers.iter().all(|c| c.idx != *i))
         else {
@@ -492,6 +499,13 @@ impl BroadcastWriter {
     /// Keep one place for the relay slot's forwarder: audience readers fill all but one.
     pub fn reserve_relay_slot(&self) {
         self.relay_reserved.store(true, Ordering::Relaxed);
+    }
+
+    /// File descriptors this writer holds now: the two sealed lane regions it hands out, the wake and
+    /// room eventfds, the room waiter's clone once a wait has made it, and the writer's end of each
+    /// reader's liveness link (one per reader in place). The regions it maps hold none.
+    pub fn fds_held(&self) -> usize {
+        4 + usize::from(self.room_rx.get().is_some()) + self.consumer_count()
     }
 
     /// Readers in place now (a reader that has left is not counted).
@@ -1438,13 +1452,29 @@ fn refuse(s: &mut std::os::unix::net::UnixStream, reason: &str) {
 /// is also held to the owner's own user (`SO_PEERCRED`), with no exception: the ring's socket
 /// directory is `0700`, so no other user reaches it, and a descriptor that reached another user
 /// some other way is refused here.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct RingAccess {
     /// The relay capability, [`relay_capability_token`](crate::ring_carrier::relay_capability_token)
     /// of the ring's relay secret: a reader that proves it holds the ring's **relay slot** (the
     /// forwarder that carries the ring to links). `None`: the ring has no relay slot and a request
-    /// for it is refused.
+    /// for it is refused. A capability: it is not shown by `Debug` and is zeroed when this drops.
     pub relay: Option<ShmToken>,
+}
+
+impl std::fmt::Debug for RingAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RingAccess")
+            .field("relay", &self.relay.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+impl Drop for RingAccess {
+    fn drop(&mut self) {
+        if let Some(token) = &mut self.relay {
+            zeroize::Zeroize::zeroize(token);
+        }
+    }
 }
 
 /// Hand-overs one ring runs at once. An authorized peer that holds one of these places and says

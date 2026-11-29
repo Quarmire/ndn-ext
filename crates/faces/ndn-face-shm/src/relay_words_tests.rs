@@ -185,3 +185,48 @@ async fn attaches_count_audience_readers_and_a_new_relay_is_a_new_epoch_with_fre
     second.note_keep();
     assert_eq!(w.relay_keeps(), 1);
 }
+
+/// **Review F9.** An audience reader holds the room eventfd too and can write it in a loop: the
+/// waiter at the relay's hold wakes, looks, finds the hold still set and waits again. It must apply
+/// the reader's own guard (64 empty wakes in 10 ms, then a 1 ms poll for 100 ms), so the flood costs
+/// it about 1,500 looks a second at most (64 and 100 in each 110 ms) and not one per write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_flooding_the_room_eventfd_costs_the_datagram_waiter_at_most_a_thousand_looks_a_second()
+ {
+    let w = std::sync::Arc::new(BroadcastWriter::create(8, 64, 4).unwrap());
+    let relay = reader(&w, RingRole::Relay);
+    let _audience = reader(&w, RingRole::Audience);
+    relay.set_datagram_hold(true);
+    let waiting = {
+        let w = std::sync::Arc::clone(&w);
+        tokio::spawn(async move { w.datagram_room().await })
+    };
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let flood = {
+        let (stop, w) = (std::sync::Arc::clone(&stop), std::sync::Arc::clone(&w));
+        std::thread::spawn(move || {
+            let one = 1u64.to_ne_bytes();
+            while !stop.load(Ordering::Relaxed) {
+                // What an audience reader does with the room eventfd it was handed.
+                unsafe { libc::write(w.room.as_raw_fd(), one.as_ptr().cast(), 8) };
+            }
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    stop.store(true, Ordering::Relaxed);
+    flood.join().unwrap();
+    let looks = w.datagram_room_looks();
+    assert!(
+        looks <= 2_000,
+        "a flood of room writes cost the waiter {looks} looks in a second ({} of them wakes that \
+         found the hold set); the guard bounds it near 1,500",
+        w.datagram_room_spurious_wakes()
+    );
+    assert!(!waiting.is_finished(), "the hold is still set: it waits");
+    // The guard does not cost the real wake: the hold clearing still ends the wait, within a poll.
+    relay.set_datagram_hold(false);
+    tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
+        .expect("the hold clearing wakes the waiter")
+        .unwrap();
+}

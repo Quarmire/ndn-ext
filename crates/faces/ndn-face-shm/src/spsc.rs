@@ -1731,6 +1731,13 @@ struct Handoff {
     per_uid: std::collections::HashMap<Option<u32>, usize>,
 }
 
+impl Drop for Handoff {
+    /// The token is the capability of the control socket: zeroed with the listener that served it.
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.token);
+    }
+}
+
 impl Handoff {
     fn new(listener: tokio::net::UnixListener, token: ShmToken, what: &'static str) -> Self {
         Self {
@@ -4224,6 +4231,8 @@ impl SealedReader {
 #[cfg(target_os = "linux")]
 #[path = "broadcast.rs"]
 mod broadcast;
+#[cfg(target_os = "linux")]
+pub(crate) use broadcast::RELAY_SLOT_TAKEN;
 #[cfg(all(test, target_os = "linux"))]
 use broadcast::bcast_data_size;
 #[cfg(target_os = "linux")]
