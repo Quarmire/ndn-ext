@@ -618,3 +618,89 @@ fn the_debug_of_a_type_that_holds_a_secret_shows_none() {
     let none = format!("{:?}", RingConfig::default());
     assert!(none.contains("relay_secret: None"), "{none}");
 }
+
+/// The writer's end closes the stream lane and writes the end-of-stream frame on the datagram lane.
+/// The engine's face reader takes `recv_bytes` -> `Closed` for the face being gone and cancels the
+/// stream lane's task, so what the stream lane still holds (a message's last frame, an END and the
+/// checkpoint that lists it) must be read first: `recv_bytes` does not answer `Closed` until the
+/// stream lane has been read to its end, bounded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ring_that_closes_at_once_still_delivers_the_stream_frames_it_holds() {
+    const N: usize = 12;
+    let (writer, relay, _audience) = ring_of("closeatonce", &config()).await;
+    let relay = Arc::new(relay);
+    let frames: Vec<Bytes> = (0..N)
+        .map(|i| {
+            let mut v = of_kind(SideKind::Data, SideClass::Stream, 80).to_vec();
+            v[40] = i as u8;
+            Bytes::from(v)
+        })
+        .collect();
+    for f in &frames {
+        writer.forward_side(f.clone(), SideClass::Stream).unwrap();
+    }
+    drop(writer); // closes the stream lane and writes the end-of-stream frame
+
+    // The stream lane's reader takes its time, as one that waits for a sink's room does.
+    let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stream = {
+        let (relay, got) = (Arc::clone(&relay), Arc::clone(&got));
+        tokio::spawn(async move {
+            while let Ok(f) = relay.recv_side_stream().await {
+                got.lock().unwrap().push(f);
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+    };
+    // The face reader: when it is told the face is closed, the engine cancels the stream task.
+    let closed = relay.recv_bytes().await;
+    assert!(matches!(closed, Err(FaceError::Closed)));
+    stream.abort();
+    assert_eq!(
+        *got.lock().unwrap(),
+        frames,
+        "the face was reported closed before its stream lane had been read: frames lost"
+    );
+    assert_eq!(relay.ended_cleanly(), Some(true));
+}
+
+/// A reader that never polls the stream lane and finds nothing in it is not held up by the rule: it
+/// is told the ring ended at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_that_never_reads_the_stream_lane_is_told_the_ring_ended_at_once() {
+    let (writer, relay, _audience) = ring_of("closequiet", &config()).await;
+    drop(writer);
+    let started = std::time::Instant::now();
+    assert!(matches!(relay.recv_bytes().await, Err(FaceError::Closed)));
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(relay.ended_cleanly(), Some(true));
+}
+
+/// A reader that is never going to read the stream frames the ring holds cannot keep the face open
+/// for ever: the wait for the stream lane is bounded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wait_for_an_unread_stream_lane_is_bounded() {
+    let (writer, relay, _audience) = ring_of("closebound", &config()).await;
+    writer
+        .forward_side(
+            of_kind(SideKind::Data, SideClass::Stream, 80),
+            SideClass::Stream,
+        )
+        .unwrap();
+    drop(writer);
+    let started = std::time::Instant::now();
+    let closed = tokio::time::timeout(Duration::from_secs(5), relay.recv_bytes())
+        .await
+        .expect("closed within the bound");
+    assert!(matches!(closed, Err(FaceError::Closed)));
+    assert!(
+        started.elapsed() >= Duration::from_millis(500)
+            && started.elapsed() < Duration::from_secs(4),
+        "an unread frame is waited for, and not for ever: {:?}",
+        started.elapsed()
+    );
+}

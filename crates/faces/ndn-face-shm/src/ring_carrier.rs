@@ -127,6 +127,11 @@ pub const ATTACH_PAUSE: Duration = Duration::from_millis(20);
 /// counted.
 const SKIPS_PER_TURN: u32 = 16;
 
+/// The longest a reader's `recv_bytes` holds back the ring's end for the stream lane to be read to its
+/// end (see `closed_after_stream`): the forwarder's stream task may wait for a sink's room, and a
+/// reader that never reads the lane must not keep the face open for ever.
+const STREAM_DRAIN_WAIT: Duration = Duration::from_secs(2);
+
 /// File descriptors the **writer's end** of a ring holds, at most: the two sealed lane regions it
 /// hands out, the ring's wake and room eventfds, the room waiter's clone (made at the first wait on
 /// the room eventfd), the control socket's listener and the socket directory: 7. Each reader in place
@@ -498,6 +503,12 @@ pub struct RingFace {
     clean: AtomicBool,
     /// The stream lane ended (reader).
     stream_ended: AtomicBool,
+    /// The stream lane has been asked for (reader): someone reads it.
+    stream_polled: AtomicBool,
+    /// Woken when the stream lane has been read to its end (reader).
+    stream_done: tokio::sync::Notify,
+    /// The datagram lane is over: the writer's end-of-stream frame came, or the writer died (reader).
+    lane_over: AtomicBool,
 }
 
 /// What a ring's owner sets beyond its name, its secret and its frame limit.
@@ -738,6 +749,9 @@ impl RingFace {
             ended: AtomicBool::new(false),
             clean: AtomicBool::new(false),
             stream_ended: AtomicBool::new(false),
+            stream_polled: AtomicBool::new(false),
+            stream_done: tokio::sync::Notify::new(),
+            lane_over: AtomicBool::new(false),
         }
     }
 
@@ -861,6 +875,7 @@ impl RingFace {
         let End::Reader { reader } = &self.end else {
             return std::future::pending().await;
         };
+        self.stream_polled.store(true, Ordering::Release);
         let mut skipped = 0u32;
         loop {
             if self.stream_ended.load(Ordering::Acquire) {
@@ -869,6 +884,7 @@ impl RingFace {
             match reader.recv_stream().await {
                 None => {
                     self.stream_ended.store(true, Ordering::Release);
+                    self.stream_done.notify_waiters();
                     return Err(FaceError::Closed);
                 }
                 Some(StreamItem::Gap(g)) => return Ok(StreamItem::Gap(g)),
@@ -886,6 +902,32 @@ impl RingFace {
                 }
             }
         }
+    }
+
+    /// The datagram lane is over (the writer's end-of-stream frame, or the writer died): the ring is
+    /// finished for this reader. The forwarder takes [`Closed`](FaceError::Closed) for the face being
+    /// gone and stops reading **both** lanes, so the stream lane's frames that are still in the ring
+    /// (a message's last frame, an `END`, the checkpoint that lists it) must be read first: this waits
+    /// until the stream lane has been read to its end ([`recv_stream`](Self::recv_stream) answered
+    /// `Closed`), at most [`STREAM_DRAIN_WAIT`]. It does not wait for a lane nobody reads and that
+    /// holds nothing (the host's own reader reads each lane in its own task and ends on its own `END`).
+    async fn closed_after_stream(&self) -> Result<Bytes, FaceError> {
+        if let End::Reader { reader } = &self.end {
+            let unread = reader.stream_published() > reader.stream_cursor();
+            if !self.stream_ended.load(Ordering::Acquire)
+                && (self.stream_polled.load(Ordering::Acquire) || unread)
+            {
+                let done = self.stream_done.notified();
+                let mut done = std::pin::pin!(done);
+                // Registered before the flag is read, so an end that lands between them wakes it.
+                done.as_mut().enable();
+                if !self.stream_ended.load(Ordering::Acquire) {
+                    let _ = tokio::time::timeout(STREAM_DRAIN_WAIT, done).await;
+                }
+            }
+        }
+        self.ended.store(true, Ordering::Release);
+        Err(FaceError::Closed)
     }
 
     /// The writer's publish on the datagram lane: every refusal the side path has, and the ring's own.
@@ -1297,10 +1339,13 @@ impl Transport for RingFace {
             if self.ended.load(Ordering::Acquire) {
                 return Err(FaceError::Closed);
             }
+            if self.lane_over.load(Ordering::Acquire) {
+                return self.closed_after_stream().await;
+            }
             let Some(frame) = reader.recv().await else {
                 // The wake pipe closed with no end-of-stream frame: the writer died.
-                self.ended.store(true, Ordering::Release);
-                return Err(FaceError::Closed);
+                self.lane_over.store(true, Ordering::Release);
+                continue;
             };
             match classify(&frame) {
                 Read::Channel => {
@@ -1309,8 +1354,7 @@ impl Transport for RingFace {
                 }
                 Read::Eos => {
                     self.clean.store(true, Ordering::Relaxed);
-                    self.ended.store(true, Ordering::Release);
-                    return Err(FaceError::Closed);
+                    self.lane_over.store(true, Ordering::Release);
                 }
                 Read::Malformed => {
                     self.malformed.fetch_add(1, Ordering::Relaxed);
