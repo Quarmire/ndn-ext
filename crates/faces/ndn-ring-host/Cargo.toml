@@ -37,6 +37,13 @@ ndn-face-quic = { path = "../ndn-face-quic" }
 async-trait = { workspace = true }
 # RUST_LOG shows what the nodes and the forwarders log while a test runs.
 tracing-subscriber = { workspace = true }
+# benches/ring_vs_plane.rs: the monotonic clock every process of the machine agrees on.
+libc = { workspace = true }
 
 [lints]
 workspace = true
+
+# `ring_vs_plane`: the ring (RingHost) against the shared-memory plane through a forwarder (Linux only, as the ring is).
+[[bench]]
+name = "ring_vs_plane"
+harness = false
