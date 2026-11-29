@@ -1056,7 +1056,9 @@ pub fn recv_fds(sock: RawFd, max: usize) -> std::io::Result<Vec<OwnedFd>> {
     msg.msg_controllen = cbuf.len() as _;
     let n = unsafe {
         loop {
-            let r = libc::recvmsg(sock, &mut msg, 0);
+            // Close-on-exec on every descriptor received: a ring's regions must not leak into a
+            // child process this process forks and executes while it holds them.
+            let r = libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC);
             if r < 0 {
                 let e = std::io::Error::last_os_error();
                 if e.kind() == std::io::ErrorKind::Interrupted {
@@ -1160,13 +1162,24 @@ const AUTH_TAG_CLIENT: u8 = b'C';
 /// 32-byte uniformly-random secret and the message is fixed-length, so this is a
 /// sound MAC here — length-extension doesn't apply to a fixed-format message, and
 /// the `S`/`C` tag domain-separates the two directions (defeats reflection).
+#[cfg(test)]
 fn auth_mac(k: &ShmToken, tag: u8, nc: &[u8; 32], ns: &[u8; 32]) -> [u8; 32] {
+    auth_mac_ctx(k, tag, nc, ns, &[])
+}
+
+/// [`auth_mac`] with a **context** the two ends each derive for themselves, mixed in after the
+/// nonces: a proof computed for one context does not verify in another. The ring's relay proof uses
+/// the two processes' pids as the kernel gives them to each end (`SO_PEERCRED`), so a process that
+/// merely forwards bytes between a forwarder and a ring's owner cannot make the forwarder's proof
+/// verify at the owner, nor the owner's at the forwarder.
+fn auth_mac_ctx(k: &ShmToken, tag: u8, nc: &[u8; 32], ns: &[u8; 32], ctx: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(k);
     h.update([tag]);
     h.update(nc);
     h.update(ns);
+    h.update(ctx);
     let mut out = [0u8; 32];
     out.copy_from_slice(&h.finalize());
     out
@@ -1266,6 +1279,14 @@ fn auth_server_over<S: std::io::Read + std::io::Write>(
     s: &mut S,
     k: &ShmToken,
 ) -> std::io::Result<Auth> {
+    auth_server_over_ctx(s, k, &[])
+}
+
+fn auth_server_over_ctx<S: std::io::Read + std::io::Write>(
+    s: &mut S,
+    k: &ShmToken,
+    ctx: &[u8],
+) -> std::io::Result<Auth> {
     let mut nc = [0u8; 32];
     let first = loop {
         match s.read(&mut nc) {
@@ -1279,11 +1300,11 @@ fn auth_server_over<S: std::io::Read + std::io::Write>(
     s.read_exact(&mut nc[first..])?;
     let ns = nonce()?;
     s.write_all(&ns)?;
-    s.write_all(&auth_mac(k, AUTH_TAG_SERVER, &nc, &ns))?;
+    s.write_all(&auth_mac_ctx(k, AUTH_TAG_SERVER, &nc, &ns, ctx))?;
     let mut proof_c = [0u8; 32];
     s.read_exact(&mut proof_c)?;
     Ok(
-        if ct_eq(&proof_c, &auth_mac(k, AUTH_TAG_CLIENT, &nc, &ns)) {
+        if ct_eq(&proof_c, &auth_mac_ctx(k, AUTH_TAG_CLIENT, &nc, &ns, ctx)) {
             Auth::Proved
         } else {
             Auth::Wrong
@@ -1295,16 +1316,24 @@ fn auth_client_over<S: std::io::Read + std::io::Write>(
     s: &mut S,
     k: &ShmToken,
 ) -> std::io::Result<bool> {
+    auth_client_over_ctx(s, k, &[])
+}
+
+fn auth_client_over_ctx<S: std::io::Read + std::io::Write>(
+    s: &mut S,
+    k: &ShmToken,
+    ctx: &[u8],
+) -> std::io::Result<bool> {
     let nc = nonce()?;
     s.write_all(&nc)?;
     let mut ns = [0u8; 32];
     s.read_exact(&mut ns)?;
     let mut proof_s = [0u8; 32];
     s.read_exact(&mut proof_s)?;
-    if !ct_eq(&proof_s, &auth_mac(k, AUTH_TAG_SERVER, &nc, &ns)) {
+    if !ct_eq(&proof_s, &auth_mac_ctx(k, AUTH_TAG_SERVER, &nc, &ns, ctx)) {
         return Ok(false); // producer can't prove k — squatter; abort, leak nothing
     }
-    s.write_all(&auth_mac(k, AUTH_TAG_CLIENT, &nc, &ns))?;
+    s.write_all(&auth_mac_ctx(k, AUTH_TAG_CLIENT, &nc, &ns, ctx))?;
     Ok(true)
 }
 
@@ -1487,6 +1516,11 @@ struct Counter {
 struct UnauthGate {
     table: std::collections::HashMap<Scope, Counter>,
     next_seq: u64,
+    /// Whether the failures of all of a uid's processes are counted together (the larger per-uid
+    /// bound). A socket that only one uid can reach (a ring's, in a `0700` directory) turns this off:
+    /// there the uid is the legitimate population, and banning it would lock out its owner's own
+    /// forwarder and readers because a same-uid process made failed attempts.
+    by_uid: bool,
 }
 
 impl UnauthGate {
@@ -1494,12 +1528,24 @@ impl UnauthGate {
         Self {
             table: std::collections::HashMap::new(),
             next_seq: 0,
+            by_uid: true,
         }
     }
 
-    fn scopes(peer: Peer) -> [Option<Scope>; 2] {
+    /// A gate that bounds each process and never a uid as a whole.
+    fn per_process_only() -> Self {
+        Self {
+            by_uid: false,
+            ..Self::new()
+        }
+    }
+
+    fn scopes(&self, peer: Peer) -> [Option<Scope>; 2] {
         match peer {
-            Peer::Process { uid, .. } => [Some(Scope::Process(peer)), Some(Scope::Uid(uid))],
+            Peer::Process { uid, .. } => [
+                Some(Scope::Process(peer)),
+                self.by_uid.then_some(Scope::Uid(uid)),
+            ],
             Peer::Unidentified => [Some(Scope::Process(peer)), None],
         }
     }
@@ -1517,7 +1563,7 @@ impl UnauthGate {
 
     /// Admit a new connection from `peer`, or say why not.
     fn admit(&self, peer: Peer, now: std::time::Instant) -> Result<(), Refusal> {
-        for scope in Self::scopes(peer).into_iter().flatten() {
+        for scope in self.scopes(peer).into_iter().flatten() {
             if let Some(c) = self.live(scope, now)
                 && c.failures >= scope.bound()
             {
@@ -1534,7 +1580,7 @@ impl UnauthGate {
     /// now applies if this failure is the one that reached a bound.
     fn record_failure(&mut self, peer: Peer, now: std::time::Instant) -> Option<Refusal> {
         let mut tripped = None;
-        for scope in Self::scopes(peer).into_iter().flatten() {
+        for scope in self.scopes(peer).into_iter().flatten() {
             if self.live(scope, now).is_none() {
                 // Absent or past its window: start a fresh window, within the hard bound.
                 self.table.remove(&scope);
@@ -1661,6 +1707,14 @@ impl Handoff {
             in_flight: tokio::task::JoinSet::new(),
             per_uid: std::collections::HashMap::new(),
         }
+    }
+
+    /// A ring's: the same loop, with a gate that bounds each process and never a uid as a whole (the
+    /// uid is the ring's whole legitimate population).
+    fn for_ring(listener: tokio::net::UnixListener, token: ShmToken, what: &'static str) -> Self {
+        let mut hs = Self::new(listener, token, what);
+        hs.gate = UnauthGate::per_process_only();
+        hs
     }
 
     fn uid(peer: Peer) -> Option<u32> {
@@ -2463,8 +2517,12 @@ impl SpscFace {
 
     /// The e2a ring is full for good when the peer wrote its read cursor out of range
     /// (the write cursor is ours): close the face rather than wait for room that never
-    /// comes.
+    /// comes. The look is under the push lock: pushes by other threads move the write cursor,
+    /// and a read cursor read before them set against a write cursor read after them shows
+    /// more unread slots than the ring holds, an honest peer's ring called corrupt. Under the
+    /// lock the write cursor is still and the read cursor can only trail it.
     fn check_e2a(&self) -> Result<(), FaceError> {
+        let _push = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         let tail = unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_E2A_TAIL) as *mut u32) };
         let head = unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_E2A_HEAD) as *mut u32) };
         let (h, t) = (head.load(Ordering::Acquire), tail.load(Ordering::Relaxed));
@@ -3567,8 +3625,10 @@ impl SpscHandle {
     }
 
     /// The engine wrote this ring's read cursor out of range: the ring never has room, and the
-    /// handle is closed with the reason.
+    /// handle is closed with the reason. The look is under the push lock, for the reason given
+    /// at [`SpscFace::check_e2a`]: the handle's other producers move the write cursor.
     fn check_a2e(&self) -> Result<(), SideRefused> {
+        let _push = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         let tail = unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_A2E_TAIL) as *mut u32) };
         let head = unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_A2E_HEAD) as *mut u32) };
         match ring_unread(
@@ -4135,8 +4195,8 @@ use broadcast::bcast_data_size;
 pub use broadcast::{
     BroadcastReader, BroadcastWriter, RING_HOLD_FRESH, RING_HOLD_MAX, RING_LOSSY_BASE,
     RING_LOSSY_MAX, RING_MAX_READERS, RING_READMIT_WITHIN, RING_RELAY_HOLD_MAX, RING_WATCHDOG,
-    RingFds, RingRole, RingTiming, STREAM_FRAME_MAX, STREAM_SLOT_SIZE, STREAM_SLOTS, StreamGap,
-    StreamItem, StreamRefusal, connect_broadcast_handoff, serve_broadcast_handoff,
+    RingAccess, RingFds, RingRole, RingTiming, STREAM_FRAME_MAX, STREAM_SLOT_SIZE, STREAM_SLOTS,
+    StreamGap, StreamItem, StreamRefusal, connect_broadcast_handoff, serve_broadcast_handoff,
 };
 
 /// The channel lanes' tests, a child module of this one: they reach the lanes themselves.
@@ -4997,15 +5057,21 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let writer = std::sync::Arc::new(BroadcastWriter::create(8, 64, 4).unwrap());
-        let serve = tokio::spawn(serve_broadcast_handoff(listener, token, writer.clone()));
+        let serve = tokio::spawn(serve_broadcast_handoff(
+            listener,
+            token,
+            writer.clone(),
+            RingAccess::default(),
+        ));
 
         let mut readers = Vec::new();
         for _ in 0..2 {
             let p = path.clone();
-            let fds = tokio::task::spawn_blocking(move || connect_broadcast_handoff(&p, &token))
-                .await
-                .unwrap()
-                .unwrap();
+            let fds =
+                tokio::task::spawn_blocking(move || connect_broadcast_handoff(&p, &token, None))
+                    .await
+                    .unwrap()
+                    .unwrap();
             readers.push(BroadcastReader::from_fds(fds).unwrap());
         }
         // Give the serve loop a moment to register both before publishing.
@@ -5075,7 +5141,12 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let writer = std::sync::Arc::new(BroadcastWriter::create(8, 64, 4).unwrap());
-        let serve = tokio::spawn(serve_broadcast_handoff(listener, token, writer.clone()));
+        let serve = tokio::spawn(serve_broadcast_handoff(
+            listener,
+            token,
+            writer.clone(),
+            RingAccess::default(),
+        ));
 
         let sock = path.clone();
         let out = tokio::task::spawn_blocking(move || {
@@ -5100,9 +5171,10 @@ mod tests {
 
         // A different process (this one) still attaches.
         let p = path.clone();
-        let attached = tokio::task::spawn_blocking(move || connect_broadcast_handoff(&p, &token))
-            .await
-            .unwrap();
+        let attached =
+            tokio::task::spawn_blocking(move || connect_broadcast_handoff(&p, &token, None))
+                .await
+                .unwrap();
         assert!(
             attached.is_ok(),
             "legitimate attach after another peer's bad connects failed: {:?}",
@@ -5146,6 +5218,37 @@ mod tests {
         );
         assert!(gate.admit(proc_peer(1001, 4242), t0).is_ok(), "other uid");
         assert!(gate.admit(Peer::Unidentified, t0).is_ok());
+    }
+
+    /// **F5 of the ring's security review.** On a socket only one uid can reach (a ring's, in a `0700`
+    /// directory) the uid is the legitimate population: sixty-four failed attempts by one same-uid
+    /// process must not lock out the owner's own forwarder and readers for the window. The ring's gate
+    /// counts a process and never a uid as a whole.
+    #[test]
+    fn a_ring_gate_never_bans_a_uid_for_what_a_process_of_it_did() {
+        let t0 = std::time::Instant::now();
+        let mut gate = UnauthGate::per_process_only();
+        for i in 0..UNAUTH_PER_UID_MAX {
+            gate.record_failure(proc_peer(1000, 100 + i as i32), t0);
+        }
+        assert!(
+            gate.admit(proc_peer(1000, 999), t0).is_ok(),
+            "a process of a uid whose other processes failed {UNAUTH_PER_UID_MAX} times is admitted: \
+             {:?}",
+            gate.admit(proc_peer(1000, 999), t0)
+        );
+        // Each process is still bounded for itself.
+        let bad = proc_peer(1000, 4242);
+        for _ in 0..UNAUTH_PER_PEER_MAX {
+            gate.record_failure(bad, t0);
+        }
+        assert!(gate.admit(bad, t0).is_err());
+        // The general gate still bounds the uid.
+        let mut general = UnauthGate::new();
+        for i in 0..UNAUTH_PER_UID_MAX {
+            general.record_failure(proc_peer(1000, 100 + i as i32), t0);
+        }
+        assert!(general.admit(proc_peer(1000, 999), t0).is_err());
     }
 
     /// Forking to change pid keeps the uid counter: once the uid's total reaches

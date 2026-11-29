@@ -15,12 +15,31 @@
 //     to the writer and to every other reader).
 //
 // The writer may write slot `t` only while every live, non-demoted reader's cursor is above
-// `t - 32`. When it may not, `send_stream` waits: it sets `waiting`, looks again, and awaits the
-// `room` eventfd (edge-triggered, written by no one but a reader that has just advanced the cursor
-// of the reader the writer waits for, and read by no one). A reader that does not move its cursor for
-// `hold_max` (10 s) is **demoted**: the writer's room test ignores it for a penalty of 60 s doubling
-// per repeat to 1 h, kept per reader process; it is told, on its next read, that it lost frames, and
-// is re-admitted when the penalty has passed and it is within 16 frames of the tail.
+// `t - 32`. When it may not, `send_stream` waits: it drains the `room` eventfd, sets `waiting`,
+// looks again, and awaits the `room` eventfd (edge-triggered, written by no one but a reader that
+// has just advanced the cursor of the reader the writer waits for, and read by no one but the
+// writer's own drain before it sets `waiting`: a reader that saturated the counter cannot make the
+// advances of the others edgeless).
+//
+// **Demotion (§3.5): cumulative blocked time, not a no-movement clock.** Each reader has a
+// `blocked` account. At every survey (the writer's look at the cursors: each pass of a waiting
+// `send_stream`, at most `RING_WATCHDOG` (250 ms) apart, and the watchdog's), the time since the
+// previous survey of that reader is booked as follows:
+//   * the reader was the one the writer could not write past at the previous survey: the interval
+//     is **blocked time**, at most `RING_SURVEY_GAP_MAX` of it (a longer gap means nobody asked
+//     for room), less a **credit of `hold_max / 32` for every frame the reader consumed in it** (a
+//     reader that keeps consuming is owed the time it takes: it holds the writer no longer than
+//     one lane's turnover per `hold_max`); a net credit repays `blocked`;
+//   * it was not: the time repays `blocked` (decays at the same rate).
+// A reader that is the blocker with `blocked >= hold_max` is **demoted** (twice `hold_max` for the
+// relay slot while its declared hold is fresh: the forwarder's own wait is bounded by
+// `STREAM_HOLD_MAX`, so a declared wait is at most that long, and twice the bound is the writer's
+// absolute cap). So a reader that never moves is demoted after `hold_max`; one that moves a frame
+// now and then to look alive is demoted after a few moves (every move pays one `hold_max / 32`, not
+// the whole wait); one that keeps up, or reads in bursts between idle times, never accrues. The
+// writer's penalty then is 60 s doubling per repeat to 1 h, kept per reader process; the reader is
+// told, on its next read, that it lost frames, and is re-admitted when the penalty has passed and it
+// is within 16 frames of the tail.
 // ===========================================================================
 
 use super::*;
@@ -50,6 +69,16 @@ pub const RING_LOSSY_BASE: Duration = Duration::from_secs(60);
 pub const RING_LOSSY_MAX: Duration = Duration::from_secs(3600);
 /// How old a relay slot's declared hold may be and still not be a stall.
 pub const RING_HOLD_FRESH: Duration = Duration::from_secs(2);
+/// The relay slot's declared hold extends the demotion bound by this factor, never removes it:
+/// the forwarder's own wait for its sinks is bounded at its `STREAM_HOLD_MAX`, so a declared wait
+/// is at most that long and `RING_HOLD_DECLARED_FACTOR * hold_max` is the writer's absolute cap.
+pub const RING_HOLD_DECLARED_FACTOR: u32 = 2;
+/// A hold stamp this far in the future is still taken as written now (clock reads of two processes
+/// differ by a little); one further ahead is stale.
+const HOLD_STAMP_SLACK: Duration = Duration::from_millis(100);
+/// The most blocked time one survey books for one reader: the writer looks at least every
+/// [`RING_WATCHDOG`] while it waits, so a longer gap between two looks is time nobody asked for room.
+const RING_SURVEY_GAP_MAX: Duration = Duration::from_millis(500);
 /// A demoted reader is re-admitted when its cursor is within this many frames of the tail.
 pub const RING_READMIT_WITHIN: u64 = 16;
 /// How often a ring's watchdog looks at its readers, and the longest the writer's wait goes without
@@ -65,16 +94,18 @@ const S_OFF_CLOSED: usize = 76;
 const S_OFF_ATTACHES: usize = 80;
 const S_OFF_DEMOTED: usize = 128; // RING_MAX_READERS u64 words
 pub(super) const S_HEADER: usize = 512; // slots start here
-const BCAST_OFF_HOLD: usize = 4; // within a REG entry: u32, the relay slot's declared wait
+pub(super) const BCAST_OFF_HOLD: usize = 4; // within a REG entry: u32, the relay slot's declared wait
 pub(super) const BCAST_OFF_CURSOR: usize = 8; // within a REG entry: u64, frames consumed on the stream lane
-const BCAST_OFF_HOLD_AT: usize = 24; // within a REG entry: u64, monotonic ns of the declaration
+pub(super) const BCAST_OFF_HOLD_AT: usize = 24; // within a REG entry: u64, monotonic ns of the declaration
 pub(super) const BCAST_HDR_S_START: usize = 24; // in the REG header: the stream frame the reader starts at
 
 pub(super) fn s_slot_stride(slot_size: u32) -> usize {
-    (BCAST_SLOT_HDR + slot_size as usize).next_multiple_of(8)
+    BCAST_SLOT_HDR
+        .saturating_add(slot_size as usize)
+        .next_multiple_of(8)
 }
 pub(super) fn s_size(capacity: u32, slot_size: u32) -> usize {
-    S_HEADER + capacity as usize * s_slot_stride(slot_size)
+    S_HEADER.saturating_add((capacity as usize).saturating_mul(s_slot_stride(slot_size)))
 }
 
 /// What a reader is in its ring.
@@ -257,11 +288,17 @@ impl Consumer {
     fn cursor(&self) -> u64 {
         self.word64(BCAST_OFF_CURSOR).load(Ordering::Acquire)
     }
-    /// Whether the reader declares a wait that is younger than `fresh` at `now_ns`.
+    /// Whether the reader declares a wait that is younger than `fresh` at `now_ns`. A stamp in the
+    /// future beyond [`HOLD_STAMP_SLACK`] is not fresh: `u64::MAX` is no declaration for ever.
     fn hold_fresh(&self, now_ns: u64, fresh: Duration) -> bool {
-        self.word32(BCAST_OFF_HOLD).load(Ordering::Acquire) != 0
-            && now_ns.saturating_sub(self.word64(BCAST_OFF_HOLD_AT).load(Ordering::Acquire))
-                < fresh.as_nanos() as u64
+        if self.word32(BCAST_OFF_HOLD).load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let at = self.word64(BCAST_OFF_HOLD_AT).load(Ordering::Acquire);
+        match now_ns.checked_sub(at) {
+            Some(age) => age < fresh.as_nanos() as u64,
+            None => at - now_ns <= HOLD_STAMP_SLACK.as_nanos() as u64,
+        }
     }
 }
 
@@ -339,7 +376,9 @@ impl BroadcastWriter {
     fn demote(&self, c: &mut Consumer, history: &mut PenaltyHistory, now: Instant, why: &str) {
         let penalty = history.next(c.pid, now, &self.timing);
         c.demoted = Some(now + penalty);
-        c.block_since = None;
+        c.blocked = Duration::ZERO;
+        c.last_seen = None;
+        c.blocking = false;
         let until = mono_ns().saturating_add(penalty.as_nanos() as u64).max(1);
         self.s_demoted(c.idx).store(until, Ordering::Release);
         self.demoted_total.fetch_add(1, Ordering::Relaxed);
@@ -362,12 +401,23 @@ impl BroadcastWriter {
     /// for it. A cursor **ahead** of the tail is clamped to it (it says its owner has read
     /// everything: the writer does not wait for it, and its owner loses its own frames). A cursor
     /// that **went back**, or that is further behind than the lane has slots, cannot be honest: that
-    /// reader is demoted at once, not obeyed. A reader whose cursor is the one the writer cannot
-    /// write past and has not moved for [`RingTiming::hold_max`] is demoted; the clock does not run
-    /// for the relay slot while it declares a wait younger than [`RingTiming::hold_fresh`].
+    /// reader is demoted at once, not obeyed.
+    ///
+    /// **The demotion rule is cumulative blocked time**, not a clock that a cursor store resets
+    /// (that let a reader holding the writer at one frame per bound live for ever). Per reader,
+    /// `blocked` is the time it has been the one the writer cannot write past: an interval since the
+    /// reader's previous survey that began with it as the blocker adds to `blocked` (at most
+    /// [`RING_SURVEY_GAP_MAX`] of it) less `hold_max / 32` for every frame the reader consumed in
+    /// it; any other interval, and a net credit, is subtracted (`blocked` never below zero), so a
+    /// reader that keeps up between bursts recovers. A blocker with `blocked >=
+    /// `[`RingTiming::hold_max`] is demoted; the relay slot, while it declares a wait younger than
+    /// [`RingTiming::hold_fresh`] (and not stamped in the future), is demoted at
+    /// [`RING_HOLD_DECLARED_FACTOR`] times that instead: the declaration extends the bound, it never
+    /// removes it.
     fn survey(&self, st: &mut Wstate, t: u64, now: Instant) -> Option<u32> {
         let now_ns = mono_ns();
         let cap = self.s_capacity as u64;
+        let pace = self.timing.hold_max / STREAM_SLOTS;
         let Wstate {
             consumers,
             history,
@@ -384,7 +434,9 @@ impl BroadcastWriter {
                     c.demoted = None;
                     readmitted = true;
                     c.last_cursor = cur;
-                    c.block_since = None;
+                    c.blocked = Duration::ZERO;
+                    c.last_seen = None;
+                    c.blocking = false;
                     self.s_demoted(c.idx).store(0, Ordering::Release);
                     tracing::info!(
                         "ring reader {} is re-admitted: its penalty has passed and it has caught \
@@ -403,23 +455,36 @@ impl BroadcastWriter {
                 );
                 continue;
             }
-            if cur != c.last_cursor {
-                c.last_cursor = cur;
-                c.block_since = None;
+            let consumed = u32::try_from(cur - c.last_cursor).unwrap_or(u32::MAX);
+            c.last_cursor = cur;
+            let elapsed = c
+                .last_seen
+                .map_or(Duration::ZERO, |p| now.saturating_duration_since(p));
+            c.last_seen = Some(now);
+            if c.blocking {
+                let waited = elapsed.min(RING_SURVEY_GAP_MAX);
+                let credit = pace.saturating_mul(consumed);
+                match waited.checked_sub(credit) {
+                    Some(net) => c.blocked += net,
+                    None => c.blocked = c.blocked.saturating_sub(credit - waited),
+                }
+            } else {
+                c.blocked = c.blocked.saturating_sub(elapsed);
             }
-            if cur + cap > t {
-                c.block_since = None; // it has a slot for the next frame
-                min_cur = min_cur.min(cur);
+            c.blocking = cur + cap <= t;
+            if !c.blocking {
+                min_cur = min_cur.min(cur); // it has a slot for the next frame
                 continue;
             }
             // The writer cannot write slot `t` past this reader.
-            if c.role == RingRole::Relay && c.hold_fresh(now_ns, self.timing.hold_fresh) {
-                c.block_since = None; // a declared wait on its own sinks is not a stall
-                blocker = blocker.or(Some(c.idx));
-                continue;
-            }
-            let since = *c.block_since.get_or_insert(now);
-            if now.duration_since(since) >= self.timing.hold_max {
+            let declared =
+                c.role == RingRole::Relay && c.hold_fresh(now_ns, self.timing.hold_fresh);
+            let bound = if declared {
+                self.timing.hold_max * RING_HOLD_DECLARED_FACTOR
+            } else {
+                self.timing.hold_max
+            };
+            if c.blocked >= bound {
                 self.demote(c, history, now, "did not read the stream lane");
                 continue;
             }
@@ -479,7 +544,14 @@ impl BroadcastWriter {
             )
         };
         let seq = unsafe { AtomicU64::from_ptr(slot as *mut u64) };
-        seq.store(BCAST_WRITING, Ordering::Release);
+        // The seqlock, writer side: the marker is stored Relaxed and **then a Release fence** keeps
+        // the payload stores below it, so a reader that sees any payload store of this frame also sees
+        // the marker (a Release store alone only orders what comes before it). The final Release
+        // store publishes the finished frame. The payload stores race a reader's copy by design:
+        // the reader's re-check of `seq` discards a copy the writer touched (formally a data race
+        // in Rust's memory model, recorded in `channel.md` §13.12).
+        seq.store(BCAST_WRITING, Ordering::Relaxed);
+        fence(Ordering::Release);
         unsafe {
             (slot.add(8) as *mut u32).write_unaligned(frame.len() as u32);
             std::ptr::copy_nonoverlapping(frame.as_ptr(), slot.add(BCAST_SLOT_HDR), frame.len());
@@ -533,12 +605,16 @@ impl BroadcastWriter {
     /// the frames of concurrent senders go in the order they asked. A reader that holds the writer
     /// for [`RingTiming::hold_max`] without reading is demoted and stops holding it, so the wait is
     /// bounded; the lane's promise is that a frame is held, not dropped, for every reader that reads.
-    ///
-    /// The wait: the writer says which reader it waits for (`waiting`), looks once more (a reader
-    /// that advanced before the word was set wrote nothing), and sleeps on the room eventfd, at
-    /// most [`RING_WATCHDOG`] between looks so the demotion clock and a reader that left are seen.
-    /// 64 wakes in a row that made no room inside 10 ms (a reader writing the eventfd for nothing)
-    /// turn the wait into a 1 ms poll for 100 ms.
+    /// The wait: the writer first **drains the room eventfd** (a non-blocking `read(2)` of its own
+    /// fd): a reader that wrote the counter to its ceiling would make every later room write fail
+    /// with `EAGAIN` and produce no edge, so no honest reader could wake the writer, which would
+    /// recover only at its backstop. Then it says which reader it waits for (`waiting`), looks once
+    /// more (a reader that advanced before the word was set wrote nothing), and sleeps on the room
+    /// eventfd, at most [`RING_WATCHDOG`] between looks so the demotion clock and a reader that left
+    /// are seen. A reader that advances after `waiting` is set writes a counter that is zero, or one
+    /// the attacker saturated again, which is an edge after the drain and wakes the writer to look
+    /// again: no advance is lost. 64 wakes in a row that made no room inside 10 ms (a reader writing
+    /// the eventfd for nothing) turn the wait into a 1 ms poll for 100 ms.
     pub async fn send_stream(&self, frame: &[u8]) -> Result<(), StreamRefusal> {
         if frame.len() > STREAM_FRAME_MAX {
             return Err(StreamRefusal::TooLarge {
@@ -560,6 +636,7 @@ impl BroadcastWriter {
                 self.room_spurious.fetch_add(1, Ordering::Relaxed);
                 guard.note_empty(Instant::now());
             }
+            self.drain_room();
             waiting.set(by);
             match self.try_once(frame) {
                 Ok(()) => return Ok(()),
@@ -582,6 +659,14 @@ impl BroadcastWriter {
                 }
             }
         }
+    }
+
+    /// Empty the room eventfd's counter, so the next room write by a reader is an edge whatever the
+    /// counter was; `EAGAIN` (already zero) is the normal answer and ignored.
+    fn drain_room(&self) {
+        let mut counter = [0u8; 8];
+        // SAFETY: a non-blocking read of 8 octets into a buffer of 8 from the writer's own eventfd.
+        unsafe { libc::read(self.room.as_raw_fd(), counter.as_mut_ptr().cast(), 8) };
     }
 
     /// One attempt to write `frame`, under the writer's lock, which is not held across a wait.
@@ -652,10 +737,10 @@ impl BroadcastReader {
             )
         }
     }
-    fn entry32(&self, off: usize) -> &AtomicU32 {
+    pub(super) fn entry32(&self, off: usize) -> &AtomicU32 {
         unsafe { AtomicU32::from_ptr(self.reg.as_ptr().add(BCAST_REG_HEADER + off) as *mut u32) }
     }
-    fn entry64(&self, off: usize) -> &AtomicU64 {
+    pub(super) fn entry64(&self, off: usize) -> &AtomicU64 {
         unsafe { AtomicU64::from_ptr(self.reg.as_ptr().add(BCAST_REG_HEADER + off) as *mut u64) }
     }
 
@@ -749,6 +834,11 @@ impl BroadcastReader {
             )
         };
         let seq = unsafe { AtomicU64::from_ptr(slot as *mut u64) };
+        // The seqlock, reader side: the first load is Acquire, so the copy below is not hoisted above
+        // it; the copy races the writer's payload stores by design (a demoted reader can be lapped
+        // under it), and the re-check after an Acquire fence discards a copy the writer touched.
+        // Formally a data race in Rust's model (`channel.md` §13.12); the result is never used
+        // unless the re-check passes.
         if seq.load(Ordering::Acquire) != next {
             // Mid-write, or already overwritten (the tail read above is then stale): look again.
             return SPeek::Retry;
@@ -762,8 +852,9 @@ impl BroadcastReader {
             std::ptr::copy_nonoverlapping(slot.add(BCAST_SLOT_HDR), buf.as_mut_ptr(), len);
             buf.set_len(len);
         }
-        // Seqlock check: a reader the writer demoted can be overwritten under its copy.
-        if seq.load(Ordering::Acquire) != next {
+        // Seqlock check: the fence keeps the copy above this load, which is then Relaxed.
+        fence(Ordering::Acquire);
+        if seq.load(Ordering::Relaxed) != next {
             return SPeek::Retry;
         }
         self.s_next.store(next + 1, Ordering::Relaxed);

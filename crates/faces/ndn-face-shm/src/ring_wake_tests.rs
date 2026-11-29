@@ -206,12 +206,17 @@ async fn four_readers_cost_the_writer_at_most_one_write_per_wave() {
 
 /// The lost-wakeup race: a reader parks just as the writer publishes, in either order. The frame
 /// must reach it without another publish to knock it loose (a frame the writer did not announce
-/// would leave the reader parked for ever, which the timeout turns into a failure).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_parked_reader_is_woken_by_a_frame_published_after_the_last_notify() {
+/// would leave the reader parked for ever, which the timeout turns into a failure). `spin` is the
+/// reader's spin: `None` the adaptive rule, `Some(looks)` a fixed count (0 parks at its first empty
+/// look, the race at its sharpest).
+async fn lost_wakeup_rounds(spin: Option<u32>) {
     const ROUNDS: u32 = 10_000;
     let w = Arc::new(BroadcastWriter::create(256, 64, 4).unwrap());
     let r = attach(&w);
+    match spin {
+        Some(looks) => r.set_spin(looks),
+        None => r.set_adaptive_spin(),
+    }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
     let reader = tokio::spawn(async move {
         while let Some(f) = r.recv().await {
@@ -241,8 +246,8 @@ async fn a_parked_reader_is_woken_by_a_frame_published_after_the_last_notify() {
             .await
             .unwrap_or_else(|_| {
                 panic!(
-                    "round {round} ({}): the frame was never announced: the reader stayed parked \
-                     (a lost wakeup)",
+                    "round {round} ({}, spin {spin:?}): the frame was never announced: the reader \
+                     stayed parked (a lost wakeup)",
                     if round % 2 == 0 {
                         "reader asleep"
                     } else {
@@ -254,6 +259,16 @@ async fn a_parked_reader_is_woken_by_a_frame_published_after_the_last_notify() {
         assert_eq!(got, round);
     }
     reader.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parked_reader_is_woken_by_a_frame_published_after_the_last_notify() {
+    lost_wakeup_rounds(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_that_never_spins_loses_no_wakeup_either() {
+    lost_wakeup_rounds(Some(0)).await;
 }
 
 /// A batch is up to 128 slots (half the lane), the tail stored once and one announce: a reader
@@ -523,4 +538,363 @@ async fn a_stuck_slot_is_polled_not_spun() {
         .expect("the frame once the slot is whole")
         .unwrap();
     assert_eq!(got.unwrap(), 5u32.to_le_bytes());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The adaptive spin (the owner's decision: long while frames arrive, 64 looks when they stop).
+// ---------------------------------------------------------------------------------------------
+
+/// The rule, driven by the lengths of waits it is told of: warm at or under 100 µs (4 × the last wait),
+/// cold over it or before any, fixed spins take no budget.
+#[test]
+fn the_spin_budget_is_four_times_the_last_wait_while_it_is_short_and_nothing_when_it_is_long() {
+    let rule = SpinRule::new();
+    assert_eq!(
+        rule.budget_ns(),
+        0,
+        "a reader that has waited for nothing yet is cold"
+    );
+    let now = mono_ns();
+    rule.note_wait(Some(now - 20_000));
+    let b = rule.budget_ns();
+    assert!(
+        (80_000..=80_000 + 50_000).contains(&b),
+        "a wait of 20 µs warms the spin to 4 × 20 µs, got {b} ns"
+    );
+    rule.note_wait(Some(mono_ns() - 150_000));
+    assert_eq!(
+        rule.budget_ns(),
+        0,
+        "a wait of 150 µs (over 100 µs) cools the spin at once"
+    );
+    rule.note_wait(Some(mono_ns() - 5_000));
+    assert!(
+        rule.budget_ns() >= 20_000,
+        "one short wait warms it again at once, got {} ns",
+        rule.budget_ns()
+    );
+    rule.note_wait(None);
+    assert!(
+        rule.budget_ns() > 0,
+        "a frame found at the first look says nothing about waits"
+    );
+    rule.fix(1_000);
+    assert_eq!(rule.budget_ns(), 0, "a fixed spin has no time budget");
+    rule.adapt();
+    assert!(
+        rule.budget_ns() > 0,
+        "back to the rule, it keeps what it measured"
+    );
+}
+
+/// A spin never goes past its budget: it makes at least its floor of looks, then looks until its
+/// time is spent, and stops.
+#[test]
+fn a_spin_with_nothing_to_find_makes_its_floor_of_looks_and_stops_at_its_budget() {
+    let rule = SpinRule::new();
+    rule.note_wait(Some(mono_ns() - 10_000)); // budget 40 µs
+    let mut looks = 0u64;
+    let t = std::time::Instant::now();
+    let end = rule.run(&mut || {
+        looks += 1;
+        Look::<()>::Empty
+    });
+    let took = t.elapsed();
+    assert!(matches!(end, Look::Empty));
+    assert!(
+        looks >= u64::from(SPIN_ITERS),
+        "the floor is {SPIN_ITERS} looks, made {looks}"
+    );
+    assert!(
+        took >= Duration::from_micros(40) && took < Duration::from_millis(100),
+        "a spin of budget 40 µs ran {took:?}"
+    );
+    // Cold: the floor and no more.
+    rule.note_wait(Some(mono_ns() - 500_000));
+    let mut looks = 0u64;
+    rule.run(&mut || {
+        looks += 1;
+        Look::<()>::Empty
+    });
+    assert_eq!(
+        looks,
+        u64::from(SPIN_ITERS),
+        "a cold spin is the floor of looks"
+    );
+    // Fixed: exactly its looks.
+    rule.fix(7);
+    let mut looks = 0u64;
+    rule.run(&mut || {
+        looks += 1;
+        Look::<()>::Empty
+    });
+    assert_eq!(looks, 7);
+}
+
+/// A frame stamped with its publish time (octets 0–8) and its number (octets 8–12).
+fn stamped(seq: u32) -> [u8; 12] {
+    let mut f = [0u8; 12];
+    f[..8].copy_from_slice(&mono_ns().to_le_bytes());
+    f[8..].copy_from_slice(&seq.to_le_bytes());
+    f
+}
+
+/// What one reader thread saw: each frame's latency from stamp to hand-over after its warm-up, and
+/// how often the reader parked.
+struct Seen {
+    latencies: Vec<u64>,
+    parks: u64,
+}
+
+/// A reader on a thread of its own (a current-thread runtime, as a forwarder's reader task would
+/// find itself on a worker): reads until the one-octet end frame.
+fn read_thread(fds: RingFds, warm: u32) -> std::thread::JoinHandle<Seen> {
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let r = BroadcastReader::from_fds(fds).unwrap();
+            let mut latencies = Vec::new();
+            while let Some(f) = r.recv().await {
+                if f.len() != 12 {
+                    break;
+                }
+                let at = mono_ns();
+                let stamp = u64::from_le_bytes(f[..8].try_into().unwrap());
+                if u32::from_le_bytes(f[8..].try_into().unwrap()) >= warm {
+                    latencies.push(at.saturating_sub(stamp));
+                }
+            }
+            Seen {
+                latencies,
+                parks: r.parks(),
+            }
+        })
+    })
+}
+
+/// Publish `n` frames `gap` apart (the writer spins between them: a sleep is a millisecond), then the
+/// end frame, and return what each of `readers` readers saw.
+fn paced_run(readers: usize, n: u32, warm: u32, gap: Duration) -> Vec<Seen> {
+    let w = BroadcastWriter::create(256, 64, 8).unwrap();
+    let threads: Vec<_> = (0..readers)
+        .map(|_| read_thread(w.register_consumer().unwrap(), warm))
+        .collect();
+    // The readers are in place once each has taken its page; give them a moment to be waiting.
+    std::thread::sleep(Duration::from_millis(50));
+    for seq in 0..n {
+        assert!(w.publish(&stamped(seq)));
+        let until = std::time::Instant::now() + gap;
+        while std::time::Instant::now() < until {
+            std::hint::spin_loop();
+        }
+    }
+    for _ in 0..20 {
+        w.publish(&[0]);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    threads.into_iter().map(|t| t.join().unwrap()).collect()
+}
+
+fn p50(v: &[u64]) -> u64 {
+    let mut v = v.to_vec();
+    v.sort_unstable();
+    v[v.len() / 2]
+}
+
+/// **The gates the adaptive spin exists to meet.** Frames 20 µs apart: one reader's p50 is about a
+/// microsecond or under (a parked wake costs 8–9 µs) and four readers' p50s lie within 2 µs of one
+/// another (the writer no longer serialises four wakes), and the reader did not park for them (the
+/// mechanism: a reader that parks pays the kernel's wake). Best of three attempts: the machine is
+/// shared and a descheduled thread costs one attempt, not the property.
+#[test]
+fn under_steady_paced_traffic_one_reader_waits_about_a_microsecond_and_four_agree_within_two() {
+    const N: u32 = 5_000;
+    const WARM: u32 = 500;
+    let gap = Duration::from_micros(20);
+    let mut last = String::new();
+    for attempt in 0..3 {
+        let one = paced_run(1, N, WARM, gap);
+        let four = paced_run(4, N, WARM, gap);
+        let p_one = p50(&one[0].latencies);
+        let p_four: Vec<u64> = four.iter().map(|s| p50(&s.latencies)).collect();
+        let spread = p_four.iter().max().unwrap() - p_four.iter().min().unwrap();
+        let parks = one[0].parks + four.iter().map(|s| s.parks).sum::<u64>();
+        last = format!(
+            "attempt {attempt}: one reader p50 {p_one} ns, four readers p50 {p_four:?} ns (spread \
+             {spread} ns), {parks} parks in {} frames",
+            5 * N
+        );
+        // A spin catches the frame in about a microsecond or under (the bench's gate, 0.2 µs pinned);
+        // this test runs unpinned beside others, so it bounds the p50 at 4 µs, half of what a parked
+        // wake costs (8,000 ns and over), and asserts the mechanism: the reader did not park.
+        if p_one <= 4_000 && spread <= 2_000 && parks <= u64::from(N) / 10 {
+            return;
+        }
+    }
+    panic!("the adaptive spin missed its gates three times in a row; {last}");
+}
+
+/// This thread's CPU time, user and system (`RUSAGE_THREAD`), in nanoseconds.
+fn thread_cpu_ns() -> u64 {
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut u) }, 0);
+    let tv = |t: libc::timeval| t.tv_sec as u64 * 1_000_000_000 + t.tv_usec as u64 * 1_000;
+    tv(u.ru_utime) + tv(u.ru_stime)
+}
+
+/// **The other half:** a reader that traffic has left costs nothing. After 300 frames 20 µs apart (a
+/// warm, spinning reader) nothing is published for a second: the reader's thread uses under 30 ms of
+/// CPU in it (3%; a spin of 64 looks and one of 400 µs, then parked on the eventfd).
+#[test]
+fn a_reader_that_traffic_has_left_is_near_idle_over_a_quiet_second() {
+    let w = BroadcastWriter::create(256, 64, 4).unwrap();
+    let fds = w.register_consumer().unwrap();
+    let reader = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let r = BroadcastReader::from_fds(fds).unwrap();
+            for _ in 0..300 {
+                r.recv().await.expect("a frame");
+            }
+            let (cpu0, parks0) = (thread_cpu_ns(), r.parks());
+            let quiet = tokio::time::timeout(Duration::from_secs(1), r.recv()).await;
+            assert!(quiet.is_err(), "nothing was published in the quiet second");
+            (thread_cpu_ns() - cpu0, r.parks() - parks0)
+        })
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    for seq in 0..300 {
+        assert!(w.publish(&stamped(seq)));
+        let until = std::time::Instant::now() + Duration::from_micros(20);
+        while std::time::Instant::now() < until {
+            std::hint::spin_loop();
+        }
+    }
+    let (cpu_ns, parks) = reader.join().unwrap();
+    assert!(
+        cpu_ns < 30_000_000,
+        "the reader used {} ms of CPU in a quiet second: a spin that traffic has left must fall \
+         to 64 looks and park (parks in the second: {parks})",
+        cpu_ns / 1_000_000
+    );
+    // The reader parks on the eventfd and stays: a stale edge from the last frames' announcements may
+    // wake it once or twice to find nothing, but its parks do not grow with the second.
+    assert!(
+        (1..=5).contains(&parks),
+        "a quiet second is a few parks on the eventfd, not a loop: {parks}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Security review: a reader holds the wake eventfd and can write it.
+// ---------------------------------------------------------------------------------------------
+
+/// **F1 (High).** An eventfd write at the counter's ceiling fails with `EAGAIN` and produces no
+/// edge, so a reader that drains the counter and writes `u64::MAX - 1` once would leave every later
+/// write of the writer without an edge: the parked readers would sleep for ever. The writer treats
+/// `EAGAIN` as "no edge was made": it drains the counter and writes again; and a parked reader waits
+/// on the edge for a bounded time ([`PARK_BACKSTOP`]), so a lost edge is latency, never liveness.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_reader_that_saturates_the_wake_eventfd_cannot_leave_the_others_parked_for_ever() {
+    let w = Arc::new(BroadcastWriter::create(256, 64, 4).unwrap());
+    let attacker = w.register_consumer().unwrap();
+    let victim = Arc::new(attach(&w));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+    let reading = {
+        let victim = Arc::clone(&victim);
+        tokio::spawn(async move {
+            while let Some(f) = victim.recv().await {
+                let _ = tx.send(u32::from_le_bytes(f.try_into().unwrap()));
+            }
+        })
+    };
+    for _ in 0..100_000 {
+        if w.parked_readers() == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    // Drain the counter, then write the largest value an eventfd takes: the counter is at its ceiling.
+    let mut counter = [0u8; 8];
+    unsafe { libc::read(attacker.wake.as_raw_fd(), counter.as_mut_ptr().cast(), 8) };
+    let big = (u64::MAX - 1).to_ne_bytes();
+    assert_eq!(
+        unsafe { libc::write(attacker.wake.as_raw_fd(), big.as_ptr().cast(), 8) },
+        8
+    );
+    // The victim takes its one edge, looks, finds nothing and parks again.
+    for _ in 0..100_000 {
+        if victim.spurious_wakes() >= 1 && w.parked_readers() == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(w.publish(&7u32.to_le_bytes()));
+    let got = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+    assert!(
+        matches!(got, Ok(Some(7))),
+        "a frame published after a reader saturated the wake eventfd never reached the parked \
+         reader: the writer's write at the counter's ceiling made no edge and it did not notice \
+         ({got:?})"
+    );
+    reading.abort();
+}
+
+/// **F3 (Medium).** Each empty wake used to re-arm an adaptive spin of up to 400 µs from the last
+/// frame's wait, so a reader writing the eventfd a few thousand times a second (under the guard's
+/// 64 in 10 ms) kept the victim's thread busy. A wake that finds nothing cools the spin: the next
+/// look is the floor of 64 looks.
+#[test]
+fn empty_wakes_a_few_thousand_a_second_do_not_keep_a_warm_reader_busy() {
+    let w = Arc::new(BroadcastWriter::create(256, 64, 4).unwrap());
+    let attacker = w.register_consumer().unwrap();
+    let fds = w.register_consumer().unwrap();
+    let victim = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let r = BroadcastReader::from_fds(fds).unwrap();
+            // Warm: two frames 50 µs apart.
+            r.recv().await.unwrap();
+            r.recv().await.unwrap();
+            let cpu0 = thread_cpu_ns();
+            let quiet = tokio::time::timeout(Duration::from_secs(1), r.recv()).await;
+            assert!(quiet.is_err());
+            (thread_cpu_ns() - cpu0, r.spin_budget_ns())
+        })
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(w.publish(&stamped(0)));
+    let until = std::time::Instant::now() + Duration::from_micros(50);
+    while std::time::Instant::now() < until {
+        std::hint::spin_loop();
+    }
+    assert!(w.publish(&stamped(1)));
+    // The attacker writes the wake eventfd every 400 µs for a second: 2,500 wakes a second, which is
+    // under the guard's 64 in 10 ms.
+    let start = std::time::Instant::now();
+    let one = 1u64.to_ne_bytes();
+    while start.elapsed() < Duration::from_millis(1_100) {
+        unsafe { libc::write(attacker.wake.as_raw_fd(), one.as_ptr().cast(), 8) };
+        let next = std::time::Instant::now() + Duration::from_micros(400);
+        while std::time::Instant::now() < next {
+            std::hint::spin_loop();
+        }
+    }
+    let (cpu_ns, budget) = victim.join().unwrap();
+    assert!(
+        cpu_ns < 150_000_000,
+        "the victim used {} ms of CPU in a second of empty wakes: each one re-armed a spin of up to \
+         400 µs (budget now {budget} ns)",
+        cpu_ns / 1_000_000
+    );
+    assert_eq!(budget, 0, "an empty wake cools the spin");
 }

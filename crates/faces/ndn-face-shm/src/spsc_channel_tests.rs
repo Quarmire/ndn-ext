@@ -515,6 +515,112 @@ async fn concurrent_producers_never_tear_or_lose_a_frame_on_a_lane() {
     );
 }
 
+/// Eight threads push tagged frames onto a ring of two slots through `push` while this thread
+/// pops them with `pop`: every frame arrives once, whole, in its producer's order, and no
+/// push is ever refused for anything but a full ring (`push` retries on that itself). There is
+/// no clock: the popping goes on until every producer has returned and the ring is empty, so a
+/// failure (a refusal, a torn or misordered frame) is recorded, never waited out, and a producer
+/// that still pushes is still drained.
+fn hammer_a_two_slot_ring(
+    push: impl Fn(Bytes) -> Result<(), String> + Sync,
+    mut pop: impl FnMut() -> Option<Bytes>,
+) {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+    const PRODUCERS: usize = 8;
+    const EACH: u32 = 20_000;
+    let failure: Mutex<Option<String>> = Mutex::new(None);
+    let fail = |why: String| {
+        failure.lock().unwrap().get_or_insert(why);
+    };
+    let running = AtomicUsize::new(PRODUCERS);
+    let mut next = [0u32; PRODUCERS];
+    let mut seen = 0u32;
+    std::thread::scope(|scope| {
+        for p in 0..PRODUCERS {
+            let (push, fail, running) = (&push, &fail, &running);
+            scope.spawn(move || {
+                for seq in 0..EACH {
+                    let mut v = vec![p as u8; 16];
+                    v[0] = ndn_transport::SIDE_MARKER;
+                    v[1..5].copy_from_slice(&seq.to_be_bytes());
+                    if let Err(e) = push(Bytes::from(v)) {
+                        fail(format!("producer {p} was refused frame {seq}: {e}"));
+                        break;
+                    }
+                }
+                running.fetch_sub(1, Ordering::AcqRel);
+            });
+        }
+        loop {
+            let finished = running.load(Ordering::Acquire) == 0;
+            let Some(got) = pop() else {
+                if finished {
+                    break;
+                }
+                std::thread::yield_now();
+                continue;
+            };
+            let p = got.get(5).map_or(usize::MAX, |b| *b as usize);
+            if got.len() != 16 || p >= PRODUCERS || !got[5..].iter().all(|b| *b == p as u8) {
+                fail("a frame is not whole and one producer's".to_owned());
+                continue;
+            }
+            let seq = u32::from_be_bytes(got[1..5].try_into().unwrap());
+            if seq != next[p] {
+                fail(format!(
+                    "producer {p}'s frame {seq} came when {} was due",
+                    next[p]
+                ));
+            }
+            next[p] = seq + 1;
+            seen += 1;
+        }
+    });
+    assert_eq!(*failure.lock().unwrap(), None);
+    assert_eq!(seen, PRODUCERS as u32 * EACH, "every frame arrived once");
+}
+
+/// A push that finds the ring full asks whether the peer corrupted its cursors (a read cursor
+/// out of range closes the face: the ring would never have room). That look reads both cursors
+/// while the other producers push and the reader pops, so a head read before several pops and
+/// pushes, set against the tail read after them, shows more unread slots than the ring holds:
+/// an honest peer's ring called corrupt, its owner closed, every frame behind it lost. The
+/// look must be one the pushes cannot move under. Here the engine's side: the face's
+/// `send_bytes` push the e2a ring, which the handle reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_ring_is_never_called_corrupt_while_the_other_producers_push_on_the_engines_side() {
+    let (face, handle) = channel_pair(103, 2, 64);
+    assert!(handle.open_channel());
+    let rt = tokio::runtime::Handle::current();
+    hammer_a_two_slot_ring(
+        |frame| {
+            rt.block_on(face.send_bytes(frame))
+                .map_err(|e| format!("{e:?}: {:?}", face.closed_reason()))
+        },
+        || handle.try_recv(),
+    );
+    assert_eq!(face.closed_reason(), None);
+}
+
+/// [`a_full_ring_is_never_called_corrupt_while_the_other_producers_push_on_the_engines_side`]
+/// for the app's side: the handle's datagram sends ride the a2e ring and the face reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_ring_is_never_called_corrupt_while_the_other_producers_push_on_the_apps_side() {
+    let (face, handle) = channel_pair(104, 2, 64);
+    assert!(handle.open_channel());
+    hammer_a_two_slot_ring(
+        |frame| loop {
+            match handle.try_send_datagram(&frame) {
+                Err(SideRefused::Full) => std::thread::yield_now(),
+                other => return other.map_err(|e| format!("{e:?}: {:?}", handle.closed_reason())),
+            }
+        },
+        || face.try_recv(),
+    );
+    assert_eq!(handle.closed_reason(), None);
+}
+
 /// The app's NDN ring (a2e) has one producer in law and, on a handle, several in fact: the
 /// connection's sender pushes NDN packets (`send_bytes`) while the node's channel hub, on
 /// its own thread, sends datagram frames that ride the same ring (`try_send_datagram`). Two

@@ -47,9 +47,9 @@ async fn recv(face: &RingFace) -> Result<Bytes, FaceError> {
 /// The fds a reader is handed, as a raw process of the same uid that holds the secret gets them:
 /// `(data, registry, wake, index)`.
 async fn raw_attach(name: &Name) -> (OwnedFd, OwnedFd, OwnedFd, u32) {
-    let path = control_path(name);
+    let path = control_path(name).unwrap();
     let cap = capability_token(name, &SECRET);
-    let fds = tokio::task::spawn_blocking(move || connect_broadcast_handoff(&path, &cap))
+    let fds = tokio::task::spawn_blocking(move || connect_broadcast_handoff(&path, &cap, None))
         .await
         .unwrap()
         .expect("a raw attach with the secret");
@@ -433,7 +433,7 @@ async fn a_connection_that_sends_nothing_does_not_keep_a_later_attach_from_being
         .await
         .unwrap();
     // Connects to the public control path and says nothing, for as long as the test runs.
-    let _silent = std::os::unix::net::UnixStream::connect(control_path(&name)).unwrap();
+    let _silent = std::os::unix::net::UnixStream::connect(control_path(&name).unwrap()).unwrap();
 
     let reader = tokio::time::timeout(
         Duration::from_secs(3),
@@ -456,7 +456,7 @@ async fn a_peer_that_authenticates_and_leaves_does_not_end_the_serve_loop() {
         .await
         .unwrap();
     for _ in 0..5 {
-        let path = control_path(&name);
+        let path = control_path(&name).unwrap();
         let cap = capability_token(&name, &SECRET);
         tokio::task::spawn_blocking(move || {
             // Whatever the owner's state, what is asserted is the later attach, below.
@@ -508,7 +508,7 @@ async fn a_writer_probing_a_live_name_is_not_counted_as_an_unauthorized_attempt(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_attach_to_a_socket_that_never_answers_fails_saying_so() {
     let name = ring_name("squat");
-    let path = control_path(&name);
+    let path = control_path(&name).unwrap();
     // A squatter: bound at the ring's path, never accepts.
     let _squatter = std::os::unix::net::UnixListener::bind(&path).unwrap();
 
@@ -651,9 +651,9 @@ async fn the_sealed_ring_still_refuses_a_write_through_any_fd() {
         .await
         .unwrap();
     let reader = RingFace::attach(FaceId(2), &name, &SECRET).await.unwrap();
-    let path = control_path(&name);
+    let path = control_path(&name).unwrap();
     let cap = capability_token(&name, &SECRET);
-    let fds = tokio::task::spawn_blocking(move || connect_broadcast_handoff(&path, &cap))
+    let fds = tokio::task::spawn_blocking(move || connect_broadcast_handoff(&path, &cap, None))
         .await
         .unwrap()
         .expect("a raw attach with the secret");
@@ -687,4 +687,178 @@ async fn the_sealed_ring_still_refuses_a_write_through_any_fd() {
         .await
         .unwrap();
     assert_eq!(recv(&reader).await.unwrap(), frame(60, 4));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The ring directory: `$XDG_RUNTIME_DIR` unset or unsafe is a refusal that says what to do, never a
+// fallback to a shared directory. The environment is the process's own, so each case runs in a
+// child of this test binary with the variable set (or not) for it.
+// ---------------------------------------------------------------------------------------------
+
+const DIR_CASE: &str = "RING_DIR_CASE";
+
+/// The child: offer a ring with whatever `XDG_RUNTIME_DIR` the parent gave it and print the outcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ring_dir_helper_process() {
+    if std::env::var_os(DIR_CASE).is_none() {
+        return; // run on its own, it is the parent's helper and does nothing
+    }
+    let name = ring_name("dir-helper");
+    match RingFace::offer(FaceId(1), &name, &SECRET, 200).await {
+        Ok(_) => println!("ring-dir-result: offered"),
+        Err(e) => println!("ring-dir-result: refused: {e}"),
+    }
+    println!("ring-dir-done");
+}
+
+/// Run the helper with `XDG_RUNTIME_DIR` set to `xdg` (or removed), and return what it printed.
+fn offer_with_runtime_dir(xdg: Option<&std::path::Path>) -> String {
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "ring_dir_helper_process", "--nocapture"])
+        .env(DIR_CASE, "1");
+    match xdg {
+        Some(p) => cmd.env("XDG_RUNTIME_DIR", p),
+        None => cmd.env_remove("XDG_RUNTIME_DIR"),
+    };
+    let out = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success() && stdout.contains("ring-dir-done"),
+        "the helper did not finish: {stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("ring-dir-result: "))
+        .expect("the helper printed its result")
+        .to_owned()
+}
+
+/// A runtime directory of its own under `/tmp`, owned by this user, with `mode`.
+fn scratch_runtime_dir(tag: &str, mode: u32) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = std::env::temp_dir().join(format!("ring-xdg-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir(&p).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+    p
+}
+
+#[test]
+fn with_no_xdg_runtime_dir_a_ring_is_not_offered_and_the_refusal_says_what_to_set() {
+    let out = offer_with_runtime_dir(None);
+    assert!(
+        out.starts_with("refused:")
+            && out.contains("XDG_RUNTIME_DIR is not set")
+            && out.contains("mode 0700"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_runtime_dir_group_or_others_can_open_refuses_the_ring_and_names_the_chmod() {
+    let dir = scratch_runtime_dir("open", 0o755);
+    let out = offer_with_runtime_dir(Some(&dir));
+    assert!(
+        out.starts_with("refused:") && out.contains("has mode 0755") && out.contains("chmod 700"),
+        "{out}"
+    );
+    assert!(
+        !dir.join("ndn").exists(),
+        "nothing was created in an unsafe directory"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_runtime_dir_that_is_a_symlink_refuses_the_ring() {
+    let real = scratch_runtime_dir("real", 0o700);
+    let link = std::env::temp_dir().join(format!("ring-xdg-{}-link", std::process::id()));
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let out = offer_with_runtime_dir(Some(&link));
+    assert!(
+        out.starts_with("refused:") && out.contains("symbolic link"),
+        "{out}"
+    );
+    let _ = std::fs::remove_file(&link);
+    let _ = std::fs::remove_dir_all(&real);
+}
+
+#[test]
+fn a_safe_runtime_dir_serves_the_ring_from_a_private_directory_and_a_private_socket() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch_runtime_dir("safe", 0o700);
+    let out = offer_with_runtime_dir(Some(&dir));
+    assert_eq!(out, "offered");
+    for rel in ["ndn", "ndn/ring"] {
+        let mode = std::fs::metadata(dir.join(rel))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "{rel} is 0700, was {mode:o}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **F4 of the ring's security review.** A peer that proves the capability and then says nothing used
+/// to hold the whole serve loop (the hand-over read the role octet in it) for the handshake deadline:
+/// every honest attach behind it waited, and timed out. Hand-overs now run apart from the accept loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_that_authenticates_and_then_says_nothing_does_not_hold_up_an_honest_attach() {
+    let name = ring_name("silent-authenticated");
+    let writer = RingFace::offer(FaceId(1), &name, &SECRET, 200)
+        .await
+        .unwrap();
+    let path = control_path(&name).unwrap();
+    let cap = capability_token(&name, &SECRET);
+    let silent = tokio::task::spawn_blocking(move || {
+        let mut s = std::os::unix::net::UnixStream::connect(path).unwrap();
+        assert!(ndn_face_shm::mutual_auth_client(&mut s, &cap).unwrap());
+        s // holds the socket, asks for no role
+    })
+    .await
+    .unwrap();
+    let started = std::time::Instant::now();
+    let reader = tokio::time::timeout(
+        Duration::from_secs(3),
+        RingFace::attach(FaceId(2), &name, &SECRET),
+    )
+    .await
+    .expect("an honest attach must be served while an authenticated peer holds a connection silent")
+    .expect("the attach succeeds");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "served in {:?}, behind a silent peer",
+        started.elapsed()
+    );
+    writer
+        .send_side(frame(70, 8), SideClass::Datagram)
+        .await
+        .unwrap();
+    assert_eq!(recv(&reader).await.unwrap(), frame(70, 8));
+    drop(silent);
+}
+
+/// **F12 of the review.** A ring offered for the longest frame the carrier takes can be attached:
+/// the reader's map bound used to be under the size of that ring's data region.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ring_for_the_longest_frame_the_carrier_takes_can_be_attached() {
+    let name = ring_name("longest");
+    let writer = RingFace::offer(
+        FaceId(1),
+        &name,
+        &SECRET,
+        ndn_face_shm::ring_carrier::RING_FRAME_MAX,
+    )
+    .await
+    .unwrap();
+    let reader = RingFace::attach(FaceId(2), &name, &SECRET)
+        .await
+        .expect("a ring for RING_FRAME_MAX frames is attachable");
+    writer
+        .send_side(frame(2_000, 9), SideClass::Datagram)
+        .await
+        .unwrap();
+    assert_eq!(recv(&reader).await.unwrap(), frame(2_000, 9));
 }

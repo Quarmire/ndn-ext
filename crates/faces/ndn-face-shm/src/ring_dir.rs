@@ -1,0 +1,413 @@
+//! The directory a ring's control socket lives in: `$XDG_RUNTIME_DIR/ndn/ring/` (SHAPES-RING §5.3
+//! item 4, owner-approved).
+//!
+//! A ring's control socket is where a reader proves the ring's secret and is handed its descriptors.
+//! It used to be a world-visible path under `/tmp`; it is now a path inside a directory only its
+//! owner can open, so a process of another user cannot even connect, and no one can plant or swap a
+//! socket in it.
+//!
+//! * **Refused, not defaulted.** `XDG_RUNTIME_DIR` unset, empty or relative, or its last component or
+//!   `ndn` or `ring` that is a symlink, is not a directory, is owned by another user, or that group or
+//!   others can open (mode other than `0700`), is a refusal that says what is wrong and what to do.
+//!   (A symlink in the *parent* components of the environment's value, such as `/run -> /var/run`, is
+//!   followed: the directory that is checked is the one that is used.) There is no fallback to `/tmp`:
+//!   the fallback is the weakness this replaces.
+//! * **Created if absent.** `ndn/` and `ndn/ring/` are made `0700` when the owner offers a ring.
+//! * **No race between the check and the use.** Each directory is opened with `O_NOFOLLOW`
+//!   (`openat` from the one before, so no path is walked twice) and checked with `fstat` **on the
+//!   descriptor**; the socket is then bound and connected through `/proc/self/fd/<fd>/<name>`, which
+//!   is that descriptor's directory whatever happens to the path afterwards. A process that renames
+//!   `ring/` away and plants another in its place changes nothing this process uses.
+
+use std::ffi::{CString, OsStr};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+/// Why the ring directory cannot be used, and what to do.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct RingDirError(pub String);
+
+/// A validated, open ring directory.
+#[derive(Debug)]
+pub struct RingDir {
+    fd: OwnedFd,
+    /// The directory's path as the environment names it, for messages and for display.
+    shown: PathBuf,
+}
+
+const COMPONENTS: [&str; 2] = ["ndn", "ring"];
+
+impl RingDir {
+    /// Open `$XDG_RUNTIME_DIR/ndn/ring/`, creating `ndn/` and `ring/` (mode `0700`) when `create`.
+    /// `Ok(None)` when it does not exist and is not to be created.
+    pub fn open(create: bool) -> Result<Option<RingDir>, RingDirError> {
+        Self::open_with(std::env::var_os("XDG_RUNTIME_DIR"), create)
+    }
+
+    /// [`open`](Self::open) with the value of `XDG_RUNTIME_DIR` given (`None`: unset).
+    pub fn open_with(
+        base: Option<std::ffi::OsString>,
+        create: bool,
+    ) -> Result<Option<RingDir>, RingDirError> {
+        let Some(base) = base.filter(|v| !v.is_empty()) else {
+            return Err(RingDirError(
+                "XDG_RUNTIME_DIR is not set: a ring's control socket lives in \
+                 $XDG_RUNTIME_DIR/ndn/ring/, a directory only you can open, which your login \
+                 session provides. Start this process from a login session (systemd-logind sets it \
+                 to /run/user/<uid>), or set XDG_RUNTIME_DIR to a directory you own with mode 0700"
+                    .to_owned(),
+            ));
+        };
+        Self::open_in(Path::new(&base), create)
+    }
+
+    /// [`open`](Self::open) under the runtime directory `base` instead of the environment's.
+    pub fn open_in(base: &Path, create: bool) -> Result<Option<RingDir>, RingDirError> {
+        if !base.is_absolute() {
+            return Err(RingDirError(format!(
+                "XDG_RUNTIME_DIR is {base:?}, which is not an absolute path: set it to the absolute \
+                 path of a directory you own with mode 0700 (/run/user/<uid>)"
+            )));
+        }
+        let mut shown = base.to_path_buf();
+        let mut dir = open_dir(libc::AT_FDCWD, base.as_os_str(), &shown, "XDG_RUNTIME_DIR")?
+            .ok_or_else(|| {
+                RingDirError(format!(
+                    "XDG_RUNTIME_DIR {base:?} does not exist: set it to a directory you own with \
+                     mode 0700, or log in through a session that provides it"
+                ))
+            })?;
+        check_private(&dir, &shown, "XDG_RUNTIME_DIR")?;
+        for comp in COMPONENTS {
+            shown.push(comp);
+            let opened = loop {
+                match open_dir(dir.as_raw_fd(), OsStr::new(comp), &shown, comp)? {
+                    Some(d) => break Some(d),
+                    None if !create => break None,
+                    None => mkdir(dir.as_raw_fd(), comp, &shown)?,
+                }
+            };
+            let Some(next) = opened else {
+                return Ok(None);
+            };
+            check_private(&next, &shown, comp)?;
+            dir = next;
+        }
+        Ok(Some(RingDir { fd: dir, shown }))
+    }
+
+    /// The path to a socket of this directory that can be bound or connected: through the open
+    /// descriptor, so it is the directory that was checked.
+    pub fn socket_path(&self, name: &str) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}/{name}", self.fd.as_raw_fd()))
+    }
+
+    /// The same socket as the environment names it: what a message or a person sees.
+    pub fn shown_path(&self, name: &str) -> PathBuf {
+        self.shown.join(name)
+    }
+
+    /// Whether a socket of that name exists in this directory.
+    pub fn has(&self, name: &str) -> bool {
+        std::fs::symlink_metadata(self.socket_path(name)).is_ok()
+    }
+
+    /// The inode of the socket of that name in this directory, if there is one (not followed).
+    pub fn ino(&self, name: &str) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(self.socket_path(name))
+            .ok()
+            .map(|m| m.ino())
+    }
+
+    /// Remove the socket of that name **if it is still the one with inode `ino`**: a socket a
+    /// successor bound at the name since (a ring offered again after a crash) is not ours to
+    /// unlink. The check and the unlink are two calls; what is left is a window of microseconds in
+    /// which a same-user process would have to bind exactly then.
+    pub fn remove_if(&self, name: &str, ino: u64) {
+        if self.ino(name) == Some(ino) {
+            let _ = std::fs::remove_file(self.socket_path(name));
+        }
+    }
+
+    /// Make the socket `0600`: the directory already keeps others out, this keeps it from being
+    /// more than its owner's.
+    pub fn private_socket(&self, name: &str) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            self.socket_path(name),
+            std::fs::Permissions::from_mode(0o600),
+        )
+    }
+}
+
+/// `openat(dir, name, O_NOFOLLOW | O_DIRECTORY)`: `Ok(None)` when it does not exist.
+fn open_dir(
+    dir: libc::c_int,
+    name: &OsStr,
+    shown: &Path,
+    what: &str,
+) -> Result<Option<OwnedFd>, RingDirError> {
+    let c = CString::new(name.as_bytes()).map_err(|_| {
+        RingDirError(format!(
+            "{what} {shown:?} holds a NUL octet: set it to a plain absolute path"
+        ))
+    })?;
+    // SAFETY: openat reads the NUL-terminated name it is given and returns a descriptor or -1.
+    let fd = unsafe {
+        libc::openat(
+            dir,
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 {
+        // SAFETY: a descriptor openat just returned, owned by no one else.
+        return Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }));
+    }
+    let e = std::io::Error::last_os_error();
+    // `O_NOFOLLOW | O_DIRECTORY` on a symlink reports ENOTDIR on Linux (ELOOP without
+    // `O_DIRECTORY`): ask what it is.
+    if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) && is_symlink(dir, &c) {
+        return Err(RingDirError(format!(
+            "{what} {shown:?} is a symbolic link: a ring's socket directory must be a real \
+             directory you own, not a link someone could repoint. Replace the link with the \
+             directory (or set XDG_RUNTIME_DIR to the real path)"
+        )));
+    }
+    match e.raw_os_error() {
+        Some(libc::ENOENT) => Ok(None),
+        Some(libc::ENOTDIR) => Err(RingDirError(format!(
+            "{what} {shown:?} is not a directory: remove it, or set XDG_RUNTIME_DIR elsewhere"
+        ))),
+        Some(libc::EACCES) => Err(RingDirError(format!(
+            "{what} {shown:?} cannot be opened by this user (permission denied): it must be a \
+             directory you own with mode 0700"
+        ))),
+        _ => Err(RingDirError(format!(
+            "{what} {shown:?} could not be opened ({e}): check it is a directory you own with mode \
+             0700"
+        ))),
+    }
+}
+
+/// Whether `name` in `dir` is a symbolic link (not followed).
+fn is_symlink(dir: libc::c_int, name: &CString) -> bool {
+    // SAFETY: fstatat fills the struct it is given and reads the NUL-terminated name.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::fstatat(dir, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    r == 0 && st.st_mode & libc::S_IFMT == libc::S_IFLNK
+}
+
+fn mkdir(dir: libc::c_int, name: &str, shown: &Path) -> Result<(), RingDirError> {
+    let c = CString::new(name).expect("a fixed name");
+    // SAFETY: mkdirat reads the NUL-terminated name it is given.
+    let r = unsafe { libc::mkdirat(dir, c.as_ptr(), 0o700) };
+    if r == 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    // Another process made it first: the next open finds it, and it is checked like any other.
+    if e.raw_os_error() == Some(libc::EEXIST) {
+        return Ok(());
+    }
+    Err(RingDirError(format!(
+        "could not create {shown:?} ({e}): XDG_RUNTIME_DIR must be a directory you can write; fix \
+         its permissions, or set it elsewhere"
+    )))
+}
+
+/// The directory behind `fd` is ours alone: owned by this user, not accessible to group or others.
+fn check_private(fd: &OwnedFd, shown: &Path, what: &str) -> Result<(), RingDirError> {
+    // SAFETY: fstat fills the struct it is given.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(RingDirError(format!(
+            "{what} {shown:?} could not be examined ({}): check it is a directory you own with \
+             mode 0700",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: geteuid has no arguments.
+    let me = unsafe { libc::geteuid() };
+    if st.st_uid != me {
+        return Err(RingDirError(format!(
+            "{what} {shown:?} is owned by uid {}, not by uid {me} (this process): a ring's socket \
+             directory must be yours alone. Use a directory you own (set XDG_RUNTIME_DIR), or run \
+             this process as the user the directory belongs to",
+            st.st_uid
+        )));
+    }
+    let open = st.st_mode & 0o077;
+    if open != 0 {
+        return Err(RingDirError(format!(
+            "{what} {shown:?} has mode {:04o}: group or others can open it, so a ring's socket in \
+             it is not private. Run `chmod 700 {}`",
+            st.st_mode & 0o7777,
+            shown.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A scratch runtime directory (`0700`) of its own under `/tmp`, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static N: AtomicU32 = AtomicU32::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "ringdir-test-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::DirBuilder::new().mode(0o700).create(&p).unwrap();
+            Scratch(p)
+        }
+
+        fn mode(&self, rel: &str, mode: u32) {
+            std::fs::set_permissions(self.0.join(rel), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn refused(r: Result<Option<RingDir>, RingDirError>) -> String {
+        match r {
+            Err(e) => e.0,
+            Ok(_) => panic!("the ring directory was accepted"),
+        }
+    }
+
+    #[test]
+    fn an_unset_or_empty_runtime_dir_is_refused_saying_what_to_set() {
+        for v in [None, Some(std::ffi::OsString::new())] {
+            let why = refused(RingDir::open_with(v, true));
+            assert!(
+                why.contains("XDG_RUNTIME_DIR is not set")
+                    && why.contains("systemd-logind")
+                    && why.contains("mode 0700"),
+                "the refusal says why and what to do: {why}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_relative_runtime_dir_is_refused() {
+        let why = refused(RingDir::open_in(Path::new("run/user/1000"), true));
+        assert!(why.contains("not an absolute path"), "{why}");
+    }
+
+    #[test]
+    fn the_directories_are_made_0700_when_absent_and_not_made_for_a_reader() {
+        let s = Scratch::new();
+        assert!(
+            RingDir::open_in(&s.0, false).unwrap().is_none(),
+            "a reader makes nothing"
+        );
+        assert!(!s.0.join("ndn").exists());
+        let dir = RingDir::open_in(&s.0, true).unwrap().unwrap();
+        for rel in ["ndn", "ndn/ring"] {
+            let mode = std::fs::metadata(s.0.join(rel))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{rel} is 0700, was {mode:o}");
+        }
+        assert_eq!(dir.shown_path("a.sock"), s.0.join("ndn/ring/a.sock"));
+        assert!(RingDir::open_in(&s.0, false).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_runtime_dir_that_is_a_symlink_is_refused() {
+        let s = Scratch::new();
+        let real = s.0.join("real");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&real)
+            .unwrap();
+        let link = s.0.join("link");
+        symlink(&real, &link).unwrap();
+        let why = refused(RingDir::open_in(&link, true));
+        assert!(
+            why.contains("symbolic link") && why.contains("Replace the link"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_ring_directory_that_is_a_symlink_is_refused_not_followed() {
+        let s = Scratch::new();
+        // `ndn` is a link to a directory an attacker (or a mistake) made: it is not followed.
+        let elsewhere = s.0.join("elsewhere");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&elsewhere)
+            .unwrap();
+        symlink(&elsewhere, s.0.join("ndn")).unwrap();
+        let why = refused(RingDir::open_in(&s.0, true));
+        assert!(why.contains("symbolic link"), "{why}");
+        assert!(
+            !elsewhere.join("ring").exists(),
+            "nothing was created through the link"
+        );
+    }
+
+    #[test]
+    fn a_directory_that_group_or_others_can_open_is_refused_with_the_chmod_to_run() {
+        for (rel, mode) in [("", 0o755), ("ndn", 0o750), ("ndn/ring", 0o701)] {
+            let s = Scratch::new();
+            RingDir::open_in(&s.0, true).unwrap().unwrap();
+            s.mode(rel, mode);
+            let why = refused(RingDir::open_in(&s.0, true));
+            assert!(
+                why.contains(&format!("has mode {mode:04o}")) && why.contains("chmod 700"),
+                "{rel:?} at {mode:o}: {why}"
+            );
+            // Put back, so the scratch can be removed.
+            s.mode(rel, 0o700);
+        }
+    }
+
+    #[test]
+    fn a_socket_path_is_the_directory_that_was_checked_whatever_happens_to_its_name() {
+        let s = Scratch::new();
+        let dir = RingDir::open_in(&s.0, true).unwrap().unwrap();
+        // Someone moves the checked directory away and plants another at its name.
+        std::fs::rename(s.0.join("ndn/ring"), s.0.join("ndn/moved")).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(s.0.join("ndn/ring"))
+            .unwrap();
+        let path = dir.socket_path("x.sock");
+        let _l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(
+            s.0.join("ndn/moved/x.sock").exists(),
+            "the socket is in the directory that was checked"
+        );
+        assert!(
+            !s.0.join("ndn/ring/x.sock").exists(),
+            "and not in the directory planted at its name"
+        );
+        assert!(dir.has("x.sock"));
+        // Only the socket that is still ours is removed: another inode at the name stays.
+        let ino = dir.ino("x.sock").expect("the socket's inode");
+        dir.remove_if("x.sock", ino + 1);
+        assert!(dir.has("x.sock"), "a socket that is not ours was removed");
+        dir.remove_if("x.sock", ino);
+        assert!(!dir.has("x.sock"));
+    }
+}

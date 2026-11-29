@@ -40,19 +40,30 @@
 //!   died (the ring's wake pipe closing without it). Any other frame that is not a channel frame
 //!   (not marked, or shorter than 36 octets) is dropped and counted ([`RingStats::malformed`]):
 //!   it never reaches the forwarder's NDN pipeline.
-//! * **Who may attach.** The ring is found by the control socket `/tmp/.ndn-shm-ctl-<hash>.sock`
+//! * **Who may attach.** The ring is found by a control socket in `$XDG_RUNTIME_DIR/ndn/ring/`
+//!   (a directory only its owner can open, made `0700` if absent; [`ring_dir`](crate::ring_dir)),
 //!   named by [`rendezvous_token`] of the ring's name, and the handoff of its fds is gated by
 //!   [`capability_token`], which binds a 32-octet secret (it travels inside the channel's sealed
 //!   session record, so only its audience holds it) to the name. A client that does not hold the
 //!   secret fails the mutual authentication and learns nothing, and a producer that does not
-//!   hold it fails the client's check.
+//!   hold it fails the client's check. **Only the ring owner's own user attaches** by default: the
+//!   owner reads `SO_PEERCRED` of every connection it hands descriptors to and refuses another uid,
+//!   whatever it proved. **`XDG_RUNTIME_DIR` unset, relative, a
+//!   symlink, owned by another user or open to group or others is a refusal**
+//!   ([`RingError::RuntimeDir`]), never a fallback to `/tmp`.
+//! * **One relay slot.** A reader that proves a second secret, the **relay secret**
+//!   ([`RingFace::attach_relay`]), holds the ring's relay slot: the forwarder that carries the ring
+//!   to links, whose declared waits the writer does not count as a stall. The proof is a second
+//!   mutual authentication on fresh nonces over the control socket (the secret never crosses it), so
+//!   it cannot be replayed and a forged owner cannot make a forwarder believe it. A second relay is
+//!   [`Declined`](RingError::Declined).
 //!
 //! The handoff protocol, the ring and its mutual authentication are `spsc.rs`'s, unchanged. The
 //! rendezvous, capability and exclusive-bind helpers (`rendezvous_token`, `capability_token`,
 //! `bind_exclusive`, `sealed_geometry`, the attach retry) are this file's, labelled
 //! `ndn-channel\0…`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -62,9 +73,10 @@ use ndn_foundation_types::Name;
 use ndn_transport::{FaceError, FaceId, FaceKind, SIDE_MARKER, SideClass, SideRefused, Transport};
 
 use crate::ShmError;
+use crate::ring_dir::{RingDir, RingDirError};
 use crate::spsc::{
-    BroadcastReader, BroadcastWriter, RING_WATCHDOG, RingTiming, STREAM_FRAME_MAX, ShmToken,
-    StreamItem, StreamRefusal, connect_broadcast_handoff, control_socket_path,
+    BroadcastReader, BroadcastWriter, RING_WATCHDOG, RingAccess, RingRole, RingTiming,
+    STREAM_FRAME_MAX, ShmToken, StreamItem, StreamRefusal, connect_broadcast_handoff,
     serve_broadcast_handoff,
 };
 
@@ -183,6 +195,7 @@ impl Drop for BudgetLease {
 
 const RENDEZVOUS_LABEL: &[u8] = b"ndn-channel\x00rendezvous\x00";
 const CAPABILITY_LABEL: &[u8] = b"ndn-channel\x00capability\x00";
+const RELAY_LABEL: &[u8] = b"ndn-channel\x00relay\x00";
 
 /// Why a ring was not offered or attached, and what to do.
 #[derive(Debug, thiserror::Error)]
@@ -249,6 +262,9 @@ pub enum RingError {
         /// What the ring asked for.
         asked: u64,
     },
+    /// The directory the ring's control socket lives in cannot be used.
+    #[error("the ring's socket directory cannot be used: {0}")]
+    RuntimeDir(#[from] RingDirError),
     /// The ring's shared memory.
     #[error("shm: {0}")]
     Shm(#[from] ShmError),
@@ -302,6 +318,12 @@ pub fn capability_token(ring: &Name, secret: &[u8]) -> ShmToken {
     sha256_parts(&[CAPABILITY_LABEL, &ring.encode_to_tlv(), secret])
 }
 
+/// The token the **relay slot** of a ring is gated by: bound to the ring's name and domain-separated
+/// from [`capability_token`] and [`rendezvous_token`], so the audience secret proves nothing about it.
+pub fn relay_capability_token(ring: &Name, relay_secret: &[u8]) -> ShmToken {
+    sha256_parts(&[RELAY_LABEL, &ring.encode_to_tlv(), relay_secret])
+}
+
 fn sha256_parts(parts: &[&[u8]]) -> ShmToken {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -313,15 +335,32 @@ fn sha256_parts(parts: &[&[u8]]) -> ShmToken {
     t
 }
 
-/// Where a ring named `ring` is served on this host.
-pub fn control_path(ring: &Name) -> PathBuf {
-    control_socket_path(&rendezvous_token(ring))
+/// The name of a ring's control socket inside the ring directory: 64 bits of the hash of its
+/// rendezvous token, which the ring's name gives and its secret is not part of.
+fn socket_name(ring: &Name) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let digest = Sha256::digest(rendezvous_token(ring));
+    let mut name = String::with_capacity(21);
+    for b in &digest[..8] {
+        let _ = write!(name, "{b:02x}");
+    }
+    name.push_str(".sock");
+    name
+}
+
+/// Where a ring named `ring` is served on this host: `$XDG_RUNTIME_DIR/ndn/ring/<hash>.sock`. The
+/// directory is made (`0700`) if it is absent. [`RuntimeDir`](RingError::RuntimeDir) when it
+/// cannot be made safe.
+pub fn control_path(ring: &Name) -> Result<PathBuf, RingError> {
+    let dir = RingDir::open(true)?.expect("created when absent");
+    Ok(dir.shown_path(&socket_name(ring)))
 }
 
 /// Whether a ring named `ring` is served on this host now: its control socket exists (a stale
-/// one, left by a crashed writer, exists too and refuses the attach).
-pub fn served_here(ring: &Name) -> bool {
-    control_path(ring).exists()
+/// one, left by a crashed writer, exists too and refuses the attach). Nothing is created.
+pub fn served_here(ring: &Name) -> Result<bool, RingError> {
+    Ok(RingDir::open(false)?.is_some_and(|dir| dir.has(&socket_name(ring))))
 }
 
 /// The ring's geometry for frames of at most `frame_max` octets: [`RING_SLOTS`] slots of
@@ -330,28 +369,36 @@ pub fn sealed_geometry(frame_max: usize) -> (u32, u32) {
     (RING_SLOTS, (frame_max + RING_SLOT_HEADROOM) as u32)
 }
 
-/// Bind a writer's control socket **exclusively**: refuse to hijack a live owner. If the path is
-/// in use it is probed: a live listener is an error (the name is served), a stale socket (no
-/// listener, a crashed writer's) is reclaimed. The probe is bounded (one second): a listener
+/// Bind a writer's control socket `name` in `dir` **exclusively**: refuse to hijack a live owner. If
+/// the name is in use it is probed: a live listener is an error (the name is served), a stale socket
+/// (no listener, a crashed writer's) is reclaimed. The probe is bounded (one second): a listener
 /// whose backlog is full is live. The listener does not count the probe's connect-and-close as an
-/// unauthorized attempt.
-pub fn bind_exclusive(path: &Path) -> Result<tokio::net::UnixListener, RingError> {
-    match tokio::net::UnixListener::bind(path) {
-        Ok(l) => Ok(l),
+/// unauthorized attempt. The socket is made `0600`.
+pub fn bind_exclusive(dir: &RingDir, name: &str) -> Result<tokio::net::UnixListener, RingError> {
+    let path = dir.socket_path(name);
+    let listener = match tokio::net::UnixListener::bind(&path) {
+        Ok(l) => l,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            let probe = crate::spsc::connect_bounded(path, std::time::Instant::now() + PROBE_WAIT);
+            // What is there now: a stale socket is removed only if it is still this one after the
+            // probe, never a live successor's that was bound meanwhile.
+            let seen = dir.ino(name);
+            let probe = crate::spsc::connect_bounded(&path, std::time::Instant::now() + PROBE_WAIT);
             match probe {
-                Ok(_) => return Err(RingError::AlreadyServed(path.to_path_buf())),
+                Ok(_) => return Err(RingError::AlreadyServed(dir.shown_path(name))),
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                    return Err(RingError::AlreadyServed(path.to_path_buf()));
+                    return Err(RingError::AlreadyServed(dir.shown_path(name)));
                 }
                 Err(_) => {}
             }
-            let _ = std::fs::remove_file(path);
-            tokio::net::UnixListener::bind(path).map_err(RingError::Io)
+            if let Some(seen) = seen {
+                dir.remove_if(name, seen);
+            }
+            tokio::net::UnixListener::bind(&path).map_err(RingError::Io)?
         }
-        Err(e) => Err(RingError::Io(e)),
-    }
+        Err(e) => return Err(RingError::Io(e)),
+    };
+    dir.private_socket(name)?;
+    Ok(listener)
 }
 
 /// How long [`bind_exclusive`] waits for a socket already at the path to accept its probe.
@@ -366,7 +413,12 @@ enum End {
         serve: tokio::task::JoinHandle<()>,
         /// Looks at the readers every [`RING_WATCHDOG`]: demotes, re-admits, drops those that left.
         watchdog: tokio::task::JoinHandle<()>,
-        path: PathBuf,
+        /// The ring directory the control socket was bound in, and its name there: the socket is
+        /// removed from it when the face ends.
+        dir: RingDir,
+        sock: String,
+        /// The inode of the socket this ring bound: only that one is removed when the face ends.
+        ino: Option<u64>,
         /// The capacity this ring holds on its host's budget.
         _lease: BudgetLease,
     },
@@ -391,38 +443,56 @@ pub struct RingFace {
     stream_ended: AtomicBool,
 }
 
+/// What a ring's owner sets beyond its name, its secret and its frame limit.
+#[derive(Clone, Debug)]
+pub struct RingConfig {
+    /// The flow-control clocks readers of the stream lane are held to.
+    pub timing: RingTiming,
+    /// The host's budget of ring capacity this ring takes a lease on. A ring that would take the
+    /// host past it is [`BudgetSpent`](RingError::BudgetSpent).
+    pub budget: Arc<RingBudget>,
+    /// The ring's relay secret: whoever proves it ([`RingFace::attach_relay`]) holds the ring's one
+    /// relay slot. `None`: the ring has no relay slot.
+    pub relay_secret: Option<RingSecret>,
+}
+
+impl Default for RingConfig {
+    /// [`RingTiming::default`], this process's [`RingBudget::host`], no relay slot, the owner's own
+    /// user only.
+    fn default() -> Self {
+        Self {
+            timing: RingTiming::default(),
+            budget: Arc::clone(RingBudget::host()),
+            relay_secret: None,
+        }
+    }
+}
+
 impl RingFace {
     /// Offer a ring named `ring` for datagram frames of at most `frame_max` octets, gated by `secret`:
-    /// bind its control socket exclusively and serve the handoff to every reader that proves the
-    /// secret (up to [`RING_READERS`]). Must run within a Tokio runtime. The returned face is the
-    /// writer. The ring's capacity is held on this process's [`RingBudget::host`] and its readers are
-    /// held to the clocks of [`RingTiming::default`]; [`offer_with`](Self::offer_with) says others.
+    /// bind its control socket exclusively and serve the handoff to every reader of the owner's user
+    /// that proves the secret (up to [`RING_READERS`]). Must run within a Tokio runtime. The returned
+    /// face is the writer. The ring's capacity is held on this process's [`RingBudget::host`], its
+    /// readers are held to the clocks of [`RingTiming::default`] and it has no relay slot;
+    /// [`offer_with`](Self::offer_with) says others.
     pub async fn offer(
         id: FaceId,
         ring: &Name,
         secret: &RingSecret,
         frame_max: usize,
     ) -> Result<Self, RingError> {
-        Self::offer_with(
-            id,
-            ring,
-            secret,
-            frame_max,
-            RingTiming::default(),
-            RingBudget::host(),
-        )
-        .await
+        Self::offer_with(id, ring, secret, frame_max, &RingConfig::default()).await
     }
 
-    /// [`offer`](Self::offer) with the flow-control clocks and the host's budget given. A ring that
-    /// would take the host past `budget` is [`BudgetSpent`](RingError::BudgetSpent).
+    /// [`offer`](Self::offer) with a [`RingConfig`]. The control socket is bound in
+    /// `$XDG_RUNTIME_DIR/ndn/ring/`, which is made `0700` if absent and is
+    /// [refused](RingError::RuntimeDir) if it cannot be made safe.
     pub async fn offer_with(
         id: FaceId,
         ring: &Name,
         secret: &RingSecret,
         frame_max: usize,
-        timing: RingTiming,
-        budget: &Arc<RingBudget>,
+        config: &RingConfig,
     ) -> Result<Self, RingError> {
         if !(CHANNEL_FRAME_MIN..=RING_FRAME_MAX).contains(&frame_max) {
             return Err(RingError::FrameMax {
@@ -432,19 +502,29 @@ impl RingFace {
             });
         }
         let (capacity, slot_size) = sealed_geometry(frame_max);
-        let lease = budget.reserve(BroadcastWriter::capacity_bytes(capacity, slot_size) as u64)?;
+        let dir = RingDir::open(true)?.expect("created when absent");
+        let lease = config
+            .budget
+            .reserve(BroadcastWriter::capacity_bytes(capacity, slot_size) as u64)?;
         let writer = Arc::new(BroadcastWriter::create_with(
             capacity,
             slot_size,
             RING_READERS,
-            timing,
+            config.timing,
         )?);
-        let path = control_path(ring);
-        let listener = bind_exclusive(&path)?;
+        let sock = socket_name(ring);
+        let listener = bind_exclusive(&dir, &sock)?;
+        let ino = dir.ino(&sock);
         let capability = capability_token(ring, secret);
+        let access = RingAccess {
+            relay: config
+                .relay_secret
+                .as_ref()
+                .map(|s| relay_capability_token(ring, s)),
+        };
         let serving = Arc::clone(&writer);
         let serve = tokio::spawn(async move {
-            let _ = serve_broadcast_handoff(listener, capability, serving).await;
+            let _ = serve_broadcast_handoff(listener, capability, serving, access).await;
         });
         let watching = Arc::clone(&writer);
         let watchdog = tokio::spawn(async move {
@@ -462,7 +542,9 @@ impl RingFace {
                 frame_max,
                 serve,
                 watchdog,
-                path,
+                dir,
+                sock,
+                ino,
                 _lease: lease,
             },
         ))
@@ -478,22 +560,62 @@ impl RingFace {
     /// threads; a failed authentication ([`Refused`](RingError::Refused)) is final at once, and so
     /// is an owner that answers nothing within [`HANDSHAKE_TIMEOUT`](crate::spsc::HANDSHAKE_TIMEOUT)
     /// ([`NotServing`](RingError::NotServing), which says so) — an attach never waits for ever on a
-    /// silent socket — and an owner with no place for the reader
+    /// silent socket — and an owner with no place for the reader, or that serves another user only
     /// ([`Declined`](RingError::Declined), with its reason).
     pub async fn attach(id: FaceId, ring: &Name, secret: &[u8]) -> Result<Self, RingError> {
-        let path = control_path(ring);
-        if !path.exists() {
-            return Err(RingError::NotHere(path));
-        }
+        Self::attach_as(id, ring, secret, None).await
+    }
+
+    /// [`attach`](Self::attach) as the ring's **relay**: the forwarder that carries the ring to
+    /// links. Besides `secret` it proves `relay_secret`, the secret the ring was offered with
+    /// ([`RingConfig::relay_secret`]), in a second mutual authentication: the owner proves it too,
+    /// so a process that merely holds the audience secret cannot pass as the ring's owner. At most
+    /// one live reader holds the relay slot: a second is [`Declined`](RingError::Declined).
+    pub async fn attach_relay(
+        id: FaceId,
+        ring: &Name,
+        secret: &[u8],
+        relay_secret: &[u8],
+    ) -> Result<Self, RingError> {
+        Self::attach_as(
+            id,
+            ring,
+            secret,
+            Some(relay_capability_token(ring, relay_secret)),
+        )
+        .await
+    }
+
+    async fn attach_as(
+        id: FaceId,
+        ring: &Name,
+        secret: &[u8],
+        relay: Option<ShmToken>,
+    ) -> Result<Self, RingError> {
+        let sock = socket_name(ring);
+        let dir = match RingDir::open(false)? {
+            Some(dir) if dir.has(&sock) => dir,
+            Some(dir) => return Err(RingError::NotHere(dir.shown_path(&sock))),
+            // No ring has ever been offered here: the directory is not made for a reader.
+            None => {
+                let shown = std::env::var_os("XDG_RUNTIME_DIR")
+                    .map_or_else(PathBuf::new, PathBuf::from)
+                    .join("ndn/ring")
+                    .join(&sock);
+                return Err(RingError::NotHere(shown));
+            }
+        };
+        let path = dir.socket_path(&sock);
         let capability = capability_token(ring, secret);
         let started = std::time::Instant::now();
         let mut tried = 0u32;
         let fds = loop {
-            let p = path.clone();
-            let attempt =
-                tokio::task::spawn_blocking(move || connect_broadcast_handoff(&p, &capability))
-                    .await
-                    .map_err(|e| RingError::Io(std::io::Error::other(format!("join: {e}"))))?;
+            let (p, cap, rel) = (path.clone(), capability, relay);
+            let attempt = tokio::task::spawn_blocking(move || {
+                connect_broadcast_handoff(&p, &cap, rel.as_ref())
+            })
+            .await
+            .map_err(|e| RingError::Io(std::io::Error::other(format!("join: {e}"))))?;
             match attempt {
                 Ok(parts) => break parts,
                 Err(ShmError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -516,7 +638,7 @@ impl RingFace {
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                     ) =>
                 {
-                    return Err(RingError::NotHere(path));
+                    return Err(RingError::NotHere(dir.shown_path(&sock)));
                 }
                 Err(e) => {
                     return Err(RingError::NotServing {
@@ -577,11 +699,28 @@ impl RingFace {
         matches!(self.end, End::Writer { .. })
     }
 
-    /// How many looks a reader makes before it parks on the ring's eventfd (64 by default; no
-    /// effect on a writer). See [`BroadcastReader::set_spin`].
+    /// The role a reader holds in its ring: the audience, or the relay slot's forwarder. `None` on
+    /// a writer.
+    pub fn role(&self) -> Option<RingRole> {
+        match &self.end {
+            End::Reader { reader } => Some(reader.role()),
+            End::Writer { .. } => None,
+        }
+    }
+
+    /// Fix how many looks a reader makes before it parks on the ring's eventfd, in place of the
+    /// adaptive rule (no effect on a writer). See [`BroadcastReader::set_spin`].
     pub fn set_reader_spin(&self, looks: u32) {
         if let End::Reader { reader } = &self.end {
             reader.set_spin(looks);
+        }
+    }
+
+    /// Return a reader to the adaptive spin (the default): long while frames arrive close
+    /// together, 64 looks when they stop. See [`BroadcastReader::set_adaptive_spin`].
+    pub fn set_reader_spin_adaptive(&self) {
+        if let End::Reader { reader } = &self.end {
+            reader.set_adaptive_spin();
         }
     }
 
@@ -751,7 +890,9 @@ impl Drop for RingFace {
             ring,
             serve,
             watchdog,
-            path,
+            dir,
+            sock,
+            ino,
             ..
         } = &self.end
         {
@@ -761,7 +902,9 @@ impl Drop for RingFace {
             ring.publish(&[EOS]);
             serve.abort();
             watchdog.abort();
-            let _ = std::fs::remove_file(path);
+            if let Some(ino) = ino {
+                dir.remove_if(sock, *ino);
+            }
         }
     }
 }
@@ -1000,13 +1143,14 @@ mod tests {
 
         // By mapping: the fd the ring hands a reader cannot be mapped writable, so a process
         // that holds the secret and the fd still cannot forge a frame another reader sees.
-        let path = control_path(&name);
+        let path = control_path(&name).unwrap();
         let cap = capability_token(&name, &SECRET);
-        let data = tokio::task::spawn_blocking(move || connect_broadcast_handoff(&path, &cap))
-            .await
-            .unwrap()
-            .unwrap()
-            .data;
+        let data =
+            tokio::task::spawn_blocking(move || connect_broadcast_handoff(&path, &cap, None))
+                .await
+                .unwrap()
+                .unwrap()
+                .data;
         let rw = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -1126,7 +1270,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_name_no_one_serves_is_not_here_at_once() {
         let name = ring_name("nobody");
-        assert!(!served_here(&name));
+        assert!(!served_here(&name).unwrap());
         let started = std::time::Instant::now();
         assert!(matches!(
             RingFace::attach(FaceId(1), &name, &SECRET).await,
@@ -1138,7 +1282,7 @@ mod tests {
         );
         // A crashed writer's stale socket is no ring either: the attach says so after its
         // tries, and an offer of the name reclaims the path.
-        let path = control_path(&name);
+        let path = control_path(&name).unwrap();
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         assert!(path.exists());
         assert!(matches!(
@@ -1148,10 +1292,10 @@ mod tests {
         let writer = RingFace::offer(FaceId(2), &name, &SECRET, 100)
             .await
             .unwrap();
-        assert!(served_here(&name));
+        assert!(served_here(&name).unwrap());
         drop(writer);
         assert!(
-            !served_here(&name),
+            !served_here(&name).unwrap(),
             "a writer that ends takes its socket with it"
         );
     }
@@ -1422,7 +1566,7 @@ mod tests {
             (RING_SLOTS, (1400 + RING_SLOT_HEADROOM) as u32)
         );
         assert!(
-            !served_here(&ring_name("limit")),
+            !served_here(&ring_name("limit")).unwrap(),
             "a refused offer leaves no socket"
         );
     }
@@ -1542,14 +1686,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_watchdog_demotes_a_reader_that_holds_the_lane_though_no_sender_waits() {
         let name = ring_name("watchdog");
-        let timing = RingTiming {
-            hold_max: Duration::from_millis(300),
-            ..RingTiming::default()
+        let config = RingConfig {
+            timing: RingTiming {
+                hold_max: Duration::from_millis(300),
+                ..RingTiming::default()
+            },
+            ..RingConfig::default()
         };
-        let writer =
-            RingFace::offer_with(FaceId(1), &name, &SECRET, 300, timing, RingBudget::host())
-                .await
-                .unwrap();
+        let writer = RingFace::offer_with(FaceId(1), &name, &SECRET, 300, &config)
+            .await
+            .unwrap();
         let reader = RingFace::attach(FaceId(2), &name, &SECRET).await.unwrap();
         for i in 0..32u8 {
             writer
@@ -1587,37 +1733,20 @@ mod tests {
             one > 4 << 20 && one < 8 << 20,
             "a ring maps the datagram lane and 4 MiB of stream lane: {one}"
         );
-        let budget = RingBudget::new(one * 2 + one / 2);
-        let a = RingFace::offer_with(
-            FaceId(1),
-            &ring_name("budget-a"),
-            &SECRET,
-            300,
-            RingTiming::default(),
-            &budget,
-        )
-        .await
-        .unwrap();
-        let b = RingFace::offer_with(
-            FaceId(2),
-            &ring_name("budget-b"),
-            &SECRET,
-            300,
-            RingTiming::default(),
-            &budget,
-        )
-        .await
-        .unwrap();
+        let config = RingConfig {
+            budget: RingBudget::new(one * 2 + one / 2),
+            ..RingConfig::default()
+        };
+        let budget = &config.budget;
+        let a = RingFace::offer_with(FaceId(1), &ring_name("budget-a"), &SECRET, 300, &config)
+            .await
+            .unwrap();
+        let b = RingFace::offer_with(FaceId(2), &ring_name("budget-b"), &SECRET, 300, &config)
+            .await
+            .unwrap();
         assert_eq!(budget.used(), 2 * one);
-        let refused = RingFace::offer_with(
-            FaceId(3),
-            &ring_name("budget-c"),
-            &SECRET,
-            300,
-            RingTiming::default(),
-            &budget,
-        )
-        .await;
+        let refused =
+            RingFace::offer_with(FaceId(3), &ring_name("budget-c"), &SECRET, 300, &config).await;
         match refused {
             Err(e @ RingError::BudgetSpent { .. }) => {
                 let text = e.to_string();
@@ -1630,24 +1759,128 @@ mod tests {
             Ok(_) => panic!("a third ring was offered past the budget"),
         }
         assert!(
-            !served_here(&ring_name("budget-c")),
+            !served_here(&ring_name("budget-c")).unwrap(),
             "a refused offer leaves no socket"
         );
         drop(a);
-        let c = RingFace::offer_with(
-            FaceId(3),
-            &ring_name("budget-c"),
-            &SECRET,
-            300,
-            RingTiming::default(),
-            &budget,
-        )
-        .await
-        .expect("the capacity of the ring that ended is free again");
+        let c = RingFace::offer_with(FaceId(3), &ring_name("budget-c"), &SECRET, 300, &config)
+            .await
+            .expect("the capacity of the ring that ended is free again");
         assert_eq!(budget.used(), 2 * one);
         drop((b, c));
         assert_eq!(budget.used(), 0);
         assert_eq!(RingBudget::host().limit(), 1 << 30);
+    }
+
+    /// The relay slot over the real control socket: a forwarder that proves the relay secret holds
+    /// it, a process with the audience secret only does not, a second forwarder is told it is taken
+    /// and the slot frees when its holder leaves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_relay_slot_is_the_forwarders_who_proves_the_relay_secret_and_there_is_one() {
+        let name = ring_name("relay");
+        let config = RingConfig {
+            relay_secret: Some([0x33; 32]),
+            ..RingConfig::default()
+        };
+        let writer = RingFace::offer_with(FaceId(1), &name, &SECRET, 300, &config)
+            .await
+            .unwrap();
+
+        // The audience secret and a wrong relay secret: declined, saying what it lacks, no place made.
+        match RingFace::attach_relay(FaceId(2), &name, &SECRET, &[0x44; 32]).await {
+            Err(RingError::Declined(why)) => assert!(
+                why.contains("relay secret"),
+                "the refusal names the relay secret: {why}"
+            ),
+            other => panic!("a wrong relay secret got: {:?}", other.map(|f| f.role())),
+        }
+        assert_eq!(writer.readers(), 0, "a refused relay holds no place");
+        // A wrong audience secret fails as it always did, relay secret or not.
+        assert!(matches!(
+            RingFace::attach_relay(FaceId(2), &name, &[0x01; 32], &[0x33; 32]).await,
+            Err(RingError::Refused)
+        ));
+
+        // The right pair holds the slot, and an audience reader beside it.
+        let relay = RingFace::attach_relay(FaceId(3), &name, &SECRET, &[0x33; 32])
+            .await
+            .unwrap();
+        assert_eq!(relay.role(), Some(RingRole::Relay));
+        let audience = RingFace::attach(FaceId(4), &name, &SECRET).await.unwrap();
+        assert_eq!(audience.role(), Some(RingRole::Audience));
+        assert_eq!(writer.role(), None);
+
+        // One forwarder per ring.
+        match RingFace::attach_relay(FaceId(5), &name, &SECRET, &[0x33; 32]).await {
+            Err(RingError::Declined(why)) => assert!(
+                why.contains("relay slot is taken by another forwarder"),
+                "{why}"
+            ),
+            other => panic!("a second relay got: {:?}", other.map(|f| f.role())),
+        }
+        writer
+            .send_side(frame(80, 1), SideClass::Datagram)
+            .await
+            .unwrap();
+        assert_eq!(recv(&relay).await.unwrap(), frame(80, 1));
+        assert_eq!(recv(&audience).await.unwrap(), frame(80, 1));
+
+        // The slot frees when its holder leaves.
+        drop(relay);
+        let mut again = None;
+        for _ in 0..100 {
+            match RingFace::attach_relay(FaceId(6), &name, &SECRET, &[0x33; 32]).await {
+                Ok(r) => {
+                    again = Some(r);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+        assert!(
+            again.is_some(),
+            "the relay slot frees when its holder leaves"
+        );
+    }
+
+    /// A writer that ends removes the socket it bound and no other: a ring offered again at the name
+    /// after the first one's socket was lost (a crash, a clean-up) owns its own socket, which the
+    /// first one's drop must not unlink.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_writer_that_ends_does_not_remove_the_socket_a_successor_bound_at_its_name() {
+        let name = ring_name("successor");
+        let first = RingFace::offer(FaceId(1), &name, &SECRET, 100)
+            .await
+            .unwrap();
+        let path = control_path(&name).unwrap();
+        // The first one's socket is gone and another process's is at the name.
+        std::fs::remove_file(&path).unwrap();
+        let _successor = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(first);
+        assert!(
+            path.exists(),
+            "the first ring's drop removed the socket a successor bound at the same name"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ring_offered_without_a_relay_secret_has_no_relay_slot() {
+        let name = ring_name("norelay");
+        let writer = RingFace::offer(FaceId(1), &name, &SECRET, 300)
+            .await
+            .unwrap();
+        match RingFace::attach_relay(FaceId(2), &name, &SECRET, &[0x33; 32]).await {
+            Err(RingError::Declined(why)) => assert!(
+                why.contains("no relay slot") && why.contains("audience reader"),
+                "{why}"
+            ),
+            other => panic!(
+                "a ring with no relay secret gave: {:?}",
+                other.map(|f| f.role())
+            ),
+        }
+        assert_eq!(writer.readers(), 0);
     }
 
     /// A writer that ends cleanly closes the stream lane as well as the datagram lane: the reader

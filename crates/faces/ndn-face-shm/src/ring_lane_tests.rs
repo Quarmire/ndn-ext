@@ -311,18 +311,20 @@ async fn the_relay_slots_declared_hold_is_not_a_stall_and_a_stale_hold_is() {
         let w = Arc::clone(&w);
         tokio::spawn(async move { w.send_stream(&frame(32, 16)).await })
     };
-    // 25 s of the writer's clock pass, and the relay has declared its wait: not a stall.
-    tokio::time::sleep(secs(25)).await;
+    // 15 s of the writer's clock pass, past `hold_max` (10 s): a declared wait extends the bound to
+    // twice it, it does not remove the bound.
+    tokio::time::sleep(secs(15)).await;
     assert_eq!(
         w.readers_demoted(),
         0,
-        "a relay that declared a fresh wait (its sinks are full) was demoted for it"
+        "a relay that declared a fresh wait (its sinks are full) was demoted before twice the bound"
     );
     assert!(!sender.is_finished());
 
-    // The declaration goes stale (the forwarder is stuck and does not refresh it): it is a stall.
+    // The declaration goes stale (the forwarder is stuck and does not refresh it): the extension
+    // is gone and the cumulative blocked time is already past the plain bound.
     std::thread::sleep(Duration::from_millis(250));
-    tokio::time::sleep(secs(11)).await;
+    tokio::time::sleep(secs(1)).await;
     assert_eq!(
         w.readers_demoted(),
         1,
@@ -352,6 +354,364 @@ async fn the_relay_slots_declared_hold_is_not_a_stall_and_a_stale_hold_is() {
         "an audience reader cannot pace the writer by declaring a hold"
     );
     sender.await.unwrap().unwrap();
+}
+
+/// The relay's fresh declaration is the writer's absolute cap, not a licence: a relay that keeps its
+/// hold fresh and never moves its cursor is demoted at twice the bound (here on the paused clock;
+/// the stamps are the machine's real time, which does not move, so the hold stays fresh throughout).
+#[tokio::test(start_paused = true)]
+async fn a_fresh_declared_hold_is_demoted_at_twice_the_bound() {
+    let w = Arc::new(BroadcastWriter::create(8, 64, 4).unwrap());
+    let relay = attach_as(&w, RingRole::Relay);
+    for i in 0..32u32 {
+        w.try_send_stream(&frame(i, 16)).unwrap();
+    }
+    relay.declare_hold();
+    let sender = {
+        let w = Arc::clone(&w);
+        tokio::spawn(async move { w.send_stream(&frame(32, 16)).await })
+    };
+    tokio::time::sleep(secs(19)).await;
+    assert_eq!(w.readers_demoted(), 0, "demoted before twice the bound");
+    tokio::time::sleep(secs(2)).await;
+    assert_eq!(
+        w.readers_demoted(),
+        1,
+        "a relay with a fresh declared hold and a cursor that never moves must be demoted at twice \
+         the bound (20 s), not wait for ever"
+    );
+    sender.await.unwrap().unwrap();
+}
+
+/// Clocks with the §3.5 proportions around a 400 ms bound.
+fn bound_400() -> RingTiming {
+    RingTiming {
+        hold_max: Duration::from_millis(400),
+        ..quick()
+    }
+}
+
+/// Keep a sender busy on a full lane, one frame at a time, until told to stop.
+fn keep_sending(
+    w: &Arc<BroadcastWriter>,
+    stop: &Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    let (w, stop) = (Arc::clone(w), Arc::clone(stop));
+    tokio::spawn(async move {
+        let mut i = 1_000u32;
+        while !stop.load(Ordering::Relaxed) {
+            w.send_stream(&frame(i, 16)).await.unwrap();
+            i += 1;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+}
+
+/// A relay that stamps `hold = 1, hold_at = u64::MAX` declares a wait that never goes stale if a
+/// stamp in the future is read as fresh: the stamp is not honoured, and a relay that never moves its
+/// cursor is demoted at the plain bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_relay_hold_stamped_in_the_future_is_not_a_hold() {
+    let w = Arc::new(BroadcastWriter::create_with(8, 64, 4, bound_400()).unwrap());
+    let relay = attach_as(&w, RingRole::Relay);
+    for i in 0..32u32 {
+        w.try_send_stream(&frame(i, 16)).unwrap();
+    }
+    relay
+        .entry32(stream_lane::BCAST_OFF_HOLD)
+        .store(1, Ordering::Release);
+    relay
+        .entry64(stream_lane::BCAST_OFF_HOLD_AT)
+        .store(u64::MAX, Ordering::Release);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sender = keep_sending(&w, &stop);
+    // Twice the bound plus the writer's 250 ms looks.
+    tokio::time::sleep(Duration::from_millis(2 * 400 + 750)).await;
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(
+        w.demoted_readers(),
+        1,
+        "a relay that stamped hold_at = u64::MAX and never moves its cursor holds the writer for \
+         ever: a hold stamped in the future must not count"
+    );
+    sender.await.unwrap();
+}
+
+/// An honest fresh hold (refreshed every 100 ms) with a cursor that never moves: not demoted at the
+/// plain bound (the declaration extends it), demoted at twice the bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_relay_with_a_fresh_hold_and_no_progress_is_demoted_at_twice_the_bound_not_never() {
+    let w = Arc::new(BroadcastWriter::create_with(8, 64, 4, bound_400()).unwrap());
+    let relay = Arc::new(attach_as(&w, RingRole::Relay));
+    for i in 0..32u32 {
+        w.try_send_stream(&frame(i, 16)).unwrap();
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let refresher = {
+        let (relay, stop) = (Arc::clone(&relay), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                relay.declare_hold();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
+    let sender = keep_sending(&w, &stop);
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    assert_eq!(
+        w.demoted_readers(),
+        0,
+        "demoted at the plain bound (400 ms) although its fresh hold extends it to twice that"
+    );
+    tokio::time::sleep(Duration::from_millis(1_050)).await;
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(
+        w.demoted_readers(),
+        1,
+        "a relay that refreshes its hold but never moves its cursor must be demoted by twice the \
+         bound (800 ms), not held for ever"
+    );
+    sender.await.unwrap();
+    refresher.join().unwrap();
+}
+
+/// A reader that stores `cursor + 1` every half bound to look alive holds the writer to one frame
+/// per half bound: with the cumulative account it is demoted within a few moves, and the others
+/// are no longer held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_reader_that_moves_its_cursor_a_frame_at_a_time_is_still_demoted() {
+    let w = Arc::new(BroadcastWriter::create_with(8, 64, 4, bound_400()).unwrap());
+    let slow = attach(&w);
+    for i in 0..32u32 {
+        w.try_send_stream(&frame(i, 16)).unwrap();
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sender = keep_sending(&w, &stop);
+    let start = std::time::Instant::now();
+    let mut n = 0u64;
+    while start.elapsed() < Duration::from_millis(5 * 400) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        n += 1;
+        slow.set_cursor(n);
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(
+        w.readers_demoted(),
+        1,
+        "a reader that moves its cursor by one every half bound held the writer to 5 frames/s for \
+         {:?} and was never demoted: the stall clock must not be reset by a cursor store",
+        start.elapsed()
+    );
+    sender.await.unwrap();
+}
+
+/// A reader that reads every frame as it comes, against a sender that never stops, is the lane's
+/// normal case: however long it runs, it is never demoted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_reader_that_keeps_up_with_a_fast_sender_is_never_demoted() {
+    let w = Arc::new(BroadcastWriter::create_with(8, 64, 4, bound_400()).unwrap());
+    let r = Arc::new(attach(&w));
+    let reading = {
+        let r = Arc::clone(&r);
+        tokio::spawn(async move {
+            let mut next = 0u32;
+            while let Some(item) = r.recv_stream().await {
+                match item {
+                    StreamItem::Frame(f) => {
+                        assert_eq!(u32::from_le_bytes(f[..4].try_into().unwrap()), next);
+                        next += 1;
+                    }
+                    StreamItem::Gap(g) => {
+                        panic!("told it lost {} frames at frame {next}", g.missed)
+                    }
+                }
+            }
+            next
+        })
+    };
+    let start = std::time::Instant::now();
+    let mut sent = 0u32;
+    while start.elapsed() < Duration::from_millis(1_500) {
+        w.send_stream(&frame(sent, 16)).await.unwrap();
+        sent += 1;
+    }
+    w.close_stream();
+    assert_eq!(
+        reading.await.unwrap(),
+        sent,
+        "every frame arrives, in order"
+    );
+    assert_eq!(
+        w.readers_demoted(),
+        0,
+        "a reader that read every frame promptly for 1.5 s (3.75 bounds) was demoted"
+    );
+}
+
+/// A reader that reads 32 frames every quarter bound, against a sender that never stops, takes
+/// the lane's worth in each burst: it is slow, not stalled, and is not demoted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_reader_that_reads_in_bursts_of_a_lane_every_quarter_bound_is_not_demoted() {
+    let w = Arc::new(BroadcastWriter::create_with(8, 64, 4, bound_400()).unwrap());
+    let r = Arc::new(attach(&w));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sender = {
+        let (w, stop) = (Arc::clone(&w), Arc::clone(&stop));
+        tokio::spawn(async move {
+            let mut i = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                w.send_stream(&frame(i, 16)).await.unwrap();
+                i += 1;
+            }
+        })
+    };
+    let start = std::time::Instant::now();
+    let mut next = 0u32;
+    while start.elapsed() < Duration::from_millis(5 * 400) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for _ in 0..32 {
+            match r.try_recv_stream() {
+                Some(StreamItem::Frame(f)) => {
+                    assert_eq!(u32::from_le_bytes(f[..4].try_into().unwrap()), next);
+                    next += 1;
+                }
+                other => panic!("expected frame {next}, got {other:?}"),
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    // Let the sender out of its last wait.
+    while !sender.is_finished() {
+        let _ = r.try_recv_stream();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    sender.await.unwrap();
+    assert_eq!(
+        w.readers_demoted(),
+        0,
+        "a reader that read a lane's worth every quarter bound was demoted"
+    );
+}
+
+/// A reader that wrote the room eventfd to its ceiling makes every later room write fail with
+/// `EAGAIN`: no edge, so the honest readers' advances would not wake the writer, which would go
+/// at its 250 ms backstop. The writer drains the counter before it waits, so the advances wake it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_saturated_room_eventfd_does_not_slow_the_writer_to_its_backstop() {
+    let w = Arc::new(BroadcastWriter::create(8, 64, 4).unwrap());
+    let fds = w.register_consumer_as(RingRole::Audience, None).unwrap();
+    let attacker = fds.room.try_clone().unwrap();
+    let r = BroadcastReader::from_fds(fds).unwrap();
+    let ceiling = (u64::MAX - 1).to_ne_bytes();
+    let wrote = unsafe {
+        libc::write(
+            std::os::unix::io::AsRawFd::as_raw_fd(&attacker),
+            ceiling.as_ptr().cast(),
+            8,
+        )
+    };
+    assert_eq!(wrote, 8, "the eventfd takes u64::MAX - 1");
+    for i in 0..32u32 {
+        w.try_send_stream(&frame(i, 16)).unwrap();
+    }
+    let sender = {
+        let w = Arc::clone(&w);
+        tokio::spawn(async move {
+            for i in 32..64u32 {
+                w.send_stream(&frame(i, 16)).await.unwrap();
+            }
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let t = std::time::Instant::now();
+    for i in 0..32u32 {
+        assert_eq!(number(r.try_recv_stream()), i);
+    }
+    tokio::time::timeout(Duration::from_secs(2), sender)
+        .await
+        .expect("the writer resumes")
+        .unwrap();
+    assert!(
+        t.elapsed() < Duration::from_millis(100),
+        "32 sends after the reader drained the lane took {:?}: a saturated room eventfd left the \
+         writer waiting for its 250 ms backstop",
+        t.elapsed()
+    );
+}
+
+/// The seqlock under stress: a writer rewrites the lane at full speed with frames of one repeated
+/// byte, and a reader that is lapped and demoted again and again (short clocks) copies slots the
+/// writer is rewriting. Every frame it is handed is whole and in order. On x86 a torn copy
+/// cannot be shown by the old code (TSO hides the reordering): the fences make the property hold on
+/// weakly ordered CPUs by construction, and this test is the guard against a regression of the
+/// seqlock's re-check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_reader_is_never_handed_a_torn_frame_while_the_writer_rewrites_the_lane() {
+    let timing = RingTiming {
+        hold_max: Duration::from_millis(2),
+        penalty_base: Duration::from_millis(1),
+        penalty_max: Duration::from_millis(4),
+        hold_fresh: RING_HOLD_FRESH,
+    };
+    let w = Arc::new(BroadcastWriter::create_with(8, 64, 4, timing).unwrap());
+    let r = Arc::new(attach(&w));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    const LEN: usize = 4096;
+    let writer = {
+        let (w, stop) = (Arc::clone(&w), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut n = 0u64;
+            let mut buf = vec![0u8; LEN];
+            while !stop.load(Ordering::Relaxed) {
+                buf[..8].copy_from_slice(&n.to_le_bytes());
+                buf[8..].fill(n as u8);
+                match w.try_send_stream(&buf) {
+                    Ok(()) => n += 1,
+                    Err(_) => std::hint::spin_loop(),
+                }
+            }
+            n
+        })
+    };
+    let reader = {
+        let (r, stop) = (Arc::clone(&r), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let (mut frames, mut gaps, mut last) = (0u64, 0u64, None::<u64>);
+            while !stop.load(Ordering::Relaxed) {
+                match r.try_recv_stream() {
+                    Some(StreamItem::Frame(f)) => {
+                        assert_eq!(f.len(), LEN, "a frame of the wrong length: torn");
+                        let n = u64::from_le_bytes(f[..8].try_into().unwrap());
+                        assert!(
+                            f[8..].iter().all(|&b| b == n as u8),
+                            "frame {n} is not one repeated byte: a torn copy was handed out"
+                        );
+                        assert!(
+                            last.is_none_or(|l| n > l),
+                            "frame {n} after {last:?}: out of order"
+                        );
+                        last = Some(n);
+                        frames += 1;
+                        if frames % 64 == 0 {
+                            std::thread::yield_now();
+                        }
+                    }
+                    Some(StreamItem::Gap(_)) => gaps += 1,
+                    None => std::hint::spin_loop(),
+                }
+            }
+            (frames, gaps)
+        })
+    };
+    std::thread::sleep(Duration::from_millis(1_000));
+    stop.store(true, Ordering::Relaxed);
+    let written = writer.join().unwrap();
+    let (frames, gaps) = reader.join().unwrap();
+    eprintln!("seqlock stress: {written} frames written, {frames} read, {gaps} gaps");
+    assert!(
+        frames > 1_000,
+        "the reader read only {frames} frames: the test did not run"
+    );
 }
 
 /// A cursor ahead of the ring is clamped to the tail: it tells the writer its owner has read

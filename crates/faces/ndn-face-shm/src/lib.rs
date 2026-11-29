@@ -31,6 +31,12 @@ pub mod spsc;
 #[cfg(target_os = "linux")]
 pub mod ring_carrier;
 
+/// The directory a ring's control socket lives in, `$XDG_RUNTIME_DIR/ndn/ring/`: validated (owned
+/// by this user, mode `0700`, no symlinks) and created when absent; refused, not defaulted, when it
+/// cannot be made safe.
+#[cfg(target_os = "linux")]
+pub mod ring_dir;
+
 /// Re-export of [`spsc::slot_size_for_mtu`] for callers that don't depend
 /// on the `spsc` submodule directly.
 #[cfg(unix)]
@@ -101,10 +107,10 @@ pub use spsc::{
 pub use spsc::{
     BroadcastReader, BroadcastWriter, RING_HOLD_FRESH, RING_HOLD_MAX, RING_LOSSY_BASE,
     RING_LOSSY_MAX, RING_MAX_READERS, RING_READMIT_WITHIN, RING_RELAY_HOLD_MAX, RING_WATCHDOG,
-    RingFds, RingRole, RingTiming, STREAM_FRAME_MAX, STREAM_SLOT_SIZE, STREAM_SLOTS, StreamGap,
-    StreamItem, StreamRefusal, connect_broadcast_handoff, serve_broadcast_handoff,
+    RingAccess, RingFds, RingRole, RingTiming, STREAM_FRAME_MAX, STREAM_SLOT_SIZE, STREAM_SLOTS,
+    StreamGap, StreamItem, StreamRefusal, connect_broadcast_handoff, serve_broadcast_handoff,
 };
 
 /// The channel ring as a face ([`ring_carrier`]).
 #[cfg(target_os = "linux")]
-pub use ring_carrier::{RingBudget, RingError, RingFace, RingSecret, RingStats};
+pub use ring_carrier::{RingBudget, RingConfig, RingError, RingFace, RingSecret, RingStats};
