@@ -168,6 +168,15 @@ pub struct RingStats {
     pub malformed: u64,
     /// Frames the writer refused because they asked for the stream class.
     pub class_refused: u64,
+    /// `write(2)` calls the writer made to wake readers (writer): at most one per wave of
+    /// parkings, however many frames the wave covers.
+    pub wakes: u64,
+    /// Wakes that found nothing to read (reader): a flood of writes to the ring's eventfd by
+    /// another reader of the ring, or a stale edge. 64 in a row inside 10 ms make this reader
+    /// poll on a 1 ms timer for 100 ms.
+    pub spurious_wakes: u64,
+    /// Times the next slot was found left mid-write for longer than a live writer takes (reader).
+    pub stuck_slots: u64,
 }
 
 /// The token a ring is **found** by: the control socket's path derives from it. Anyone who knows
@@ -318,7 +327,7 @@ impl RingFace {
         let capability = capability_token(ring, secret);
         let started = std::time::Instant::now();
         let mut tried = 0u32;
-        let (data, reg, wake, idx) = loop {
+        let fds = loop {
             let p = path.clone();
             let attempt =
                 tokio::task::spawn_blocking(move || connect_broadcast_handoff(&p, &capability))
@@ -356,7 +365,7 @@ impl RingFace {
                 }
             }
         };
-        let reader = BroadcastReader::from_fds(data, reg, wake, idx)?;
+        let reader = BroadcastReader::from_fds(fds)?;
         Ok(Self::new(id, End::Reader { reader }))
     }
 
@@ -374,12 +383,15 @@ impl RingFace {
 
     /// What this end counted.
     pub fn stats(&self) -> RingStats {
-        let (published, received, lapped) = match &self.end {
-            End::Writer { ring, .. } => (ring.published(), 0, 0),
+        let (published, received, lapped, wakes, spurious_wakes, stuck_slots) = match &self.end {
+            End::Writer { ring, .. } => (ring.published(), 0, 0, ring.wakes(), 0, 0),
             End::Reader { reader } => (
                 reader.published(),
                 self.counted.load(Ordering::Relaxed),
                 reader.dropped(),
+                0,
+                reader.spurious_wakes(),
+                reader.stuck_slots(),
             ),
         };
         RingStats {
@@ -388,12 +400,23 @@ impl RingFace {
             lapped,
             malformed: self.malformed.load(Ordering::Relaxed),
             class_refused: self.class_refused.load(Ordering::Relaxed),
+            wakes,
+            spurious_wakes,
+            stuck_slots,
         }
     }
 
     /// Whether this is the writer's end.
     pub fn is_writer(&self) -> bool {
         matches!(self.end, End::Writer { .. })
+    }
+
+    /// How many looks a reader makes before it parks on the ring's eventfd (64 by default; no
+    /// effect on a writer). See [`BroadcastReader::set_spin`].
+    pub fn set_reader_spin(&self, looks: u32) {
+        if let End::Reader { reader } = &self.end {
+            reader.set_spin(looks);
+        }
     }
 
     /// The readers the writer has handed the ring to (0 on a reader).
@@ -413,8 +436,9 @@ impl RingFace {
             .then(|| self.clean.load(Ordering::Relaxed))
     }
 
-    /// The writer's publish: every refusal the side path has, and the ring's own.
-    fn publish(&self, frame: &Bytes, class: SideClass) -> Result<(), SideRefused> {
+    /// Every refusal the side path and the ring have for `frame` on `class`, and the ring it
+    /// is published into.
+    fn check(&self, frame: &Bytes, class: SideClass) -> Result<&BroadcastWriter, SideRefused> {
         let End::Writer {
             ring, frame_max, ..
         } = &self.end
@@ -436,8 +460,43 @@ impl RingFace {
                 max: *frame_max,
             });
         }
-        ring.publish(frame);
+        Ok(&**ring)
+    }
+
+    /// The writer's publish: every refusal the side path has, and the ring's own.
+    fn publish(&self, frame: &Bytes, class: SideClass) -> Result<(), SideRefused> {
+        self.check(frame, class)?.publish(frame);
         Ok(())
+    }
+
+    /// Publish a datagram frame **without announcing it**: the combining writer's pass publishes
+    /// its frames this way and calls [`flush`](Self::flush) once after the last. A frame published
+    /// this way and never flushed is announced by the next ordinary publish
+    /// ([`forward_side`](Transport::forward_side)), so a caller that forgets `flush` leaves no frame
+    /// unannounced for longer than until the next frame.
+    pub fn forward_side_deferred(&self, frame: Bytes) -> Result<(), SideRefused> {
+        self.check(&frame, SideClass::Datagram)?
+            .publish_deferred(&frame);
+        Ok(())
+    }
+
+    /// Announce what [`forward_side_deferred`](Self::forward_side_deferred) published: one
+    /// `write(2)` at most, however many frames the pass held.
+    pub fn flush(&self) {
+        if let End::Writer { ring, .. } = &self.end {
+            ring.notify();
+        }
+    }
+
+    /// Publish datagram frames as one batch: the tail stored once per run of up to 128, one
+    /// announce per run. Every frame is checked first and **none is published** if any is
+    /// refused. Returns the frames published.
+    pub fn forward_side_batch(&self, frames: &[Bytes]) -> Result<usize, SideRefused> {
+        let mut ring = None;
+        for f in frames {
+            ring = Some(self.check(f, SideClass::Datagram)?);
+        }
+        Ok(ring.map_or(0, |r| r.publish_batch(frames)))
     }
 }
 
@@ -661,11 +720,11 @@ mod tests {
         // that holds the secret and the fd still cannot forge a frame another reader sees.
         let path = control_path(&name);
         let cap = capability_token(&name, &SECRET);
-        let (data, _reg, _wake, _idx) =
-            tokio::task::spawn_blocking(move || connect_broadcast_handoff(&path, &cap))
-                .await
-                .unwrap()
-                .unwrap();
+        let data = tokio::task::spawn_blocking(move || connect_broadcast_handoff(&path, &cap))
+            .await
+            .unwrap()
+            .unwrap()
+            .data;
         let rw = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),

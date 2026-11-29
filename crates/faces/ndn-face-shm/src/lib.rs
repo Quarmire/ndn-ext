@@ -26,7 +26,9 @@
 pub mod spsc;
 
 /// The ring carrier: the broadcast ring as a face, and what it is found, gated and served by.
-#[cfg(unix)]
+/// Linux only: the ring's wake is an eventfd that no reader ever reads (SHAPES-RING §3.1), and its
+/// seals are memfd seals (`channel.md` §13.12 item 19a).
+#[cfg(target_os = "linux")]
 pub mod ring_carrier;
 
 /// Re-export of [`spsc::slot_size_for_mtu`] for callers that don't depend
@@ -92,11 +94,12 @@ pub use spsc::{
 /// with its own cursor; a reader that lags by more than the ring capacity is lapped
 /// (DropOld) and never blocks the producer or its peers. The SHM transport for
 /// fan-out live streams (e.g. NDF Spark) — kernel-RO data + per-consumer registry.
-#[cfg(unix)]
+/// Linux only, as is the ring carrier.
+#[cfg(target_os = "linux")]
 pub use spsc::{
-    BroadcastReader, BroadcastWriter, connect_broadcast_handoff, serve_broadcast_handoff,
+    BroadcastReader, BroadcastWriter, RingFds, connect_broadcast_handoff, serve_broadcast_handoff,
 };
 
 /// The channel ring as a face ([`ring_carrier`]).
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub use ring_carrier::{RingError, RingFace, RingSecret, RingStats};

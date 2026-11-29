@@ -29,3 +29,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 
 [lints]
 workspace = true
+
+# `ring_wake`: the broadcast ring's wake and lanes against SHAPES-RING §3.7's gates (Linux only, as the ring is).
+[[bench]]
+name = "ring_wake"
+harness = false

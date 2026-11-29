@@ -4,7 +4,7 @@
 //! and asserts the owner survives it and says why it refused.
 //!
 //! Linux-only where the guarantee is a kernel one (memfd seals).
-#![cfg(unix)]
+#![cfg(target_os = "linux")]
 // Raw fds, mappings and /proc reopens are what these tests do on purpose.
 #![allow(unsafe_code)]
 
@@ -49,10 +49,11 @@ async fn recv(face: &RingFace) -> Result<Bytes, FaceError> {
 async fn raw_attach(name: &Name) -> (OwnedFd, OwnedFd, OwnedFd, u32) {
     let path = control_path(name);
     let cap = capability_token(name, &SECRET);
-    tokio::task::spawn_blocking(move || connect_broadcast_handoff(&path, &cap))
+    let fds = tokio::task::spawn_blocking(move || connect_broadcast_handoff(&path, &cap))
         .await
         .unwrap()
-        .expect("a raw attach with the secret")
+        .expect("a raw attach with the secret");
+    (fds.data, fds.reg, fds.wake, fds.idx)
 }
 
 fn errno() -> i32 {
@@ -255,7 +256,7 @@ async fn a_reader_that_corrupts_its_registry_header_does_not_stop_a_later_attach
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reader_refuses_a_region_that_is_not_sealed() {
-    use ndn_face_shm::BroadcastReader;
+    use ndn_face_shm::{BroadcastReader, RingFds};
 
     fn plain_memfd(size: usize) -> OwnedFd {
         use std::os::fd::FromRawFd;
@@ -277,10 +278,15 @@ async fn a_reader_refuses_a_region_that_is_not_sealed() {
         unsafe { OwnedFd::from_raw_fd(p[0]) }
     }
 
-    let err =
-        BroadcastReader::from_fds(plain_memfd(1 << 16), plain_memfd(4096), pipe_read_end(), 0)
-            .err()
-            .expect("an unsealed data region must be refused");
+    let err = BroadcastReader::from_fds(RingFds {
+        data: plain_memfd(1 << 16),
+        reg: plain_memfd(4096),
+        pipe: pipe_read_end(),
+        wake: pipe_read_end(),
+        idx: 0,
+    })
+    .err()
+    .expect("an unsealed data region must be refused");
     let text = err.to_string();
     assert!(
         text.contains("not sealed"),
@@ -572,4 +578,107 @@ async fn a_ring_with_every_reader_slot_taken_says_so_keeps_serving_and_reuses_a_
         .unwrap();
     assert_eq!(recv(&again).await.unwrap(), frame(70, 8));
     assert_eq!(recv(&readers[0]).await.unwrap(), frame(70, 8));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The wake and the lanes added descriptors; none of them is a way to write the ring (SHAPES-RING
+// §3.1, §3.4, stage 1 and 2).
+// ---------------------------------------------------------------------------------------------
+
+/// Try every way a process of the same uid has to write what `fd` maps: a writable mapping, a
+/// `write(2)`, `ftruncate`, each on the descriptor as handed over and on a `/proc` reopen with
+/// `O_RDWR`. All must be refused by the kernel: the region is sealed against writes through any
+/// descriptor of it.
+fn assert_refuses_every_write(what: &str, fd: RawFd) {
+    let writable_map = |fd: RawFd| unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    let m = writable_map(fd);
+    assert!(
+        m == libc::MAP_FAILED && errno() == libc::EPERM,
+        "{what}: a writable mapping of the descriptor as handed over must be refused with EPERM \
+         (errno {})",
+        errno()
+    );
+    let t = unsafe { libc::ftruncate(fd, 0) };
+    assert!(
+        t == -1 && errno() == libc::EPERM,
+        "{what}: ftruncate of the descriptor as handed over must be refused with EPERM, got {t} \
+         (errno {})",
+        errno()
+    );
+    let path = CString::new(format!("/proc/self/fd/{fd}")).unwrap();
+    let rw = unsafe { libc::open(path.as_ptr(), libc::O_RDWR) };
+    if rw >= 0 {
+        let junk = [0xAAu8; 64];
+        let n = unsafe { libc::pwrite(rw, junk.as_ptr().cast(), junk.len(), 128) };
+        assert!(
+            n == -1 && errno() == libc::EPERM,
+            "{what}: write(2) through a /proc reopen must be refused with EPERM, got {n} (errno {})",
+            errno()
+        );
+        let m = writable_map(rw);
+        assert!(
+            m == libc::MAP_FAILED && errno() == libc::EPERM,
+            "{what}: a writable mapping through a /proc reopen must be refused with EPERM (errno {})",
+            errno()
+        );
+        let t = unsafe { libc::ftruncate(rw, 0) };
+        assert!(
+            t == -1 && errno() == libc::EPERM,
+            "{what}: ftruncate through a /proc reopen must be refused with EPERM, got {t} (errno {})",
+            errno()
+        );
+        unsafe { libc::close(rw) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sealed_ring_still_refuses_a_write_through_any_fd() {
+    let name = ring_name("anyfd");
+    let writer = RingFace::offer(FaceId(1), &name, &SECRET, 200)
+        .await
+        .unwrap();
+    let reader = RingFace::attach(FaceId(2), &name, &SECRET).await.unwrap();
+    let path = control_path(&name);
+    let cap = capability_token(&name, &SECRET);
+    let fds = tokio::task::spawn_blocking(move || connect_broadcast_handoff(&path, &cap))
+        .await
+        .unwrap()
+        .expect("a raw attach with the secret");
+
+    // The regions the ring publishes in: every one of them, as handed over.
+    assert_refuses_every_write("the datagram lane's region", fds.data.as_raw_fd());
+    // The wake and the liveness pipe are not memory at all: nothing can be mapped through them.
+    for (what, fd) in [
+        ("the wake eventfd", fds.wake.as_raw_fd()),
+        ("the liveness pipe", fds.pipe.as_raw_fd()),
+    ] {
+        let m = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        assert_eq!(m, libc::MAP_FAILED, "{what} must not be mappable");
+    }
+
+    // And the ring is what the writer wrote.
+    writer
+        .send_side(frame(60, 4), SideClass::Datagram)
+        .await
+        .unwrap();
+    assert_eq!(recv(&reader).await.unwrap(), frame(60, 4));
 }

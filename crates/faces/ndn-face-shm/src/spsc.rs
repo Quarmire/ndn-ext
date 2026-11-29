@@ -4123,581 +4123,18 @@ impl SealedReader {
     }
 }
 
-// ===========================================================================
-// Broadcast ring (sealed, lossy SPMC) — one producer, N read-only consumers, each
-// with its own cursor; a consumer that falls behind by more than the ring capacity
-// is *lapped* (DropOld) and never blocks the producer or its peers. The SHM
-// transport for fan-out live streams (NDF Spark): the producer is the sole writer
-// of the data region (kernel-RO to consumers — integrity + origin without a
-// per-frame signature), and each consumer owns one slot in a shared registry where
-// it writes only its own parked flag/cursor (a corrupt entry harms only that
-// consumer). Validated shape: iceoryx2 safe-overflow, Aeron positions, LMAX
-// Disruptor, Kafka consumer offsets.
-//
-// Two regions:
-//   * DATA (producer RW, consumers RO): magic | capacity | slot_size | tail (u64
-//     absolute publish count) | slots. Each slot = seq:u64 | len:u32 | payload.
-//     `seq` is the absolute sequence of the frame in that slot, written *after* the
-//     payload (Release) and read on both sides (Acquire) as a **seqlock**: a reader
-//     copies under it and rejects a frame the producer overwrote mid-read. Because
-//     the producer never blocks (lossy), zero-copy borrows are unsound here — the
-//     reader copies into its own buffer, unlike the reliable SPSC sealed ring.
-//   * REG, one per reader (RW to that reader, RO to the writer): magic |
-//     max_consumers | idx | one entry (parked u32 | cursor u64). The reader writes only
-//     its own entry in its own page; the writer maps the page read-only to read `parked`
-//     and wakes only parked readers; it never reads a reader's cursor for flow control
-//     (it can't be stalled). No reader has the fd of another's page, so one reader can
-//     neither write another's `parked` word nor corrupt the header a later attach reads.
-//   Every region is a memfd sealed against shrinking and growing (Linux), so no peer can
-//   make the writer's or another reader's mapping fault; the DATA region is also sealed
-//   against writes through any fd, so no reader — of any uid — can write the ring.
-// ===========================================================================
-
-const BCAST_MAGIC: u64 = 0x4E44_4E5F_4243_5354; // b"NDN_BCST"
-const BCAST_OFF_TAIL: usize = 64; // in DATA (own cache line)
-const BCAST_DATA_HEADER: usize = 128; // slots start here in DATA
-const BCAST_SLOT_HDR: usize = 16; // seq:u64 | len:u32 | pad, per slot
-const BCAST_REG_HEADER: usize = 64; // the entry starts here in a reader's REG page
-const BCAST_REG_STRIDE: usize = 64; // one cache line for the entry
-const BCAST_OFF_PARKED: usize = 0; // within a REG entry
-const BCAST_OFF_CURSOR: usize = 8; // within a REG entry (diagnostic)
-const BCAST_WRITING: u64 = u64::MAX; // slot seq sentinel: producer is mid-write
-const BCAST_MAX_MAP: usize = 256 * 1024 * 1024; // anti-SIGBUS clamp
-
-fn bcast_slot_stride(slot_size: u32) -> usize {
-    (BCAST_SLOT_HDR + slot_size as usize).next_multiple_of(8)
-}
-fn bcast_data_size(capacity: u32, slot_size: u32) -> usize {
-    BCAST_DATA_HEADER + capacity as usize * bcast_slot_stride(slot_size)
-}
-
-/// Size of one reader's registry page: header + its one entry.
-const BCAST_ENTRY_SIZE: usize = BCAST_REG_HEADER + BCAST_REG_STRIDE;
-
-/// One reader as the writer holds it.
-struct Consumer {
-    idx: u32,
-    /// The reader's registry page mapped **read-only**: the writer reads the reader's
-    /// `parked` word here and can write nothing there. The reader maps the same page
-    /// read-write; no other reader has a way to it.
-    entry: ShmRegion,
-    /// Write end of the reader's wakeup pipe. It closing at the other end (the reader
-    /// left) is how the writer learns the slot is free.
-    wake: OwnedFd,
-}
-
-impl Consumer {
-    fn parked(&self) -> &AtomicU32 {
-        let off = BCAST_REG_HEADER + BCAST_OFF_PARKED;
-        unsafe { AtomicU32::from_ptr(self.entry.as_ptr().add(off) as *mut u32) }
-    }
-}
-
-/// Whether nothing holds the read end of the pipe `w` any more: the reader that owned it
-/// has gone (it dropped, or its process ended).
-fn pipe_reader_gone(w: &OwnedFd) -> bool {
-    let mut p = libc::pollfd {
-        fd: w.as_raw_fd(),
-        events: libc::POLLOUT,
-        revents: 0,
-    };
-    let r = unsafe { libc::poll(&mut p, 1, 0) };
-    r > 0 && p.revents & (libc::POLLERR | libc::POLLHUP) != 0
-}
-
-/// Wake the reader; `false` if its pipe has no reader left (it is gone).
-fn pipe_write_alive(tx: &OwnedFd) -> bool {
-    let b = [1u8];
-    let n = unsafe { libc::write(tx.as_raw_fd(), b.as_ptr() as *const libc::c_void, 1) };
-    n >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPIPE)
-}
-
-/// Producer end of a broadcast ring. Writes frames into the data region (which it
-/// alone can write) and serves each consumer a data fd that **cannot be written** by
-/// anyone (sealed), a registry page of its **own**, a private wakeup pipe, and its index.
-pub struct BroadcastWriter {
-    data: ShmRegion,     // read-write mapping (consumers map the same region read-only)
-    data_ro_fd: OwnedFd, // the sealed data fd, cloned per consumer
-    capacity: u32,
-    slot_size: u32,
-    max_consumers: u32,
-    /// The readers in place. A reader that has left (its wakeup pipe has no reader) is
-    /// dropped from here when the next one registers or the next wake finds it gone, and
-    /// its index is free again.
-    consumers: std::sync::Mutex<Vec<Consumer>>,
-    /// Held for one publish: the ring has one writer in law, but a face over it is
-    /// called from the sender's task and from a forwarder's reader tasks at once, so
-    /// the tail and the slot being filled are touched by one publisher at a time.
-    publishing: std::sync::Mutex<()>,
-}
-
-impl BroadcastWriter {
-    /// Create a broadcast ring sized for `capacity` slots of `slot_size` bytes and up
-    /// to `max_consumers` readers **at a time**. The producer holds the writable mapping
-    /// of the data region; consumers are added later with
-    /// [`register_consumer`](Self::register_consumer).
-    pub fn create(capacity: u32, slot_size: u32, max_consumers: u32) -> Result<Self, ShmError> {
-        if capacity == 0 || slot_size == 0 || max_consumers == 0 {
-            return Err(ShmError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "broadcast ring: capacity/slot_size/max_consumers must be non-zero",
-            )));
-        }
-        let (data, data_ro_fd) = ShmRegion::create_anon_ro(bcast_data_size(capacity, slot_size))?;
-        unsafe {
-            (data.as_ptr() as *mut u64).write_unaligned(BCAST_MAGIC);
-            (data.as_ptr().add(8) as *mut u32).write_unaligned(capacity);
-            (data.as_ptr().add(12) as *mut u32).write_unaligned(slot_size);
-            // tail is zero from ftruncate.
-        }
-        Ok(Self {
-            data,
-            data_ro_fd,
-            capacity,
-            slot_size,
-            max_consumers,
-            consumers: std::sync::Mutex::new(Vec::new()),
-            publishing: std::sync::Mutex::new(()),
-        })
-    }
-
-    fn tail(&self) -> &AtomicU64 {
-        unsafe { AtomicU64::from_ptr(self.data.as_ptr().add(BCAST_OFF_TAIL) as *mut u64) }
-    }
-
-    /// Allocate a reader's place: a registry page of its own, a private wakeup pipe and
-    /// the lowest free index. Returns `(data_fd, reg_fd, wake_read_fd, idx)` to hand it.
-    ///
-    /// A place is free again once its reader has left (the wakeup pipe it held has no
-    /// reader), so a ring serves any number of readers over its life, up to
-    /// `max_consumers` at once. When all places are held by live readers the error is
-    /// [`ShmError::Refused`], which says so and what to do.
-    pub fn register_consumer(&self) -> Result<(OwnedFd, OwnedFd, OwnedFd, u32), ShmError> {
-        let mut consumers = self.consumers.lock().unwrap_or_else(|e| e.into_inner());
-        consumers.retain(|c| !pipe_reader_gone(&c.wake));
-        let Some(idx) = (0..self.max_consumers).find(|i| consumers.iter().all(|c| c.idx != *i))
-        else {
-            return Err(ShmError::Refused(format!(
-                "ring has no free reader slots: all {} are held by live readers (a slot frees \
-                 when its reader leaves); ask the owner to restart it with room for more, or \
-                 retry when a reader has left",
-                self.max_consumers
-            )));
-        };
-        let (wake_r, wake_w) = anon_pipe()?;
-        let (page, reg_fd) = ShmRegion::create_anon(BCAST_ENTRY_SIZE)?;
-        unsafe {
-            (page.as_ptr() as *mut u64).write_unaligned(BCAST_MAGIC);
-            (page.as_ptr().add(8) as *mut u32).write_unaligned(self.max_consumers);
-            (page.as_ptr().add(12) as *mut u32).write_unaligned(idx);
-            // parked and cursor are zero from ftruncate.
-        }
-        // Keep only a read-only view: what the writer reads of the reader's page, it
-        // cannot write; the writable mapping above ends here.
-        let entry = ShmRegion::from_fd_ro(reg_fd.as_raw_fd(), BCAST_ENTRY_SIZE)?;
-        drop(page);
-        let data_ro = self.data_ro_fd.try_clone().map_err(ShmError::Io)?;
-        consumers.push(Consumer {
-            idx,
-            entry,
-            wake: wake_w,
-        });
-        Ok((data_ro, reg_fd, wake_r, idx))
-    }
-
-    /// Readers in place now (a reader that has left is not counted).
-    pub fn consumer_count(&self) -> usize {
-        let mut consumers = self.consumers.lock().unwrap_or_else(|e| e.into_inner());
-        consumers.retain(|c| !pipe_reader_gone(&c.wake));
-        consumers.len()
-    }
-
-    /// Total frames published (the absolute tail).
-    pub fn published(&self) -> u64 {
-        self.tail().load(Ordering::Acquire)
-    }
-
-    fn commit(&self, len: usize, fill: impl FnOnce(&mut [u8])) {
-        let _publishing = self.publishing.lock().unwrap_or_else(|e| e.into_inner());
-        let t = self.tail().load(Ordering::Relaxed);
-        let slot = unsafe {
-            self.data.as_ptr().add(
-                BCAST_DATA_HEADER
-                    + (t % self.capacity as u64) as usize * bcast_slot_stride(self.slot_size),
-            )
-        };
-        let seq = unsafe { AtomicU64::from_ptr(slot as *mut u64) };
-        // Mark the slot "being written" so a reader mid-overwrite rejects it, then
-        // fill, then publish the slot's sequence (Release) and advance tail.
-        seq.store(BCAST_WRITING, Ordering::Release);
-        unsafe {
-            (slot.add(8) as *mut u32).write_unaligned(len as u32);
-            let payload = std::slice::from_raw_parts_mut(slot.add(BCAST_SLOT_HDR), len);
-            fill(payload);
-        }
-        seq.store(t, Ordering::Release);
-        self.tail().store(t.wrapping_add(1), Ordering::Release);
-        // Wake every parked consumer; the producer is never paced by them. A reader whose
-        // pipe has no reader left is gone: its place is freed.
-        let mut consumers = self.consumers.lock().unwrap_or_else(|e| e.into_inner());
-        consumers.retain(|c| c.parked().load(Ordering::SeqCst) == 0 || pipe_write_alive(&c.wake));
-    }
-
-    /// Publish one frame in place (zero-copy on the *write* side): `fill` writes up to
-    /// `len` bytes into the slot. Returns `false` (frame dropped) if `len` exceeds the
-    /// slot size. Never blocks on consumers — a lagging reader is lapped, not waited on.
-    pub fn publish_with(&self, len: usize, fill: impl FnOnce(&mut [u8])) -> bool {
-        if len > self.slot_size as usize {
-            return false;
-        }
-        self.commit(len, fill);
-        true
-    }
-
-    /// Publish one frame (copying `data` into the slot).
-    pub fn publish(&self, data: &[u8]) -> bool {
-        self.publish_with(data.len(), |slot| slot.copy_from_slice(data))
-    }
-}
-
-/// Outcome of a single non-blocking peek at the broadcast ring.
-enum BcastPeek {
-    Got(Vec<u8>),
-    Empty,
-    Retry, // slot was being written / overwritten — re-read tail and try again
-}
-
-/// Consumer end of a broadcast ring: maps the data region **read-only** (cannot
-/// forge), its own registry page **read-write** (writes only its own parked flag + cursor),
-/// owns a private wakeup-pipe read end (EOF = producer gone), and tracks its own
-/// absolute cursor. Starts at the live tail (new frames only). Lossy: if the
-/// producer laps the cursor, frames are counted in [`dropped`](Self::dropped) and
-/// the cursor jumps to the oldest still-available frame.
-pub struct BroadcastReader {
-    data: ShmRegion, // read-only mapping
-    reg: ShmRegion,  // read-write mapping
-    capacity: u32,
-    slot_size: u32,
-    idx: u32,
-    next: AtomicU64,    // reader-local absolute cursor (next seq wanted)
-    dropped: AtomicU64, // frames lost to lapping
-    wake_rx: tokio::io::unix::AsyncFd<OwnedFd>,
-}
-
-impl BroadcastReader {
-    /// Build a reader from the fds + index handed by the producer
-    /// ([`BroadcastWriter::register_consumer`] / [`connect_broadcast_handoff`]):
-    /// `data_fd` sealed against writes, `reg_fd` the reader's own registry page
-    /// (read-write), `wake_fd` the wakeup pipe read end. A region the producer has not
-    /// sealed against resizing (and the data region against writing) is refused with the
-    /// reason, on Linux.
-    /// Geometry is read from the (producer-written, read-only) data header and
-    /// **bounded** so a bogus size can never drive an over-map. Must run within a
-    /// Tokio runtime (for the wakeup `AsyncFd`).
-    pub fn from_fds(
-        data_fd: OwnedFd,
-        reg_fd: OwnedFd,
-        wake_fd: OwnedFd,
-        idx: u32,
-    ) -> Result<Self, ShmError> {
-        // What a peer hands over must be unshrinkable under our mappings, and the data
-        // region unwritable by anyone, before it is mapped or read.
-        check_peer_seals(data_fd.as_raw_fd(), false)?;
-        check_peer_seals(reg_fd.as_raw_fd(), true)?;
-        fstat_at_least(data_fd.as_raw_fd(), BCAST_DATA_HEADER)?;
-        // DATA header: magic + capacity + slot_size.
-        let (capacity, slot_size) = unsafe {
-            let p = libc::mmap(
-                std::ptr::null_mut(),
-                BCAST_DATA_HEADER,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                data_fd.as_raw_fd(),
-                0,
-            );
-            if p == libc::MAP_FAILED {
-                return Err(ShmError::Io(std::io::Error::last_os_error()));
-            }
-            let base = p as *const u8;
-            let magic = (base as *const u64).read_unaligned();
-            let cap = (base.add(8) as *const u32).read_unaligned();
-            let slen = (base.add(12) as *const u32).read_unaligned();
-            libc::munmap(p, BCAST_DATA_HEADER);
-            if magic != BCAST_MAGIC {
-                return Err(ShmError::InvalidMagic);
-            }
-            (cap, slen)
-        };
-        if capacity == 0 || slot_size == 0 || bcast_data_size(capacity, slot_size) > BCAST_MAX_MAP {
-            return Err(ShmError::InvalidMagic);
-        }
-        let data = ShmRegion::from_fd_sealed(
-            data_fd.as_raw_fd(),
-            bcast_data_size(capacity, slot_size),
-            false,
-        )?;
-        // The reader's own page: header (magic, max_consumers, idx) and its one entry. Only
-        // this reader holds its fd, so what it finds in the header is what the writer wrote
-        // unless this reader itself changed it.
-        let reg = ShmRegion::from_fd_sealed(reg_fd.as_raw_fd(), BCAST_ENTRY_SIZE, true)?;
-        let (magic, max_consumers) = unsafe {
-            (
-                (reg.as_ptr() as *const u64).read_unaligned(),
-                (reg.as_ptr().add(8) as *const u32).read_unaligned(),
-            )
-        };
-        if magic != BCAST_MAGIC || idx >= max_consumers {
-            return Err(ShmError::InvalidMagic);
-        }
-        set_nonblock_cloexec(wake_fd.as_raw_fd())?;
-        let wake_rx = tokio::io::unix::AsyncFd::new(wake_fd).map_err(ShmError::Io)?;
-
-        // Start at the live tail — a new subscriber sees new frames, not the buffered
-        // backlog (matches Aeron/Spark "join the live stream").
-        let tail = unsafe {
-            AtomicU64::from_ptr(data.as_ptr().add(BCAST_OFF_TAIL) as *mut u64)
-                .load(Ordering::Acquire)
-        };
-        Ok(Self {
-            data,
-            reg,
-            capacity,
-            slot_size,
-            idx,
-            next: AtomicU64::new(tail),
-            dropped: AtomicU64::new(0),
-            wake_rx,
-        })
-    }
-
-    fn tail(&self) -> &AtomicU64 {
-        unsafe { AtomicU64::from_ptr(self.data.as_ptr().add(BCAST_OFF_TAIL) as *mut u64) }
-    }
-    fn parked(&self) -> &AtomicU32 {
-        let off = BCAST_REG_HEADER + BCAST_OFF_PARKED;
-        unsafe { AtomicU32::from_ptr(self.reg.as_ptr().add(off) as *mut u32) }
-    }
-    fn write_cursor(&self, v: u64) {
-        let off = BCAST_REG_HEADER + BCAST_OFF_CURSOR;
-        unsafe {
-            AtomicU64::from_ptr(self.reg.as_ptr().add(off) as *mut u64).store(v, Ordering::Relaxed);
-        }
-    }
-
-    /// Frames lost to lapping (producer overwrote them before this reader caught up).
-    pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
-    }
-    /// Frames the writer has published so far (the ring's absolute tail): a reader that
-    /// has received `n` of them since it attached, from `published() - n` frames it did
-    /// not, knows what it missed.
-    pub fn published(&self) -> u64 {
-        self.tail().load(Ordering::Acquire)
-    }
-    /// This reader's registry index.
-    pub fn index(&self) -> u32 {
-        self.idx
-    }
-
-    fn peek(&self) -> BcastPeek {
-        let t = self.tail().load(Ordering::Acquire);
-        let mut next = self.next.load(Ordering::Relaxed);
-        if next >= t {
-            return BcastPeek::Empty;
-        }
-        // DropOld: if the cursor is older than the oldest retained frame, jump forward.
-        let oldest = t.saturating_sub(self.capacity as u64);
-        if next < oldest {
-            self.dropped.fetch_add(oldest - next, Ordering::Relaxed);
-            next = oldest;
-            self.next.store(next, Ordering::Relaxed);
-        }
-        let slot = unsafe {
-            self.data.as_ptr().add(
-                BCAST_DATA_HEADER
-                    + (next % self.capacity as u64) as usize * bcast_slot_stride(self.slot_size),
-            )
-        };
-        let seq = unsafe { AtomicU64::from_ptr(slot as *mut u64) };
-        let s1 = seq.load(Ordering::Acquire);
-        if s1 != next {
-            // s1 == BCAST_WRITING (mid-write) or s1 > next (already lapped) → retry.
-            return BcastPeek::Retry;
-        }
-        let len = unsafe { (slot.add(8) as *const u32).read_unaligned() as usize }
-            .min(self.slot_size as usize);
-        let mut buf = vec![0u8; len];
-        unsafe {
-            std::ptr::copy_nonoverlapping(slot.add(BCAST_SLOT_HDR), buf.as_mut_ptr(), len);
-        }
-        // Seqlock check: reject if the producer overwrote the slot during the copy.
-        if seq.load(Ordering::Acquire) != next {
-            return BcastPeek::Retry;
-        }
-        self.next.store(next + 1, Ordering::Release);
-        self.write_cursor(next + 1);
-        BcastPeek::Got(buf)
-    }
-
-    /// Non-blocking receive of the next frame (a copy). `None` if no new frame is
-    /// available right now (lapped frames are skipped and counted in `dropped`).
-    pub fn try_recv(&self) -> Option<Vec<u8>> {
-        // Bound the retry budget so a hot producer lapping the exact slot can't spin
-        // us forever — on exhaustion we report "nothing this poll" (lossy by design).
-        let budget = 4 * self.capacity as u64 + 16;
-        for _ in 0..budget {
-            match self.peek() {
-                BcastPeek::Got(b) => return Some(b),
-                BcastPeek::Empty => return None,
-                BcastPeek::Retry => std::hint::spin_loop(),
-            }
-        }
-        None
-    }
-
-    /// Blocking (async) receive: spin → park on the wakeup pipe → read the next frame.
-    /// `None` when the producer is gone (wakeup pipe EOF) — end of stream.
-    pub async fn recv(&self) -> Option<Vec<u8>> {
-        loop {
-            if let Some(b) = self.try_recv() {
-                return Some(b);
-            }
-            for _ in 0..SPIN_ITERS {
-                std::hint::spin_loop();
-                if let Some(b) = self.try_recv() {
-                    return Some(b);
-                }
-            }
-            self.parked().store(1, Ordering::SeqCst);
-            if let Some(b) = self.try_recv() {
-                self.parked().store(0, Ordering::Relaxed);
-                return Some(b);
-            }
-            match pipe_await(&self.wake_rx).await {
-                Ok(()) => self.parked().store(0, Ordering::Relaxed),
-                Err(_) => {
-                    self.parked().store(0, Ordering::Relaxed);
-                    return None; // producer gone ⇒ end of stream
-                }
-            }
-        }
-    }
-}
-
-/// First octet of a refusal on the broadcast handoff: where a hand-over's fd message
-/// would be, the owner sends `REFUSAL`, one octet of length and that many octets of
-/// reason, and closes. A reader that gets no fds reads the reason and returns it.
-const REFUSAL: u8 = 0xEE;
-
-/// Tell a client, best effort, why it is not given the ring.
-fn refuse(s: &mut std::os::unix::net::UnixStream, reason: &str) {
-    use std::io::Write;
-    let bytes = reason.as_bytes();
-    let n = bytes.len().min(255);
-    let mut msg = Vec::with_capacity(2 + n);
-    msg.push(REFUSAL);
-    msg.push(n as u8);
-    msg.extend_from_slice(&bytes[..n]);
-    let _ = s.write_all(&msg);
-}
-
-/// **Broadcast handoff (producer side):** serve the ring fds to **every** authorized
-/// consumer that connects (unlike the 1:1 sealed handoff, this loops). Each consumer
-/// gets a fresh registry page + wakeup pipe via [`BroadcastWriter::register_consumer`];
-/// the three fds ride one `SCM_RIGHTS` message and the registry index follows as four
-/// bytes. Unauthorized connectors are bounded per peer credential ([`UnauthGate`]):
-/// one process over its bound is refused while the others are still served.
-///
-/// Each connection's handshake runs apart from this loop and is bounded by
-/// [`HANDSHAKE_TIMEOUT`], so a peer that connects and says nothing delays no one. **A
-/// failure with one connection never ends the loop**: a reader that leaves after
-/// authenticating, a socket that fails mid-hand-over, a ring with no free reader slot (the
-/// client is told why, in a refusal it reads) are logged, with what to do, and the next
-/// connection is served. Runs until the listener fails or is dropped (spawn it and hold
-/// the handle).
-#[cfg(unix)]
-pub async fn serve_broadcast_handoff(
-    listener: tokio::net::UnixListener,
-    token: ShmToken,
-    writer: std::sync::Arc<BroadcastWriter>,
-) -> std::io::Result<()> {
-    let mut hs = Handoff::new(listener, token, "broadcast handoff");
-    loop {
-        let s = hs.next_authorized().await?;
-        let ring = std::sync::Arc::clone(&writer);
-        let sent = on_blocking(s, move |s| {
-            use std::io::Write;
-            match ring.register_consumer() {
-                Ok((data_ro, reg_rw, wake_r, idx)) => {
-                    send_fds(
-                        s.as_raw_fd(),
-                        &[data_ro.as_raw_fd(), reg_rw.as_raw_fd(), wake_r.as_raw_fd()],
-                    )?;
-                    // The registry index follows the fd message as four bytes.
-                    s.write_all(&idx.to_le_bytes())
-                }
-                Err(e) => {
-                    let reason = match &e {
-                        ShmError::Refused(why) => why.clone(),
-                        other => {
-                            format!("the ring's owner could not set up a reader slot: {other}")
-                        }
-                    };
-                    refuse(s, &reason);
-                    Err(std::io::Error::other(reason))
-                }
-            }
-        })
-        .await;
-        if let Err(e) = sent {
-            hs.handover_failed("could not hand the ring to an authorized reader", &e);
-        }
-        // Keep serving the next consumer.
-    }
-}
-
-/// **Broadcast handoff (consumer side):** connect, mutually authenticate, and receive
-/// the three ring fds `[data_ro, reg_rw, wake_r]` plus this consumer's registry index.
-/// Blocking — call via `spawn_blocking`, then build the reader in async context. The
-/// whole exchange is bounded by [`HANDSHAKE_TIMEOUT`]: an owner that does not answer is a
-/// `TimedOut` error that says so, and an owner with no place for this reader is
-/// [`ShmError::Refused`] with its reason.
-#[cfg(unix)]
-pub fn connect_broadcast_handoff(
-    path: &std::path::Path,
-    token: &ShmToken,
-) -> Result<(OwnedFd, OwnedFd, OwnedFd, u32), ShmError> {
-    use std::io::Read;
-    let (mut s, end) = client_session(path, token, "broadcast handoff")?;
-    let fds = recv_fds_by(&mut s, end, 3)?;
-    let mut b = Bounded {
-        s: &mut s,
-        end,
-        silent: "the ring's owner",
-    };
-    if fds.is_empty() {
-        // A refusal: its length, then its reason.
-        let mut len = [0u8; 1];
-        b.read_exact(&mut len).map_err(ShmError::Io)?;
-        let mut why = vec![0u8; len[0] as usize];
-        b.read_exact(&mut why).map_err(ShmError::Io)?;
-        return Err(ShmError::Refused(
-            String::from_utf8_lossy(&why).into_owned(),
-        ));
-    }
-    if fds.len() != 3 {
-        return Err(ShmError::Io(std::io::Error::other(
-            "broadcast handoff: expected 3 ring fds",
-        )));
-    }
-    let mut idx_buf = [0u8; 4];
-    b.read_exact(&mut idx_buf).map_err(ShmError::Io)?;
-    let mut it = fds.into_iter();
-    let data = it.next().unwrap();
-    let reg = it.next().unwrap();
-    let wake = it.next().unwrap();
-    Ok((data, reg, wake, u32::from_le_bytes(idx_buf)))
-}
+// The broadcast ring (lossy SPMC, one writer, up to 32 sealed read-only readers) and its wake:
+// its own file, a child of this module because it uses the regions, the descriptors and the
+// control-socket hand-over defined here.
+#[cfg(target_os = "linux")]
+#[path = "broadcast.rs"]
+mod broadcast;
+#[cfg(all(test, target_os = "linux"))]
+use broadcast::bcast_data_size;
+#[cfg(target_os = "linux")]
+pub use broadcast::{
+    BroadcastReader, BroadcastWriter, RingFds, connect_broadcast_handoff, serve_broadcast_handoff,
+};
 
 /// The channel lanes' tests, a child module of this one: they reach the lanes themselves.
 #[cfg(test)]
@@ -5456,13 +4893,14 @@ mod tests {
 
     // ---- Broadcast ring (lossy SPMC) ----
 
+    #[cfg(target_os = "linux")]
     fn reader_from(writer: &BroadcastWriter) -> BroadcastReader {
-        let (data, reg, wake, idx) = writer.register_consumer().unwrap();
-        BroadcastReader::from_fds(data, reg, wake, idx).unwrap()
+        BroadcastReader::from_fds(writer.register_consumer().unwrap()).unwrap()
     }
 
     /// One producer fans out to N readers, each with an independent cursor; within
     /// the ring capacity every reader sees every frame, in order.
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn broadcast_fans_out_to_all_readers() {
         let writer = BroadcastWriter::create(8, 64, 4).unwrap();
@@ -5486,6 +4924,7 @@ mod tests {
     /// A reader that never keeps up is *lapped*: it loses the overrun frames (counted
     /// in `dropped`) and resumes at the oldest still-retained frame — the producer is
     /// never blocked.
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn broadcast_drops_old_for_lagging_reader() {
         let writer = BroadcastWriter::create(4, 64, 1).unwrap();
@@ -5505,10 +4944,11 @@ mod tests {
 
     /// Kernel-enforced single-writer: a consumer's data fd cannot be escalated to a
     /// writable mapping — it can read the producer's frames but never forge one.
+    #[cfg(target_os = "linux")]
     #[test]
     fn broadcast_consumer_cannot_write_data_region() {
         let writer = BroadcastWriter::create(4, 64, 1).unwrap();
-        let (data_ro, _reg, _wake, _idx) = writer.register_consumer().unwrap();
+        let data_ro = writer.register_consumer().unwrap().data;
         let attempt = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -5530,6 +4970,7 @@ mod tests {
 
     /// When the producer goes away, a parked reader's blocking `recv` returns `None`
     /// (wakeup-pipe EOF) — the broadcast end-of-stream signal.
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn broadcast_end_of_stream_on_producer_drop() {
         let writer = BroadcastWriter::create(4, 64, 1).unwrap();
@@ -5545,6 +4986,7 @@ mod tests {
 
     /// The full socket handoff path: serve to two consumers over a control socket
     /// with mutual auth, then broadcast to both.
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn broadcast_handoff_round_trip() {
         let token = mint_token().unwrap();
@@ -5557,12 +4999,11 @@ mod tests {
         let mut readers = Vec::new();
         for _ in 0..2 {
             let p = path.clone();
-            let (d, rg, w, idx) =
-                tokio::task::spawn_blocking(move || connect_broadcast_handoff(&p, &token))
-                    .await
-                    .unwrap()
-                    .unwrap();
-            readers.push(BroadcastReader::from_fds(d, rg, w, idx).unwrap());
+            let fds = tokio::task::spawn_blocking(move || connect_broadcast_handoff(&p, &token))
+                .await
+                .unwrap()
+                .unwrap();
+            readers.push(BroadcastReader::from_fds(fds).unwrap());
         }
         // Give the serve loop a moment to register both before publishing.
         for _ in 0..1000 {
@@ -5623,6 +5064,7 @@ mod tests {
     /// stop the producer serving *other* processes (it used to give up after 16
     /// unauthorized connections, so any local process knowing the path could deny
     /// every later attach).
+    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unauthorized_peer_does_not_lock_out_other_peers() {
         let token = mint_token().unwrap();
