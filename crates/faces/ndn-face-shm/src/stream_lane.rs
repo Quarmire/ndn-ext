@@ -291,7 +291,7 @@ impl Consumer {
     }
     /// Whether the reader declares a wait that is younger than `fresh` at `now_ns`. A stamp in the
     /// future beyond [`HOLD_STAMP_SLACK`] is not fresh: `u64::MAX` is no declaration for ever.
-    fn hold_fresh(&self, now_ns: u64, fresh: Duration) -> bool {
+    pub(super) fn hold_fresh(&self, now_ns: u64, fresh: Duration) -> bool {
         if self.word32(BCAST_OFF_HOLD).load(Ordering::Acquire) == 0 {
             return false;
         }

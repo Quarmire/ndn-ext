@@ -166,6 +166,16 @@ impl BroadcastWriter {
             .unwrap_or(0)
     }
 
+    /// Whether the relay slot's forwarder declares a stream wait now (the stage 2 `hold` word, §3.5:
+    /// set and younger than [`RingTiming::hold_fresh`], never from the future): the writer does not
+    /// run its demotion clock on it. A diagnostic of what the writer's survey reads; ONLY the relay
+    /// slot's declaration counts.
+    pub fn relay_stream_wait_declared(&self) -> bool {
+        let (now, fresh) = (mono_ns(), self.timing.hold_fresh);
+        self.with_relay(|c| c.hold_fresh(now, fresh))
+            .unwrap_or(false)
+    }
+
     /// Whether the relay slot's forwarder holds the datagram lane: its hold is set and younger than
     /// [`RingTiming::hold_fresh`]. **Only the relay slot's word counts**: no audience reader's hold
     /// is read, and a stale or future-stamped hold is ignored.

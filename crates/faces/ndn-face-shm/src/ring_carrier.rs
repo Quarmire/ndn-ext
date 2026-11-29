@@ -987,6 +987,14 @@ impl RelayView {
     pub fn datagram_held(&self) -> bool {
         self.ring.relay_datagram_held()
     }
+
+    /// Whether the relay slot declares a stream wait now: the forwarder's stream lane is holding a
+    /// frame for room at a sink, so the writer does not run its demotion clock on the forwarder
+    /// (the stage 2 `hold` word, set and younger than 2 s). Distinct from
+    /// [`datagram_held`](Self::datagram_held).
+    pub fn stream_wait_declared(&self) -> bool {
+        self.ring.relay_stream_wait_declared()
+    }
 }
 
 /// What a frame read from a ring is.
@@ -1106,6 +1114,14 @@ impl Transport for RingFace {
             reader.set_sink_limit(u32::try_from(feedback.sink_limit).unwrap_or(u32::MAX));
         }
         reader.set_datagram_hold(feedback.hold);
+        // The forwarder's stream lane waits for room at a sink: the declared hold of §3.5. The note
+        // is repeated at least once a second while the wait lasts, and the writer reads a
+        // declaration older than 2 s as stale.
+        if feedback.stream_wait {
+            reader.declare_hold();
+        } else {
+            reader.clear_hold();
+        }
     }
 
     /// Whether the stream lane has room for a frame now (the datagram lane always has).

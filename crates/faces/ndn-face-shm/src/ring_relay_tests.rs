@@ -65,6 +65,7 @@ async fn a_keep_that_reaches_the_ring_face_advances_the_keeps_word_and_sink_limi
     relay.side_feedback(SideFeedback {
         hold: false,
         sink_limit: 1150,
+        ..SideFeedback::default()
     });
     assert_eq!((view.keeps(), view.sink_limit()), (1, 1150));
     relay
@@ -83,11 +84,13 @@ async fn a_keep_that_reaches_the_ring_face_advances_the_keeps_word_and_sink_limi
     relay.side_feedback(SideFeedback {
         hold: false,
         sink_limit: 900,
+        ..SideFeedback::default()
     });
     assert_eq!(view.sink_limit(), 900, "the limit follows the table");
     relay.side_feedback(SideFeedback {
         hold: true,
         sink_limit: 0,
+        ..SideFeedback::default()
     });
     assert_eq!(
         (view.sink_limit(), view.datagram_held()),
@@ -97,6 +100,7 @@ async fn a_keep_that_reaches_the_ring_face_advances_the_keeps_word_and_sink_limi
     relay.side_feedback(SideFeedback {
         hold: false,
         sink_limit: 0,
+        ..SideFeedback::default()
     });
     assert!(!view.datagram_held());
     assert_eq!(
@@ -186,6 +190,7 @@ async fn a_relay_reader_carries_an_up_record_and_nothing_else() {
     audience.side_feedback(SideFeedback {
         hold: true,
         sink_limit: 5,
+        ..SideFeedback::default()
     });
     assert_eq!(
         (view.keeps(), view.sink_limit(), view.datagram_held()),
@@ -247,6 +252,7 @@ async fn a_sink_without_room_sets_the_hold_the_writer_honours_and_room_returning
     relay.side_feedback(SideFeedback {
         hold: true,
         sink_limit: 1150,
+        ..SideFeedback::default()
     });
     assert!(view.datagram_held());
     let waiting = {
@@ -264,6 +270,7 @@ async fn a_sink_without_room_sets_the_hold_the_writer_honours_and_room_returning
     relay.side_feedback(SideFeedback {
         hold: true,
         sink_limit: 1150,
+        ..SideFeedback::default()
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!room.is_finished());
@@ -271,6 +278,7 @@ async fn a_sink_without_room_sets_the_hold_the_writer_honours_and_room_returning
     relay.side_feedback(SideFeedback {
         hold: false,
         sink_limit: 1150,
+        ..SideFeedback::default()
     });
     tokio::time::timeout(Duration::from_secs(2), room)
         .await
@@ -294,6 +302,7 @@ async fn a_hold_that_is_not_refreshed_goes_stale_and_the_lane_is_no_longer_held(
     relay.side_feedback(SideFeedback {
         hold: true,
         sink_limit: 0,
+        ..SideFeedback::default()
     });
     assert!(view.datagram_held());
     // datagram_room does not wait on a hold that has gone stale.
@@ -304,6 +313,7 @@ async fn a_hold_that_is_not_refreshed_goes_stale_and_the_lane_is_no_longer_held(
     relay.side_feedback(SideFeedback {
         hold: true,
         sink_limit: 0,
+        ..SideFeedback::default()
     });
     assert!(view.datagram_held(), "a refreshed hold holds again");
 }
@@ -427,4 +437,48 @@ async fn the_writer_end_of_a_pass_announces_what_it_deferred() {
         .unwrap()
         .unwrap();
     assert_eq!(got, frame);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_forwarders_stream_wait_is_declared_in_the_stream_hold_word_and_is_no_datagram_hold() {
+    let (writer, relay, audience) = ring_of("streamwait", &config()).await;
+    let view = writer.relay_view().unwrap();
+    assert!(!view.stream_wait_declared());
+    relay.side_feedback(SideFeedback {
+        stream_wait: true,
+        sink_limit: 1150,
+        ..SideFeedback::default()
+    });
+    assert!(
+        view.stream_wait_declared(),
+        "stream_wait is the relay slot's declared hold (3.5): the writer does not run its clock"
+    );
+    assert!(
+        !view.datagram_held(),
+        "a stream wait paces no datagram: the two holds are two words"
+    );
+    assert_eq!(view.sink_limit(), 1150);
+    // A note that carries stream_wait again refreshes it; a datagram hold note leaves it as told.
+    relay.side_feedback(SideFeedback {
+        stream_wait: true,
+        hold: true,
+        ..SideFeedback::default()
+    });
+    assert!(view.stream_wait_declared() && view.datagram_held());
+    relay.side_feedback(SideFeedback {
+        stream_wait: false,
+        hold: true,
+        ..SideFeedback::default()
+    });
+    assert!(!view.stream_wait_declared(), "the wait ended");
+    assert!(
+        view.datagram_held(),
+        "ending the stream wait does not end the datagram hold"
+    );
+    // An audience reader's stream_wait is no declaration: only the relay slot's is read.
+    audience.side_feedback(SideFeedback {
+        stream_wait: true,
+        ..SideFeedback::default()
+    });
+    assert!(!view.stream_wait_declared());
 }
