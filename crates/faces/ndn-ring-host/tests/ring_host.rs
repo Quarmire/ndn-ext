@@ -680,6 +680,40 @@ impl Wired {
     }
 }
 
+/// The tail of a clean close: the frames still in the ring when the carrier goes (the `END` and the
+/// checkpoint that lists it) must reach the forwarder's sinks; the forwarder's reader face is not
+/// unbound and removed under them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ring_that_closes_at_once_still_delivers_what_it_holds_to_the_forwarders_sinks() {
+    for round in 0..20u8 {
+        let w = Wired::new("tail", 9_000).await;
+        let (id, sink) = (w.id, Arc::clone(&w.sink.1));
+        let side = w.forwarder.engine.side();
+        w.keep();
+        let carrier = Arc::clone(&w.offered.carrier);
+        for n in 0..20u8 {
+            carrier.send_stream(stream(id, 64, n)).await.unwrap();
+        }
+        // END and the checkpoint that lists it, then the node closes: the carrier is dropped at once.
+        carrier.send_stream(stream(id, 64, 100)).await.unwrap();
+        carrier.send_stream(stream(id, 64, 101)).await.unwrap();
+        drop(carrier);
+        let Wired { offered, .. } = w;
+        drop(offered);
+        eventually("every frame reached the sink", 5, || {
+            sink.got.lock().unwrap().len() >= 22
+        })
+        .await;
+        let got: Vec<u8> = sink.got.lock().unwrap().iter().map(tag).collect();
+        assert_eq!(got.len(), 22, "round {round}: {got:?}");
+        assert_eq!(&got[20..], &[100, 101], "round {round}: the tail is last");
+        eventually("then the binding goes", 5, || {
+            side.ring_binding(SideId(id)).is_none()
+        })
+        .await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_offer_binds_the_ring_at_the_engine_and_the_ring_carries_frames_to_a_sink() {
     let w = Wired::new("bound", 9_000).await;

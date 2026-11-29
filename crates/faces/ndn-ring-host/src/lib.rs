@@ -71,6 +71,6 @@ pub use config::{DEFAULT_BUDGET, EngineBinding, RingHostConfig};
 pub use host::RingHost;
 
 #[cfg(target_os = "linux")]
-pub use carrier::{DATAGRAM_FRAME_MAX, ROUTE_WAIT, RingCarrier, SINK_LIMIT_FLOOR};
+pub use carrier::{DATAGRAM_FRAME_MAX, ENGINE_DRAIN, ROUTE_WAIT, RingCarrier, SINK_LIMIT_FLOOR};
 #[cfg(target_os = "linux")]
 pub use linux::INGRESS_BASE;

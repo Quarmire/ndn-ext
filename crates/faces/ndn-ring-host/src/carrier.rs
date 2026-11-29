@@ -53,6 +53,10 @@ pub const SINK_LIMIT_FLOOR: usize = 1_150;
 /// The most a channel's datagram frame is on a ring (SHAPES-RING §9: `frame_max` at most 9,000).
 pub const DATAGRAM_FRAME_MAX: usize = 9_000;
 
+/// How long an ended ring's forwarder face is left to read what the ring still holds and its end of
+/// stream before the binding and the face are removed under it.
+pub const ENGINE_DRAIN: Duration = Duration::from_secs(1);
+
 /// The least a ring's datagram frame is (a channel frame has a 36-octet header).
 const DATAGRAM_FRAME_MIN: usize = 36;
 
@@ -189,27 +193,54 @@ impl RingCarrier {
         self.ended.is_cancelled()
     }
 
-    /// End the ring now: the forwarder's reader face goes, the writer end drops (its readers read
+    /// End the ring now: the writer end drops (its readers read what the ring still holds and then
     /// the end-of-stream frame, the control socket is removed, the capacity is given back once
     /// whatever still holds the writer end lets go), and the carrier refuses everything
     /// [`Closed`](CarrierRefused::Closed) from here on. Returns whether it was live.
+    ///
+    /// The forwarder's reader face is **not** unbound at once: the frames still in the ring (the
+    /// `END` of a closing channel and the checkpoint that lists it) are the forwarder's to carry
+    /// to its sinks, and it leaves the face by itself when it has read the end of stream. The
+    /// binding and the face are removed here only after that, or after [`ENGINE_DRAIN`] if the
+    /// reader did not finish.
     pub fn end(&self) -> bool {
         let face = self
             .face
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        let was_live = face.is_some();
+        drop(face);
         self.ended.cancel();
-        if let Some(engine) = &self.engine {
-            engine.engine.side().unbind_ring(engine.route).ok();
-            engine.engine.remove_face(engine.face);
+        if let Some(engine) = &self.engine
+            && was_live
+        {
+            let (engine, face, route) = (engine.engine.clone(), engine.face, engine.route);
+            let faces = engine.faces();
+            let teardown = move || {
+                engine.side().unbind_ring(route).ok();
+                engine.remove_face(face);
+            };
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    let present = move || faces.get(face).is_some();
+                    runtime.spawn(async move {
+                        let start = Instant::now();
+                        while present() && start.elapsed() < ENGINE_DRAIN {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        teardown();
+                    });
+                }
+                Err(_) => teardown(),
+            }
         }
         self.ready
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .waiting
             .clear();
-        face.is_some()
+        was_live
     }
 
     /// The words the gate reads.
