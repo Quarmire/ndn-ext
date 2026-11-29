@@ -12,7 +12,8 @@
 //     nanosecond its penalty ends) | slots (seq u64 | len u32 | payload, read as a seqlock).
 //   * Each reader's registry page gains (entry offsets): hold u32 @4 and hold_at u64 @24 (the relay
 //     slot's declared wait, §3.5), cursor u64 @8 (frames consumed: **the reader's own word**, read-only
-//     to the writer and to every other reader).
+//     to the writer and to every other reader). The relay slot's reader also writes keeps, sink_limit,
+//     an unsub count and the datagram hold in the same entry (offsets 32 to 63: `relay_words.rs`).
 //
 // The writer may write slot `t` only while every live, non-demoted reader's cursor is above
 // `t - 32`. When it may not, `send_stream` waits: it drains the `room` eventfd, sets `waiting`,
@@ -278,10 +279,10 @@ pub(super) fn mono_ns() -> u64 {
 }
 
 impl Consumer {
-    fn word32(&self, off: usize) -> &AtomicU32 {
+    pub(super) fn word32(&self, off: usize) -> &AtomicU32 {
         unsafe { AtomicU32::from_ptr(self.entry.as_ptr().add(BCAST_REG_HEADER + off) as *mut u32) }
     }
-    fn word64(&self, off: usize) -> &AtomicU64 {
+    pub(super) fn word64(&self, off: usize) -> &AtomicU64 {
         unsafe { AtomicU64::from_ptr(self.entry.as_ptr().add(BCAST_REG_HEADER + off) as *mut u64) }
     }
     /// The reader's own word: stream frames it has consumed.
@@ -588,7 +589,7 @@ impl BroadcastWriter {
     }
 
     /// The room eventfd as the writer waits on it, registered with the runtime on first use.
-    fn room_rx(&self) -> Result<&tokio::io::unix::AsyncFd<OwnedFd>, StreamRefusal> {
+    pub(super) fn room_rx(&self) -> Result<&tokio::io::unix::AsyncFd<OwnedFd>, StreamRefusal> {
         if let Some(rx) = self.room_rx.get() {
             return Ok(rx);
         }

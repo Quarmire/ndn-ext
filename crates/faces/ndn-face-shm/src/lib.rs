@@ -113,4 +113,6 @@ pub use spsc::{
 
 /// The channel ring as a face ([`ring_carrier`]).
 #[cfg(target_os = "linux")]
-pub use ring_carrier::{RingBudget, RingConfig, RingError, RingFace, RingSecret, RingStats};
+pub use ring_carrier::{
+    RelayView, RingBudget, RingConfig, RingError, RingFace, RingSecret, RingStats,
+};

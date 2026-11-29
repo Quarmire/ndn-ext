@@ -56,7 +56,14 @@
 //!   to links, whose declared waits the writer does not count as a stall. The proof is a second
 //!   mutual authentication on fresh nonces over the control socket (the secret never crosses it), so
 //!   it cannot be replayed and a forged owner cannot make a forwarder believe it. A second relay is
-//!   [`Declined`](RingError::Declined).
+//!   [`Declined`](RingError::Declined). The relay slot's reader is also the **source face** of the
+//!   ring's route in the forwarder's side table (SHAPES-RING §5.4): it carries an `UP` record out
+//!   ([`side_frame_max`](Transport::side_frame_max) 46, the datagram class only) and takes it by
+//!   writing its own page: a `Keep` advances `keeps`, an `Unsub` is counted, the forwarder's
+//!   [`side_feedback`](Transport::side_feedback) becomes the datagram `hold` and the `sink_limit`;
+//!   every other frame it is handed is refused. The ring's owner reads those words of the relay
+//!   slot alone ([`RingFace::relay_view`], [`RelayView`]); the words and why the datagram hold has a
+//!   word of its own are in `relay_words.rs`.
 //!
 //! The handoff protocol, the ring and its mutual authentication are `spsc.rs`'s, unchanged. The
 //! rendezvous, capability and exclusive-bind helpers (`rendezvous_token`, `capability_token`,
@@ -70,7 +77,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_foundation_types::Name;
-use ndn_transport::{FaceError, FaceId, FaceKind, SIDE_MARKER, SideClass, SideRefused, Transport};
+use ndn_transport::side_header::MIN_FRAME_LEN;
+use ndn_transport::{
+    FaceError, FaceId, FaceKind, SIDE_MARKER, SideClass, SideFeedback, SideHeader, SideKind,
+    SideRefused, Transport, UpOp, UpRecord,
+};
 
 use crate::ShmError;
 use crate::ring_dir::{RingDir, RingDirError};
@@ -421,6 +432,8 @@ enum End {
         ino: Option<u64>,
         /// The capacity this ring holds on its host's budget.
         _lease: BudgetLease,
+        /// Whether the ring has a relay slot ([`RingConfig::relay_secret`] was set).
+        relay: bool,
     },
     Reader {
         reader: BroadcastReader,
@@ -546,6 +559,7 @@ impl RingFace {
                 sock,
                 ino,
                 _lease: lease,
+                relay: config.relay_secret.is_some(),
             },
         ))
     }
@@ -844,6 +858,137 @@ impl RingFace {
     }
 }
 
+impl RingFace {
+    /// The writer's view of the ring's **relay slot** (what [`RelayView`] reads): `Some` on the
+    /// writer of a ring offered with a relay secret ([`RingConfig::relay_secret`]), `None` on a
+    /// reader and on a ring that has no relay slot.
+    pub fn relay_view(&self) -> Option<RelayView> {
+        match &self.end {
+            End::Writer {
+                ring, relay: true, ..
+            } => Some(RelayView {
+                ring: Arc::clone(ring),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Audience readers that have attached to the ring over its life (the count the stream lane's
+    /// header holds; the relay slot's forwarder is not one): what a sender's welcome gate watches for
+    /// a new receiver (§4.3). 0 on a reader.
+    pub fn attaches(&self) -> u64 {
+        match &self.end {
+            End::Writer { ring, .. } => ring.attaches(),
+            End::Reader { .. } => 0,
+        }
+    }
+
+    /// Completes when the relay slot's datagram hold is not set (at once if it is not held): when
+    /// the forwarder clears it (an edge on the ring's room eventfd) or it goes stale
+    /// ([`RingTiming::hold_fresh`], 2 s). What the carrier's `on_ready` waits for after a datagram
+    /// was refused for the hold ([`RelayView::datagram_held`]). On a reader there is no hold, and it
+    /// completes at once.
+    pub async fn datagram_room(&self) {
+        if let End::Writer { ring, .. } = &self.end {
+            ring.datagram_room().await;
+        }
+    }
+
+    /// The relay slot's reader, if this face is one: the end that carries `UP` records out and is
+    /// told the forwarder's feedback.
+    fn relay_reader(&self) -> Option<&BroadcastReader> {
+        match &self.end {
+            End::Reader { reader } if reader.role() == RingRole::Relay => Some(reader),
+            _ => None,
+        }
+    }
+
+    /// What the relay reader does with a frame the side table hands it as the route's source: an
+    /// `UP` record it takes by writing its page (a `Keep` advances `keeps`, an `Unsub` is counted);
+    /// a frame that is not an `UP` record (a `QUERY`, a data frame: an `Ask` channel has no ring) is
+    /// [`NotCarried`](SideRefused::NotCarried), and a frame that does not parse as one is
+    /// [`Malformed`](SideRefused::Malformed). Nothing a relay reader is handed reaches either lane.
+    fn take_up(&self, frame: &Bytes, class: SideClass) -> Result<(), SideRefused> {
+        let Some(reader) = self.relay_reader() else {
+            return Err(SideRefused::NotCarried);
+        };
+        if class != SideClass::Datagram {
+            return Err(SideRefused::NotCarried);
+        }
+        if frame.first() != Some(&SIDE_MARKER) {
+            return Err(SideRefused::Malformed);
+        }
+        match SideHeader::parse(frame) {
+            Ok(h) if h.kind() == SideKind::Up => {}
+            Ok(_) => return Err(SideRefused::NotCarried),
+            Err(_) => return Err(SideRefused::Malformed),
+        }
+        if frame.len() > MIN_FRAME_LEN {
+            return Err(SideRefused::TooLarge {
+                size: frame.len(),
+                max: MIN_FRAME_LEN,
+            });
+        }
+        match UpRecord::parse(frame) {
+            Ok(UpRecord { op: UpOp::Keep, .. }) => reader.note_keep(),
+            Ok(UpRecord {
+                op: UpOp::Unsub, ..
+            }) => reader.note_unsub(),
+            Err(_) => return Err(SideRefused::Malformed),
+        }
+        Ok(())
+    }
+}
+
+/// The writer's view of a ring's **relay slot** (SHAPES-RING §5.4, §5.5): the words the forwarder
+/// that holds the slot writes in its own page, read by the ring's owner. **Only the relay slot's
+/// words are read**: an audience reader writes the same offsets in its own page and the writer never
+/// looks. Cheap to clone; it keeps the ring alive. With no forwarder in place every word reads as
+/// zero / not held.
+#[derive(Clone)]
+pub struct RelayView {
+    ring: Arc<BroadcastWriter>,
+}
+
+impl RelayView {
+    /// Whether a forwarder holds the relay slot now.
+    pub fn attached(&self) -> bool {
+        self.ring.relay_attached()
+    }
+
+    /// How many times the relay slot has been granted over the ring's life. A new forwarder's words
+    /// start at zero, so compare [`keeps`](Self::keeps) and [`unsubs`](Self::unsubs) within one epoch.
+    pub fn epoch(&self) -> u64 {
+        self.ring.relay_epoch()
+    }
+
+    /// `Keep`s that reached the route's source over the ring since the forwarder attached: what the
+    /// author's `receiver_added` gate waits to advance (§4.3).
+    pub fn keeps(&self) -> u64 {
+        self.ring.relay_keeps()
+    }
+
+    /// `Unsub`s that reached the route's source over the ring since the forwarder attached.
+    pub fn unsubs(&self) -> u64 {
+        self.ring.relay_unsubs()
+    }
+
+    /// The datagram size every sink of the route takes, as the forwarder last said it
+    /// (`SideTable::datagram_limit`); 0 when it has not said. The author sizes its datagrams by it,
+    /// never under the table's floor (`SINK_LIMIT_FLOOR`, 1,150).
+    pub fn sink_limit(&self) -> usize {
+        self.ring.relay_sink_limit() as usize
+    }
+
+    /// Whether the relay slot's datagram hold is set and younger than [`RingTiming::hold_fresh`]
+    /// (2 s; a stamp in the future is stale): no sink of the route has room for a datagram, so a
+    /// carrier refuses `Full` and keeps a `Latest` message pending. A stale hold is ignored: the
+    /// lane laps instead.
+    pub fn datagram_held(&self) -> bool {
+        self.ring.relay_datagram_held()
+    }
+}
+
 /// What a frame read from a ring is.
 #[derive(Debug, PartialEq, Eq)]
 enum Read {
@@ -918,19 +1063,49 @@ impl Transport for RingFace {
         FaceKind::Shm
     }
 
-    /// The longest channel frame the writer publishes (the ring's slot less its headroom); 0 on a
-    /// reader, which carries nothing out.
+    /// The longest channel frame the writer publishes (the ring's slot less its headroom); on the
+    /// relay slot's reader the length of an `UP` record (46); 0 on an audience reader, which
+    /// carries nothing out.
     fn side_frame_max(&self) -> usize {
         match &self.end {
             End::Writer { frame_max, .. } => *frame_max,
+            End::Reader { reader } if reader.role() == RingRole::Relay => MIN_FRAME_LEN,
             End::Reader { .. } => 0,
         }
     }
 
     /// Both classes, on a writer: the datagram lane (lossy, never waits) and the stream lane
-    /// (reliable, held by its slowest live reader). A reader carries nothing out.
-    fn side_carries(&self, _class: SideClass) -> bool {
-        self.side_frame_max() != 0
+    /// (reliable, held by its slowest live reader). The relay slot's reader carries the datagram
+    /// class only, an `UP` record it takes into its page (§5.4); an audience reader carries nothing
+    /// out.
+    fn side_carries(&self, class: SideClass) -> bool {
+        match &self.end {
+            End::Writer { .. } => true,
+            End::Reader { reader } => {
+                reader.role() == RingRole::Relay && class == SideClass::Datagram
+            }
+        }
+    }
+
+    /// The end of the forwarder's pass over a writer's sinks: announce what was published without
+    /// announcing ([`forward_side_deferred`](Self::forward_side_deferred)), one `write(2)` at most
+    /// ([`flush`](Self::flush)). A reader has no pass to end.
+    fn forward_side_flush(&self) {
+        self.flush();
+    }
+
+    /// What the forwarder tells the **relay slot's reader** as the source of the ring's route: the
+    /// datagram hold (set and refreshed while no sink has room, cleared with one write to the room
+    /// eventfd when room returns) and the sink limit (kept when 0: not told). Written as words in the
+    /// reader's own page for the author. An audience reader and a writer ignore it.
+    fn side_feedback(&self, feedback: SideFeedback) {
+        let Some(reader) = self.relay_reader() else {
+            return;
+        };
+        if feedback.sink_limit != 0 {
+            reader.set_sink_limit(u32::try_from(feedback.sink_limit).unwrap_or(u32::MAX));
+        }
+        reader.set_datagram_hold(feedback.hold);
     }
 
     /// Whether the stream lane has room for a frame now (the datagram lane always has).
@@ -947,6 +1122,9 @@ impl Transport for RingFace {
     /// reader is demoted and the lane flows). See [`forward_side`](Self::forward_side) for the
     /// refusals.
     async fn send_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
+        if let End::Reader { .. } = &self.end {
+            return self.take_up(&frame, class);
+        }
         match class {
             SideClass::Datagram => self.publish(&frame, class),
             SideClass::Stream => {
@@ -968,6 +1146,9 @@ impl Transport for RingFace {
     /// [`TooLarge`](SideRefused::TooLarge), and a reader's end refuses every frame
     /// [`NotCarried`](SideRefused::NotCarried).
     fn forward_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
+        if let End::Reader { .. } = &self.end {
+            return self.take_up(&frame, class);
+        }
         match class {
             SideClass::Datagram => self.publish(&frame, class),
             SideClass::Stream => self
@@ -1916,3 +2097,8 @@ mod tests {
         assert_eq!(reader.ended_cleanly(), Some(true));
     }
 }
+
+/// The relay reader as a face and the writer's view of the relay slot: a child module of this one.
+#[cfg(test)]
+#[path = "ring_relay_tests.rs"]
+mod relay_tests;

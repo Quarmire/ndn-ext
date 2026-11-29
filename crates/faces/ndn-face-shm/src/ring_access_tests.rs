@@ -286,6 +286,35 @@ fn a_relay_proof_forwarded_through_a_third_process_does_not_verify() {
     );
 }
 
+/// A forwarder of another user, holding both secrets, is refused before any place is made and
+/// before the relay proof runs: it takes no place, and the relay slot stays free for the owner's own
+/// forwarder. A second user cannot be made without root, so the owner's uid is set to another one,
+/// which is what the owner's `SO_PEERCRED` check compares against.
+#[test]
+fn a_forwarder_on_another_uid_cannot_reach_the_ring() {
+    let w = ring();
+    let secret = [7u8; 32];
+    let access = RingAccess {
+        relay: Some(secret),
+    };
+    let owner = me() + 1;
+    let s = drive(&w, &access, owner, RingRole::Relay.code(), Some(&secret));
+    let why = reason(&s.wrote, 0);
+    assert!(
+        why.contains(&format!("ring attach by uid {} refused", me()))
+            && why.contains(&format!("serves uid {owner} only")),
+        "the refusal names both users: {why}"
+    );
+    assert!(matches!(s.outcome, Err(Handover::Failed(_))));
+    assert_eq!(w.consumer_count(), 0, "no place was made for it");
+    assert!(!w.relay_attached(), "and it holds no relay slot");
+    assert_eq!(w.relay_epoch(), 0, "the slot was never granted");
+    // The owner's own forwarder still gets the slot.
+    let ok = drive(&w, &access, me(), RingRole::Relay.code(), Some(&secret));
+    assert!(ok.outcome.is_ok(), "the owner's user holds the slot");
+    assert!(w.relay_attached());
+}
+
 /// **F10 (Low–Medium).** A holder of the audience secret could attach every place and shut the
 /// forwarder out: a ring with a relay slot keeps the last place for it.
 #[test]

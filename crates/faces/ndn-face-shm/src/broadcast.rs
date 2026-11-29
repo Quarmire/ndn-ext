@@ -19,7 +19,8 @@
 //     reader copies into its own buffer, unlike the reliable SPSC sealed ring.
 //   * REG, one per reader (RW to that reader, RO to the writer): a header (magic |
 //     max_consumers | idx | the frame the reader starts at) and one entry of one cache line
-//     (parked u32 @0 | parked_at u64 @16). The reader writes only its own entry in its own
+//     (parked u32 @0 | parked_at u64 @16; the stream lane's words and the relay slot's: `stream_lane.rs`,
+//     `relay_words.rs`). The reader writes only its own entry in its own
 //     page; the writer maps the page read-only to read `parked` and `parked_at`. No reader has
 //     the fd of another's page, so one reader can neither write another's `parked` word nor
 //     corrupt the header a later attach reads.
@@ -64,6 +65,9 @@ pub use stream_lane::{
     RING_READMIT_WITHIN, RING_RELAY_HOLD_MAX, RING_WATCHDOG, RingRole, RingTiming,
     STREAM_FRAME_MAX, STREAM_SLOT_SIZE, STREAM_SLOTS, StreamGap, StreamItem, StreamRefusal,
 };
+
+#[path = "relay_words.rs"]
+mod relay_words;
 
 const BCAST_MAGIC: u64 = 0x4E44_4E5F_4243_5354; // b"NDN_BCST"
 const BCAST_OFF_TAIL: usize = 64; // in DATA (own cache line)
@@ -276,6 +280,9 @@ pub struct BroadcastWriter {
     /// it would take the last free one (a holder of the audience secret must not be able to fill
     /// every place and shut the forwarder out).
     relay_reserved: std::sync::atomic::AtomicBool,
+    /// Times the relay slot was granted over the ring's life (the writer's own count: a new forwarder
+    /// starts its words at zero, and a gate that compares them compares within one epoch).
+    relay_slots: AtomicU64,
 }
 
 impl BroadcastWriter {
@@ -351,6 +358,7 @@ impl BroadcastWriter {
             stream_frames: AtomicU64::new(0),
             room_spurious: AtomicU64::new(0),
             relay_reserved: std::sync::atomic::AtomicBool::new(false),
+            relay_slots: AtomicU64::new(0),
         })
     }
 
@@ -446,7 +454,16 @@ impl BroadcastWriter {
         let wake = self.wake.try_clone().map_err(ShmError::Io)?;
         let room = self.room.try_clone().map_err(ShmError::Io)?;
         self.s_demoted(idx).store(0, Ordering::Release);
-        self.s_attaches().fetch_add(1, Ordering::AcqRel);
+        match role {
+            // The S header counts audience readers: a sender's welcome gate watches for a new one
+            // (§4.3), and the forwarder's attach is not a receiver.
+            RingRole::Audience => {
+                self.s_attaches().fetch_add(1, Ordering::AcqRel);
+            }
+            RingRole::Relay => {
+                self.relay_slots.fetch_add(1, Ordering::AcqRel);
+            }
+        }
         st.safe_until = 0;
         st.consumers.push(Consumer {
             idx,
@@ -1800,3 +1817,8 @@ mod lane_tests;
 #[cfg(test)]
 #[path = "ring_access_tests.rs"]
 mod access_tests;
+
+/// The relay slot's page words, tested: a child module of this one (it reaches the registry page).
+#[cfg(test)]
+#[path = "relay_words_tests.rs"]
+mod relay_words_tests;
