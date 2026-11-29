@@ -9,7 +9,10 @@ use std::time::Duration;
 use ndn_engine::side::SideId;
 use ndn_face_shm::ring_carrier::{control_path, served_here};
 use ndn_face_shm::ring_dir::RingDir;
-use ndn_face_shm::{RingBudget, RingConfig, RingError, RingFace};
+use ndn_face_shm::{
+    FDS_PER_RING_PLACE, FDS_PER_RING_READER, FDS_PER_RING_WRITER, RingBudget, RingConfig,
+    RingError, RingFace,
+};
 use ndn_foundation_types::Name;
 use ndn_heap::{RingAttached, RingOffered, RingRefused};
 use ndn_transport::FaceId;
@@ -30,11 +33,7 @@ use crate::reader::HostReader;
 /// it would need 2^63 - 1 attaches). One number for each attach.
 pub const INGRESS_BASE: u64 = 1 << 63;
 
-/// File descriptors a ring holds in this process (an upper bound): the writer's three memfds, two
-/// eventfds and the control socket's listener.
-const FDS_PER_RING: u64 = 6;
-/// What the host's own forwarder holds more for the ring it reads as its relay: the reader's six.
-const FDS_PER_RELAY_READER: u64 = 6;
+// The descriptors a ring costs are `ndn-face-shm`'s (`FDS_PER_RING_*`).
 /// Descriptors kept free for everything else the process opens.
 const FD_MARGIN: u64 = 64;
 /// How long a refused attach waits before the one retry of an owner that did not answer.
@@ -206,9 +205,11 @@ pub(crate) async fn offer(
                 .to_owned(),
         ));
     }
-    let cost = FDS_PER_RING
+    // The writer's end, and, with the host's forwarder reading the ring as its relay, that
+    // reader's end here and its place on the writer's side.
+    let cost = FDS_PER_RING_WRITER as u64
         + if host.binding().is_some() {
-            FDS_PER_RELAY_READER
+            (FDS_PER_RING_PLACE + FDS_PER_RING_READER) as u64
         } else {
             0
         };
