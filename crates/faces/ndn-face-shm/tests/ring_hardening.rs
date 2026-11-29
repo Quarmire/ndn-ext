@@ -280,10 +280,13 @@ async fn a_reader_refuses_a_region_that_is_not_sealed() {
 
     let err = BroadcastReader::from_fds(RingFds {
         data: plain_memfd(1 << 16),
+        stream: plain_memfd(1 << 16),
         reg: plain_memfd(4096),
         pipe: pipe_read_end(),
         wake: pipe_read_end(),
+        room: pipe_read_end(),
         idx: 0,
+        role: ndn_face_shm::RingRole::Audience,
     })
     .err()
     .expect("an unsealed data region must be refused");
@@ -657,9 +660,12 @@ async fn the_sealed_ring_still_refuses_a_write_through_any_fd() {
 
     // The regions the ring publishes in: every one of them, as handed over.
     assert_refuses_every_write("the datagram lane's region", fds.data.as_raw_fd());
-    // The wake and the liveness pipe are not memory at all: nothing can be mapped through them.
+    assert_refuses_every_write("the stream lane's region", fds.stream.as_raw_fd());
+    // The wake, the room eventfd and the liveness pipe are not memory at all: nothing can be mapped
+    // through them.
     for (what, fd) in [
         ("the wake eventfd", fds.wake.as_raw_fd()),
+        ("the room eventfd", fds.room.as_raw_fd()),
         ("the liveness pipe", fds.pipe.as_raw_fd()),
     ] {
         let m = unsafe {

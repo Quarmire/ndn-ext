@@ -6,13 +6,19 @@
 //! receiver's process **attaches** to it ([`RingFace::attach`]); the host adds each face to its
 //! forwarder, whose side table routes the frames (the writer is a sink, a reader a route's source).
 //!
-//! * **The writer is send-only.** [`send_side`](Transport::send_side) and
-//!   [`forward_side`](Transport::forward_side) publish one frame into the ring and never wait: the
-//!   ring is lossy, a reader that falls more than [`RING_SLOTS`] frames behind is lapped and counts
-//!   it ([`RingStats::lapped`]), the writer is never paced. Only the datagram class exists (a
-//!   lossy ring has no reliable stream): a stream-class frame is refused
-//!   [`NotCarried`](SideRefused::NotCarried), which the forwarder counts as `class_unsupported`.
-//!   NDN packets never travel on a ring: `send_bytes` is refused.
+//! * **The writer is send-only; its datagram lane never waits.** [`send_side`](Transport::send_side)
+//!   and [`forward_side`](Transport::forward_side) publish a datagram-class frame into the ring's
+//!   datagram lane and never wait: that lane is lossy, a reader that falls more than
+//!   [`RING_SLOTS`] frames behind is lapped and counts it ([`RingStats::lapped`]), the writer is
+//!   never paced. A **stream-class** frame goes on the ring's second lane, a *reliable* one: 32 slots
+//!   of 131,081 octets, a frame of at most [`STREAM_FRAME_MAX`], the writer held back by its slowest
+//!   live reader (`send_side` waits for room; `forward_side` is [`Full`](SideRefused::Full) when
+//!   there is none). A reader that does not read it for 10 s is demoted for 60 s, doubling to an
+//!   hour, counted ([`RingStats::readers_demoted`]), and told it lost frames
+//!   ([`StreamItem::Gap`]); the others flow. The class bit of a frame (octet 1, `0x10`) must be its
+//!   lane's: a frame whose bit says the other lane is [`Malformed`](SideRefused::Malformed) at the
+//!   writer, and dropped and counted at a reader ([`RingStats::malformed`]). NDN packets never travel
+//!   on a ring: `send_bytes` is refused.
 //! * **A reader is receive-only, and cannot forge.** It maps the ring's data region read-only: the
 //!   region is a sealed memfd (`F_SEAL_FUTURE_WRITE`, `F_SEAL_SHRINK`, `F_SEAL_GROW`), so no
 //!   writable mapping, `write(2)` or `ftruncate` of it succeeds through *any* descriptor of it
@@ -57,7 +63,8 @@ use ndn_transport::{FaceError, FaceId, FaceKind, SIDE_MARKER, SideClass, SideRef
 
 use crate::ShmError;
 use crate::spsc::{
-    BroadcastReader, BroadcastWriter, ShmToken, connect_broadcast_handoff, control_socket_path,
+    BroadcastReader, BroadcastWriter, RING_WATCHDOG, RingTiming, STREAM_FRAME_MAX, ShmToken,
+    StreamItem, StreamRefusal, connect_broadcast_handoff, control_socket_path,
     serve_broadcast_handoff,
 };
 
@@ -92,6 +99,87 @@ pub const ATTACH_PAUSE: Duration = Duration::from_millis(20);
 
 /// The secret a ring's attach is gated by: 32 octets from a CSPRNG, one per ring.
 pub type RingSecret = [u8; 32];
+
+/// How much ring capacity a host (a process that offers rings) may hold at once: 1 GiB. A ring's
+/// capacity is what its two lanes map (about 2.4 MB for the datagram lane of a 9,000-octet channel
+/// frame and 4.1 MB for the stream lane); the regions are sparse, so what is resident is only what
+/// frames touched.
+pub const RING_BUDGET: u64 = 1 << 30;
+
+/// A host's budget of ring capacity: every ring a host offers holds a lease on its capacity for as
+/// long as it lives, and a ring that would take the host past its limit is refused
+/// ([`RingError::BudgetSpent`]).
+#[derive(Debug)]
+pub struct RingBudget {
+    limit: u64,
+    used: AtomicU64,
+}
+
+impl RingBudget {
+    /// A budget of `limit` octets of ring capacity.
+    pub fn new(limit: u64) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            used: AtomicU64::new(0),
+        })
+    }
+
+    /// The budget of this process as a host of rings: [`RING_BUDGET`].
+    pub fn host() -> &'static Arc<RingBudget> {
+        static HOST: std::sync::LazyLock<Arc<RingBudget>> =
+            std::sync::LazyLock::new(|| RingBudget::new(RING_BUDGET));
+        &HOST
+    }
+
+    /// Octets of capacity held now.
+    pub fn used(&self) -> u64 {
+        self.used.load(Ordering::Acquire)
+    }
+
+    /// The most capacity the budget lets rings hold.
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    /// Take `bytes` of capacity, or say the budget is spent.
+    fn reserve(self: &Arc<Self>, bytes: u64) -> Result<BudgetLease, RingError> {
+        let mut used = self.used.load(Ordering::Acquire);
+        loop {
+            let after = used.saturating_add(bytes);
+            if after > self.limit {
+                return Err(RingError::BudgetSpent {
+                    used,
+                    limit: self.limit,
+                    asked: bytes,
+                });
+            }
+            match self
+                .used
+                .compare_exchange(used, after, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    return Ok(BudgetLease {
+                        budget: Arc::clone(self),
+                        bytes,
+                    });
+                }
+                Err(now) => used = now,
+            }
+        }
+    }
+}
+
+/// Capacity held on a [`RingBudget`] by one ring, given back when the ring goes.
+struct BudgetLease {
+    budget: Arc<RingBudget>,
+    bytes: u64,
+}
+
+impl Drop for BudgetLease {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
 
 const RENDEZVOUS_LABEL: &[u8] = b"ndn-channel\x00rendezvous\x00";
 const CAPABILITY_LABEL: &[u8] = b"ndn-channel\x00capability\x00";
@@ -147,6 +235,20 @@ pub enum RingError {
         /// The most.
         max: usize,
     },
+    /// The host holds as many rings as its budget of capacity allows.
+    #[error(
+        "the host's ring budget is spent: {used} of {limit} octets of ring capacity are in use and \
+         this ring needs {asked}: close channels, or raise the host's ring budget \
+         (RingBudget::new, RingHostConfig::budget)"
+    )]
+    BudgetSpent {
+        /// Octets of ring capacity held now.
+        used: u64,
+        /// The budget.
+        limit: u64,
+        /// What the ring asked for.
+        asked: u64,
+    },
     /// The ring's shared memory.
     #[error("shm: {0}")]
     Shm(#[from] ShmError),
@@ -166,7 +268,8 @@ pub struct RingStats {
     pub lapped: u64,
     /// Frames the reader dropped because they were not channel frames.
     pub malformed: u64,
-    /// Frames the writer refused because they asked for the stream class.
+    /// Frames the writer refused because the frame's class bit named the other lane than the one
+    /// it was sent on.
     pub class_refused: u64,
     /// `write(2)` calls the writer made to wake readers (writer): at most one per wave of
     /// parkings, however many frames the wave covers.
@@ -177,6 +280,14 @@ pub struct RingStats {
     pub spurious_wakes: u64,
     /// Times the next slot was found left mid-write for longer than a live writer takes (reader).
     pub stuck_slots: u64,
+    /// Stream-lane frames the writer published.
+    pub stream_published: u64,
+    /// Stream-lane frames the reader handed on.
+    pub stream_received: u64,
+    /// Stream-lane frames the reader lost because it was demoted and the writer went round it.
+    pub stream_missed: u64,
+    /// Readers the writer demoted over the ring's life (writer).
+    pub readers_demoted: u64,
 }
 
 /// The token a ring is **found** by: the control socket's path derives from it. Anyone who knows
@@ -246,12 +357,18 @@ pub fn bind_exclusive(path: &Path) -> Result<tokio::net::UnixListener, RingError
 /// How long [`bind_exclusive`] waits for a socket already at the path to accept its probe.
 const PROBE_WAIT: Duration = Duration::from_secs(1);
 
+// The writer end holds the ring's tasks and lease; a reader's is smaller. One of each per face.
+#[allow(clippy::large_enum_variant)]
 enum End {
     Writer {
         ring: Arc<BroadcastWriter>,
         frame_max: usize,
         serve: tokio::task::JoinHandle<()>,
+        /// Looks at the readers every [`RING_WATCHDOG`]: demotes, re-admits, drops those that left.
+        watchdog: tokio::task::JoinHandle<()>,
         path: PathBuf,
+        /// The capacity this ring holds on its host's budget.
+        _lease: BudgetLease,
     },
     Reader {
         reader: BroadcastReader,
@@ -264,21 +381,48 @@ pub struct RingFace {
     end: End,
     /// Published (writer) or handed over (reader).
     counted: AtomicU64,
+    /// Stream-lane frames handed over (reader).
+    stream_counted: AtomicU64,
     malformed: AtomicU64,
     class_refused: AtomicU64,
     ended: AtomicBool,
     clean: AtomicBool,
+    /// The stream lane ended (reader).
+    stream_ended: AtomicBool,
 }
 
 impl RingFace {
-    /// Offer a ring named `ring` for frames of at most `frame_max` octets, gated by `secret`: bind
-    /// its control socket exclusively and serve the handoff to every reader that proves the secret
-    /// (up to [`RING_READERS`]). Must run within a Tokio runtime. The returned face is the writer.
+    /// Offer a ring named `ring` for datagram frames of at most `frame_max` octets, gated by `secret`:
+    /// bind its control socket exclusively and serve the handoff to every reader that proves the
+    /// secret (up to [`RING_READERS`]). Must run within a Tokio runtime. The returned face is the
+    /// writer. The ring's capacity is held on this process's [`RingBudget::host`] and its readers are
+    /// held to the clocks of [`RingTiming::default`]; [`offer_with`](Self::offer_with) says others.
     pub async fn offer(
         id: FaceId,
         ring: &Name,
         secret: &RingSecret,
         frame_max: usize,
+    ) -> Result<Self, RingError> {
+        Self::offer_with(
+            id,
+            ring,
+            secret,
+            frame_max,
+            RingTiming::default(),
+            RingBudget::host(),
+        )
+        .await
+    }
+
+    /// [`offer`](Self::offer) with the flow-control clocks and the host's budget given. A ring that
+    /// would take the host past `budget` is [`BudgetSpent`](RingError::BudgetSpent).
+    pub async fn offer_with(
+        id: FaceId,
+        ring: &Name,
+        secret: &RingSecret,
+        frame_max: usize,
+        timing: RingTiming,
+        budget: &Arc<RingBudget>,
     ) -> Result<Self, RingError> {
         if !(CHANNEL_FRAME_MIN..=RING_FRAME_MAX).contains(&frame_max) {
             return Err(RingError::FrameMax {
@@ -288,7 +432,13 @@ impl RingFace {
             });
         }
         let (capacity, slot_size) = sealed_geometry(frame_max);
-        let writer = Arc::new(BroadcastWriter::create(capacity, slot_size, RING_READERS)?);
+        let lease = budget.reserve(BroadcastWriter::capacity_bytes(capacity, slot_size) as u64)?;
+        let writer = Arc::new(BroadcastWriter::create_with(
+            capacity,
+            slot_size,
+            RING_READERS,
+            timing,
+        )?);
         let path = control_path(ring);
         let listener = bind_exclusive(&path)?;
         let capability = capability_token(ring, secret);
@@ -296,13 +446,24 @@ impl RingFace {
         let serve = tokio::spawn(async move {
             let _ = serve_broadcast_handoff(listener, capability, serving).await;
         });
+        let watching = Arc::clone(&writer);
+        let watchdog = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(RING_WATCHDOG);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                watching.watchdog_tick();
+            }
+        });
         Ok(Self::new(
             id,
             End::Writer {
                 ring: writer,
                 frame_max,
                 serve,
+                watchdog,
                 path,
+                _lease: lease,
             },
         ))
     }
@@ -374,36 +535,41 @@ impl RingFace {
             id,
             end,
             counted: AtomicU64::new(0),
+            stream_counted: AtomicU64::new(0),
             malformed: AtomicU64::new(0),
             class_refused: AtomicU64::new(0),
             ended: AtomicBool::new(false),
             clean: AtomicBool::new(false),
+            stream_ended: AtomicBool::new(false),
         }
     }
 
     /// What this end counted.
     pub fn stats(&self) -> RingStats {
-        let (published, received, lapped, wakes, spurious_wakes, stuck_slots) = match &self.end {
-            End::Writer { ring, .. } => (ring.published(), 0, 0, ring.wakes(), 0, 0),
-            End::Reader { reader } => (
-                reader.published(),
-                self.counted.load(Ordering::Relaxed),
-                reader.dropped(),
-                0,
-                reader.spurious_wakes(),
-                reader.stuck_slots(),
-            ),
-        };
-        RingStats {
-            published,
-            received,
-            lapped,
+        let mut s = RingStats {
             malformed: self.malformed.load(Ordering::Relaxed),
             class_refused: self.class_refused.load(Ordering::Relaxed),
-            wakes,
-            spurious_wakes,
-            stuck_slots,
+            ..RingStats::default()
+        };
+        match &self.end {
+            End::Writer { ring, .. } => {
+                s.published = ring.published();
+                s.wakes = ring.wakes();
+                s.stream_published = ring.stream_published();
+                s.readers_demoted = ring.readers_demoted();
+            }
+            End::Reader { reader } => {
+                s.published = reader.published();
+                s.received = self.counted.load(Ordering::Relaxed);
+                s.lapped = reader.dropped();
+                s.spurious_wakes = reader.spurious_wakes();
+                s.stuck_slots = reader.stuck_slots();
+                s.stream_published = reader.stream_published();
+                s.stream_received = self.stream_counted.load(Ordering::Relaxed);
+                s.stream_missed = reader.stream_missed();
+            }
         }
+        s
     }
 
     /// Whether this is the writer's end.
@@ -445,25 +611,64 @@ impl RingFace {
         else {
             return Err(SideRefused::NotCarried);
         };
-        if class == SideClass::Stream {
-            self.class_refused.fetch_add(1, Ordering::Relaxed);
-            return Err(SideRefused::NotCarried);
-        }
         // A short frame would be read as the end of the stream (one octet) or dropped as
         // malformed (under 36): refuse it here, where the sender can be told.
         if frame.first() != Some(&SIDE_MARKER) || frame.len() < CHANNEL_FRAME_MIN {
             return Err(SideRefused::Malformed);
         }
-        if frame.len() > *frame_max {
+        // The frame's own class bit is its lane's: a reader drops one that is not.
+        if frame_class(frame) != class {
+            self.class_refused.fetch_add(1, Ordering::Relaxed);
+            return Err(SideRefused::Malformed);
+        }
+        let max = match class {
+            SideClass::Datagram => *frame_max,
+            SideClass::Stream => STREAM_FRAME_MAX,
+        };
+        if frame.len() > max {
             return Err(SideRefused::TooLarge {
                 size: frame.len(),
-                max: *frame_max,
+                max,
             });
         }
         Ok(&**ring)
     }
 
-    /// The writer's publish: every refusal the side path has, and the ring's own.
+    /// The next item of the ring's stream lane, on a reader: a frame, or the gap a demotion made
+    /// (the frames of the stream lane this reader lost, and for how long it is demoted: what a
+    /// receive pipeline turns into `Lagged`). The lane's frames come in the order of the writer's
+    /// sequences; **taking the next one is the back pressure**: a reader that does not call this holds
+    /// the writer for 10 s and is then demoted. `Err(Closed)` once the writer has closed the lane (or
+    /// died) and every frame it published has been read. A frame that is not a stream-class channel
+    /// frame is dropped and counted ([`RingStats::malformed`]).
+    ///
+    /// Never completes on a writer.
+    pub async fn recv_stream(&self) -> Result<StreamItem, FaceError> {
+        let End::Reader { reader } = &self.end else {
+            return std::future::pending().await;
+        };
+        loop {
+            if self.stream_ended.load(Ordering::Acquire) {
+                return Err(FaceError::Closed);
+            }
+            match reader.recv_stream().await {
+                None => {
+                    self.stream_ended.store(true, Ordering::Release);
+                    return Err(FaceError::Closed);
+                }
+                Some(StreamItem::Gap(g)) => return Ok(StreamItem::Gap(g)),
+                Some(StreamItem::Frame(frame)) => {
+                    if is_channel_frame(&frame, SideClass::Stream) {
+                        self.stream_counted.fetch_add(1, Ordering::Relaxed);
+                        return Ok(StreamItem::Frame(frame));
+                    }
+                    self.malformed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// The writer's publish on the datagram lane: every refusal the side path has, and the ring's own.
     fn publish(&self, frame: &Bytes, class: SideClass) -> Result<(), SideRefused> {
         self.check(frame, class)?.publish(frame);
         Ok(())
@@ -511,11 +716,29 @@ enum Read {
     Malformed,
 }
 
-/// Tell the writer's end-of-stream frame from a channel frame by length alone.
+/// The class a channel frame says it is (octet 1: `ver:3 | class:1 | kind:4`); `frame` has at least
+/// two octets.
+fn frame_class(frame: &[u8]) -> SideClass {
+    if frame[1] & 0x10 == 0 {
+        SideClass::Datagram
+    } else {
+        SideClass::Stream
+    }
+}
+
+/// Whether `frame`, read from the lane of `class`, is a channel frame of that class: marked, long
+/// enough, and its class bit the lane's.
+fn is_channel_frame(frame: &[u8], class: SideClass) -> bool {
+    frame.first() == Some(&SIDE_MARKER)
+        && frame.len() >= CHANNEL_FRAME_MIN
+        && frame_class(frame) == class
+}
+
+/// Tell the writer's end-of-stream frame from a channel frame of the datagram lane by length alone.
 fn classify(frame: &[u8]) -> Read {
     if frame.len() == 1 && frame[0] == EOS {
         Read::Eos
-    } else if frame.first() == Some(&SIDE_MARKER) && frame.len() >= CHANNEL_FRAME_MIN {
+    } else if is_channel_frame(frame, SideClass::Datagram) {
         Read::Channel
     } else {
         Read::Malformed
@@ -525,12 +748,19 @@ fn classify(frame: &[u8]) -> Read {
 impl Drop for RingFace {
     fn drop(&mut self) {
         if let End::Writer {
-            ring, serve, path, ..
+            ring,
+            serve,
+            watchdog,
+            path,
+            ..
         } = &self.end
         {
-            // A clean end tells the readers apart from a crash; then the listener goes.
+            // A clean end tells the readers apart from a crash: the stream lane is closed and the
+            // datagram lane's last frame is the end-of-stream; then the listener and the watchdog go.
+            ring.close_stream();
             ring.publish(&[EOS]);
             serve.abort();
+            watchdog.abort();
             let _ = std::fs::remove_file(path);
         }
     }
@@ -554,25 +784,77 @@ impl Transport for RingFace {
         }
     }
 
-    /// A lossy broadcast ring has no ordered, reliable stream: the datagram class only, and
-    /// only on a writer (a reader carries nothing out).
-    fn side_carries(&self, class: SideClass) -> bool {
-        class == SideClass::Datagram && self.side_frame_max() != 0
+    /// Both classes, on a writer: the datagram lane (lossy, never waits) and the stream lane
+    /// (reliable, held by its slowest live reader). A reader carries nothing out.
+    fn side_carries(&self, _class: SideClass) -> bool {
+        self.side_frame_max() != 0
     }
 
-    /// Publish one frame into the ring. Datagram class only; see [`forward_side`](Self::forward_side).
+    /// Whether the stream lane has room for a frame now (the datagram lane always has).
+    fn side_room(&self, class: SideClass) -> bool {
+        match (&self.end, class) {
+            (End::Writer { ring, .. }, SideClass::Stream) => ring.stream_room(),
+            _ => true,
+        }
+    }
+
+    /// Publish one frame into the ring: a datagram-class frame into the lossy lane without waiting;
+    /// a stream-class frame into the reliable lane, **waiting** for room while a reader that is not
+    /// demoted has the oldest 32 frames unread (at most the hold bound, 10 s, per reader: then that
+    /// reader is demoted and the lane flows). See [`forward_side`](Self::forward_side) for the
+    /// refusals.
     async fn send_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
-        self.publish(&frame, class)
+        match class {
+            SideClass::Datagram => self.publish(&frame, class),
+            SideClass::Stream => {
+                let ring = self.check(&frame, class)?;
+                ring.send_stream(&frame).await.map_err(|e| match e {
+                    StreamRefusal::TooLarge { size, max } => SideRefused::TooLarge { size, max },
+                    StreamRefusal::Full => SideRefused::Full,
+                    StreamRefusal::NoRuntime(why) => SideRefused::Io(why),
+                })
+            }
+        }
     }
 
-    /// Publish one frame into the ring, which never waits and is never full: a reader that does
-    /// not keep up is lapped and counts it. A stream-class frame is refused
-    /// [`NotCarried`](SideRefused::NotCarried) (a lossy ring has no reliable stream), a frame
-    /// that is not a channel frame [`Malformed`](SideRefused::Malformed), one over the ring's
-    /// frame limit [`TooLarge`](SideRefused::TooLarge), and a reader's end refuses every frame
-    /// `NotCarried`.
+    /// Publish one frame into the ring without waiting. A datagram-class frame is never refused
+    /// for room (the lane is lossy: a reader that does not keep up is lapped and counts it); a
+    /// stream-class frame is [`Full`](SideRefused::Full) when the lane has no room (a reader has the
+    /// oldest 32 frames unread). A frame that is not a channel frame, or whose class bit is not the
+    /// class it is sent as, is [`Malformed`](SideRefused::Malformed), one over the lane's frame limit
+    /// [`TooLarge`](SideRefused::TooLarge), and a reader's end refuses every frame
+    /// [`NotCarried`](SideRefused::NotCarried).
     fn forward_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
-        self.publish(&frame, class)
+        match class {
+            SideClass::Datagram => self.publish(&frame, class),
+            SideClass::Stream => self
+                .check(&frame, class)?
+                .try_send_stream(&frame)
+                .map_err(|e| match e {
+                    StreamRefusal::TooLarge { size, max } => SideRefused::TooLarge { size, max },
+                    StreamRefusal::Full => SideRefused::Full,
+                    StreamRefusal::NoRuntime(why) => SideRefused::Io(why),
+                }),
+        }
+    }
+
+    /// A reader takes the ring's stream lane's frames through [`recv_side_stream`]
+    /// (Transport::recv_side_stream) and not through `recv_bytes`, which is the datagram lane's.
+    fn side_stream_lane(&self) -> bool {
+        matches!(self.end, End::Reader { .. })
+    }
+
+    /// The next frame of the stream lane, in order, on a reader; the gaps a demotion makes are
+    /// counted ([`RingStats::stream_missed`]) and skipped (a receiver learns of what it lost from the
+    /// sequences; [`recv_stream`](Self::recv_stream) tells a gap in place). `Err(Closed)` once the lane
+    /// has ended.
+    async fn recv_side_stream(&self) -> Result<Bytes, FaceError> {
+        loop {
+            match self.recv_stream().await? {
+                StreamItem::Frame(frame) => return Ok(Bytes::from(frame)),
+                StreamItem::Gap(_) => {}
+            }
+        }
     }
 
     /// The next channel frame of the ring, on a reader; never on a writer. The writer's
@@ -999,10 +1281,18 @@ mod tests {
         );
     }
 
+    /// A stream-class channel frame of `len` octets tagged `n` (octet 1: `ver 1 | class 1 | kind 0`).
+    fn stream_frame(len: usize, n: u8) -> Bytes {
+        let mut v = vec![n; len];
+        v[0] = SIDE_MARKER;
+        v[1] = 0x30;
+        Bytes::from(v)
+    }
+
     /// What each shared-memory face carries, as the forwarder and a sender that asks see it: the
     /// ordered, reliable ring pair of two processes (`SpscFace`) carries both classes once its
-    /// app opened the channel lanes, the lossy broadcast ring's writer the datagram class
-    /// only, and its reader nothing.
+    /// app opened the channel lanes, the broadcast ring's writer both classes (a lossy datagram lane
+    /// and a reliable stream lane), and its reader nothing out, and the stream lane in.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_shared_memory_faces_report_which_side_classes_they_carry() {
         let (spsc, fds) =
@@ -1021,11 +1311,16 @@ mod tests {
         let reader = RingFace::attach(FaceId(2), &name, &SECRET).await.unwrap();
         assert!(writer.side_carries(SideClass::Datagram));
         assert!(
-            !writer.side_carries(SideClass::Stream),
-            "a lossy ring has no stream"
+            writer.side_carries(SideClass::Stream),
+            "the ring has a reliable stream lane"
         );
+        assert!(!writer.side_stream_lane(), "a writer reads nothing");
         assert!(
             !reader.side_carries(SideClass::Datagram) && !reader.side_carries(SideClass::Stream)
+        );
+        assert!(
+            reader.side_stream_lane(),
+            "a reader takes the stream class through recv_side_stream"
         );
     }
 
@@ -1065,26 +1360,33 @@ mod tests {
         );
         assert_eq!(recv(&reader).await.unwrap(), frame(300, 1));
 
-        // The face says so as a fact of its medium: a writer carries the datagram class only, a
-        // reader (which carries nothing out) none.
+        // The face says so as a fact of its medium: a writer carries both classes, a reader (which
+        // carries nothing out) none.
         assert!(writer.side_carries(SideClass::Datagram));
-        assert!(
-            !writer.side_carries(SideClass::Stream),
-            "a lossy ring has no stream"
-        );
+        assert!(writer.side_carries(SideClass::Stream));
         assert!(!reader.side_carries(SideClass::Datagram));
 
-        // Only the datagram class exists on a lossy ring: the stream class is refused, counted
-        // by the face, and the forwarder counts it `class_unsupported` (NotCarried).
+        // The class bit of a frame is its lane's. A frame sent as the other class than its own bit
+        // says is refused at the writer, and counted: a reader would drop it.
         assert_eq!(
             writer.forward_side(frame(100, 1), SideClass::Stream),
-            Err(SideRefused::NotCarried)
+            Err(SideRefused::Malformed)
         );
         assert_eq!(
-            writer.send_side(frame(100, 1), SideClass::Stream).await,
-            Err(SideRefused::NotCarried)
+            writer
+                .send_side(stream_frame(100, 1), SideClass::Datagram)
+                .await,
+            Err(SideRefused::Malformed)
         );
         assert_eq!(writer.stats().class_refused, 2);
+        // One over the stream lane's frame limit is `TooLarge`.
+        assert_eq!(
+            writer.forward_side(stream_frame(STREAM_FRAME_MAX + 1, 1), SideClass::Stream),
+            Err(SideRefused::TooLarge {
+                size: STREAM_FRAME_MAX + 1,
+                max: STREAM_FRAME_MAX
+            })
+        );
 
         // NDN packets do not travel on a ring, and a writer receives nothing.
         assert!(writer.send_bytes(frame(100, 1)).await.is_err());
@@ -1097,7 +1399,7 @@ mod tests {
         // A reader that reads nothing never fills it: the writer takes 10 rings' worth.
         for i in 0..(RING_SLOTS as usize * 10) {
             assert_eq!(
-                writer.forward_side(frame(50, (i % 250) as u8), SideClass::Datagram),
+                writer.forward_side(frame(50, (i % 15) as u8), SideClass::Datagram),
                 Ok(()),
                 "frame {i}"
             );
@@ -1123,5 +1425,261 @@ mod tests {
             !served_here(&ring_name("limit")),
             "a refused offer leaves no socket"
         );
+    }
+
+    /// The class bit of a frame must be its lane's, at the writer (the sender is told) and at a
+    /// reader (a hostile writer cannot make a stream frame ride the datagram lane, or the other way:
+    /// it is dropped and counted and the frames behind it are read).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_frame_of_the_wrong_class_for_its_lane_is_malformed() {
+        let name = ring_name("class");
+        let writer = RingFace::offer(FaceId(1), &name, &SECRET, 300)
+            .await
+            .unwrap();
+        let reader = RingFace::attach(FaceId(2), &name, &SECRET).await.unwrap();
+        // A datagram-class frame sent as a stream frame, and a stream-class frame as a datagram.
+        assert_eq!(
+            writer.forward_side(frame(60, 1), SideClass::Stream),
+            Err(SideRefused::Malformed)
+        );
+        assert_eq!(
+            writer.forward_side(stream_frame(60, 1), SideClass::Datagram),
+            Err(SideRefused::Malformed)
+        );
+        // A hostile writer's process publishes what the face would refuse, straight into the lanes.
+        let End::Writer { ring, .. } = &writer.end else {
+            unreachable!()
+        };
+        assert!(ring.publish(&stream_frame(60, 2))); // a stream frame on the datagram lane
+        assert!(ring.publish(&frame(60, 3)));
+        ring.try_send_stream(&frame(60, 4)).unwrap(); // a datagram frame on the stream lane
+        ring.try_send_stream(&stream_frame(60, 5)).unwrap();
+        assert_eq!(recv(&reader).await.unwrap(), frame(60, 3));
+        match tokio::time::timeout(Duration::from_secs(3), reader.recv_stream())
+            .await
+            .expect("a stream frame within 3 s")
+            .unwrap()
+        {
+            StreamItem::Frame(f) => assert_eq!(f, stream_frame(60, 5).to_vec()),
+            other => panic!("expected the stream frame, got {other:?}"),
+        }
+        assert_eq!(
+            reader.stats().malformed,
+            2,
+            "one frame of the wrong class on each lane is dropped and counted"
+        );
+    }
+
+    /// The stream lane through the face: both classes ride one ring, a stream frame is held for a
+    /// reader that has not read, and a datagram is never held for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_stream_class_is_reliable_through_the_face_and_the_datagram_class_is_not_held() {
+        let name = ring_name("stream");
+        let writer = Arc::new(
+            RingFace::offer(FaceId(1), &name, &SECRET, 300)
+                .await
+                .unwrap(),
+        );
+        let reader = RingFace::attach(FaceId(2), &name, &SECRET).await.unwrap();
+        for i in 0..32u8 {
+            writer
+                .forward_side(stream_frame(100, i), SideClass::Stream)
+                .unwrap();
+        }
+        assert!(!writer.side_room(SideClass::Stream));
+        assert!(writer.side_room(SideClass::Datagram));
+        assert_eq!(
+            writer.forward_side(stream_frame(100, 32), SideClass::Stream),
+            Err(SideRefused::Full),
+            "the stream lane is held for a reader that has 32 frames unread"
+        );
+        // The datagram lane is never held for it.
+        for i in 0..(RING_SLOTS as usize * 2) {
+            writer
+                .forward_side(frame(50, (i % 15) as u8), SideClass::Datagram)
+                .unwrap();
+        }
+        // A sender that waits is released by the reader's next frame, in order.
+        let sender = {
+            let writer = Arc::clone(&writer);
+            tokio::spawn(async move {
+                writer
+                    .send_side(stream_frame(100, 33), SideClass::Stream)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!sender.is_finished());
+        let first = tokio::time::timeout(Duration::from_secs(2), reader.recv_side_stream())
+            .await
+            .expect("the first stream frame")
+            .unwrap();
+        assert_eq!(first, stream_frame(100, 0));
+        tokio::time::timeout(Duration::from_secs(2), sender)
+            .await
+            .expect("released by the reader's read")
+            .unwrap()
+            .unwrap();
+        for i in 1..32u8 {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), reader.recv_side_stream())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                stream_frame(100, i)
+            );
+        }
+        assert_eq!(
+            reader.recv_side_stream().await.unwrap(),
+            stream_frame(100, 33)
+        );
+        assert_eq!(writer.stats().stream_published, 33);
+        assert_eq!(reader.stats().stream_received, 33);
+    }
+
+    /// The watchdog demotes a reader that holds the writer even when no sender is waiting, and the
+    /// face counts it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_watchdog_demotes_a_reader_that_holds_the_lane_though_no_sender_waits() {
+        let name = ring_name("watchdog");
+        let timing = RingTiming {
+            hold_max: Duration::from_millis(300),
+            ..RingTiming::default()
+        };
+        let writer =
+            RingFace::offer_with(FaceId(1), &name, &SECRET, 300, timing, RingBudget::host())
+                .await
+                .unwrap();
+        let reader = RingFace::attach(FaceId(2), &name, &SECRET).await.unwrap();
+        for i in 0..32u8 {
+            writer
+                .forward_side(stream_frame(100, i), SideClass::Stream)
+                .unwrap();
+        }
+        assert_eq!(writer.stats().readers_demoted, 0);
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        assert_eq!(
+            writer.stats().readers_demoted,
+            1,
+            "a reader that read none of 32 frames for the bound is demoted by the watchdog"
+        );
+        assert!(
+            writer.side_room(SideClass::Stream),
+            "a demoted reader holds nobody"
+        );
+        // It is told what it lost, when it reads.
+        writer
+            .forward_side(stream_frame(100, 40), SideClass::Stream)
+            .unwrap();
+        assert!(matches!(
+            reader.recv_stream().await.unwrap(),
+            StreamItem::Frame(_) | StreamItem::Gap(_)
+        ));
+    }
+
+    /// A host's budget of ring capacity: a ring past it is refused with the budget and what to do, and
+    /// the capacity of a ring that ends is given back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ring_past_the_hosts_budget_is_refused_saying_why_and_a_closed_ring_gives_it_back() {
+        let (capacity, slot_size) = sealed_geometry(300);
+        let one = BroadcastWriter::capacity_bytes(capacity, slot_size) as u64;
+        assert!(
+            one > 4 << 20 && one < 8 << 20,
+            "a ring maps the datagram lane and 4 MiB of stream lane: {one}"
+        );
+        let budget = RingBudget::new(one * 2 + one / 2);
+        let a = RingFace::offer_with(
+            FaceId(1),
+            &ring_name("budget-a"),
+            &SECRET,
+            300,
+            RingTiming::default(),
+            &budget,
+        )
+        .await
+        .unwrap();
+        let b = RingFace::offer_with(
+            FaceId(2),
+            &ring_name("budget-b"),
+            &SECRET,
+            300,
+            RingTiming::default(),
+            &budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(budget.used(), 2 * one);
+        let refused = RingFace::offer_with(
+            FaceId(3),
+            &ring_name("budget-c"),
+            &SECRET,
+            300,
+            RingTiming::default(),
+            &budget,
+        )
+        .await;
+        match refused {
+            Err(e @ RingError::BudgetSpent { .. }) => {
+                let text = e.to_string();
+                assert!(
+                    text.contains("ring budget is spent") && text.contains("close channels"),
+                    "the refusal says why and what to do: {text}"
+                );
+            }
+            Err(e) => panic!("expected BudgetSpent, got: {e}"),
+            Ok(_) => panic!("a third ring was offered past the budget"),
+        }
+        assert!(
+            !served_here(&ring_name("budget-c")),
+            "a refused offer leaves no socket"
+        );
+        drop(a);
+        let c = RingFace::offer_with(
+            FaceId(3),
+            &ring_name("budget-c"),
+            &SECRET,
+            300,
+            RingTiming::default(),
+            &budget,
+        )
+        .await
+        .expect("the capacity of the ring that ended is free again");
+        assert_eq!(budget.used(), 2 * one);
+        drop((b, c));
+        assert_eq!(budget.used(), 0);
+        assert_eq!(RingBudget::host().limit(), 1 << 30);
+    }
+
+    /// A writer that ends cleanly closes the stream lane as well as the datagram lane: the reader
+    /// reads what was left, then both end, and it says the end was clean.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_writer_that_ends_cleanly_closes_both_lanes() {
+        let name = ring_name("close");
+        let writer = RingFace::offer(FaceId(1), &name, &SECRET, 300)
+            .await
+            .unwrap();
+        let reader = RingFace::attach(FaceId(2), &name, &SECRET).await.unwrap();
+        writer
+            .forward_side(stream_frame(80, 1), SideClass::Stream)
+            .unwrap();
+        writer
+            .forward_side(frame(80, 2), SideClass::Datagram)
+            .unwrap();
+        drop(writer);
+        assert_eq!(recv(&reader).await.unwrap(), frame(80, 2));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), reader.recv_stream())
+                .await
+                .unwrap(),
+            Ok(StreamItem::Frame(f)) if f == stream_frame(80, 1).to_vec()
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), reader.recv_stream())
+                .await
+                .unwrap(),
+            Err(FaceError::Closed)
+        ));
+        assert!(matches!(recv(&reader).await, Err(FaceError::Closed)));
+        assert_eq!(reader.ended_cleanly(), Some(true));
     }
 }

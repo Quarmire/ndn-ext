@@ -90,16 +90,21 @@ pub use spsc::{
     serve_sealed_handoff,
 };
 
-/// Broadcast ring (sealed, **lossy SPMC**): one producer, N read-only consumers, each
-/// with its own cursor; a reader that lags by more than the ring capacity is lapped
-/// (DropOld) and never blocks the producer or its peers. The SHM transport for
-/// fan-out live streams (e.g. NDF Spark) — kernel-RO data + per-consumer registry.
-/// Linux only, as is the ring carrier.
+/// Broadcast ring (sealed): one producer, N read-only consumers, each with its own cursor. Its
+/// **datagram lane** is lossy: a reader that lags by more than the lane's slots is lapped (DropOld)
+/// and never blocks the producer or its peers. Its **stream lane** is reliable: the producer is
+/// held by its slowest live reader, a reader that holds it for 10 s is demoted (60 s doubling to
+/// 1 h, told it lost frames) and the others flow. The SHM transport for fan-out live streams (e.g.
+/// NDF Spark) and for a channel's frames between processes of a host — kernel-RO data + per-consumer
+/// registry. Linux only, as is the ring carrier.
 #[cfg(target_os = "linux")]
 pub use spsc::{
-    BroadcastReader, BroadcastWriter, RingFds, connect_broadcast_handoff, serve_broadcast_handoff,
+    BroadcastReader, BroadcastWriter, RING_HOLD_FRESH, RING_HOLD_MAX, RING_LOSSY_BASE,
+    RING_LOSSY_MAX, RING_MAX_READERS, RING_READMIT_WITHIN, RING_RELAY_HOLD_MAX, RING_WATCHDOG,
+    RingFds, RingRole, RingTiming, STREAM_FRAME_MAX, STREAM_SLOT_SIZE, STREAM_SLOTS, StreamGap,
+    StreamItem, StreamRefusal, connect_broadcast_handoff, serve_broadcast_handoff,
 };
 
 /// The channel ring as a face ([`ring_carrier`]).
 #[cfg(target_os = "linux")]
-pub use ring_carrier::{RingError, RingFace, RingSecret, RingStats};
+pub use ring_carrier::{RingBudget, RingError, RingFace, RingSecret, RingStats};

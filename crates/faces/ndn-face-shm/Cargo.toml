@@ -14,7 +14,7 @@ ndn-transport = { workspace = true }
 ndn-foundation-types = { workspace = true, features = ["std"] }
 bytes         = { workspace = true, features = ["std"] }
 thiserror     = { workspace = true }
-tokio         = { workspace = true, features = ["net", "rt", "macros", "time"] }
+tokio         = { workspace = true, features = ["net", "rt", "macros", "time", "sync"] }
 tokio-util    = { workspace = true, features = ["rt"] }
 tracing       = { workspace = true }
 # One-way hash for the control-socket path derivation (hash(token)) so the
@@ -25,7 +25,7 @@ sha2          = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }
 
 [lints]
 workspace = true

@@ -46,13 +46,23 @@ use portable_atomic::AtomicU64;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use crate::ShmError;
 
 use super::{
     Bounded, Handoff, SPIN_ITERS, ShmRegion, ShmToken, anon_pipe, check_peer_seals, client_session,
     fstat_at_least, on_blocking, recv_fds_by, send_fds, set_nonblock_cloexec,
+};
+
+#[path = "stream_lane.rs"]
+mod stream_lane;
+use stream_lane::{BCAST_HDR_S_START, PenaltyHistory, RoomRx, s_size};
+pub use stream_lane::{
+    RING_HOLD_FRESH, RING_HOLD_MAX, RING_LOSSY_BASE, RING_LOSSY_MAX, RING_MAX_READERS,
+    RING_READMIT_WITHIN, RING_RELAY_HOLD_MAX, RING_WATCHDOG, RingRole, RingTiming,
+    STREAM_FRAME_MAX, STREAM_SLOT_SIZE, STREAM_SLOTS, StreamGap, StreamItem, StreamRefusal,
 };
 
 const BCAST_MAGIC: u64 = 0x4E44_4E5F_4243_5354; // b"NDN_BCST"
@@ -93,6 +103,9 @@ const BCAST_ENTRY_SIZE: usize = BCAST_REG_HEADER + BCAST_REG_STRIDE;
 /// One reader as the writer holds it.
 struct Consumer {
     idx: u32,
+    role: RingRole,
+    /// The reader's process (`SO_PEERCRED` at the attach), the key of its penalty history.
+    pid: Option<i32>,
     /// The reader's registry page mapped **read-only**: the writer reads the reader's
     /// `parked` words here and can write nothing there. The reader maps the same page
     /// read-write; no other reader has a way to it.
@@ -100,6 +113,13 @@ struct Consumer {
     /// Write end of the reader's liveness pipe. Nothing is written to it: the reader's end
     /// closing is how the writer learns the slot is free.
     pipe: OwnedFd,
+    /// The stream cursor the writer last saw (it never goes back, whatever the page says).
+    last_cursor: u64,
+    /// When the writer first found this reader to be the one it cannot write past, with its
+    /// cursor unmoved since.
+    block_since: Option<Instant>,
+    /// When the reader's penalty ends, while it is demoted.
+    demoted: Option<Instant>,
 }
 
 impl Consumer {
@@ -142,7 +162,8 @@ fn new_eventfd() -> Result<OwnedFd, ShmError> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// What the writer keeps under its one lock: the readers in place and the last frame announced.
+/// What the writer keeps under its one lock: the readers in place, the last frame announced and
+/// the penalties.
 struct Wstate {
     /// The readers in place. A reader that has left (its liveness pipe has no reader) is
     /// dropped from here when the next one registers or the readers are counted, and its index
@@ -151,6 +172,13 @@ struct Wstate {
     /// The publish counter at the last `write(2)` to the eventfd: a reader that parked before it
     /// has its edge coming.
     notified_upto: u64,
+    /// Penalties by reader process.
+    history: PenaltyHistory,
+    /// The stream tail below which the writer knows every live reader has a slot: the lowest cursor
+    /// it saw plus the lane's slots. Cursors only go up, so the frames below it need no look at the
+    /// readers' pages (four cache lines other cores write); 0 forces the look. Set by
+    /// the survey, cleared when a reader registers or is re-admitted.
+    safe_until: u64,
 }
 
 /// Producer end of a broadcast ring. Writes frames into the data region (which it
@@ -163,27 +191,65 @@ pub struct BroadcastWriter {
     capacity: u32,
     slot_size: u32,
     max_consumers: u32,
+    /// The stream lane's region: the writer's read-write mapping, and the sealed fd readers map.
+    stream: ShmRegion,
+    stream_ro_fd: OwnedFd,
+    s_capacity: u32,
+    s_slot_size: u32,
     /// The ring's wake: written once per wave of parkings, read by nobody.
     wake: OwnedFd,
+    /// The room eventfd the writer's wait registers with (once there is a runtime) and readers
+    /// write when they advance past the frame the writer waits for.
+    room: OwnedFd,
+    room_rx: RoomRx,
+    timing: RingTiming,
     /// Held for one publish: the ring has one writer in law, but a face over it is called from
     /// the sender's task and from a forwarder's reader tasks at once, so the tail and the slot
     /// being filled are touched by one publisher at a time. It also holds the readers, so a
     /// publish takes one lock, not two.
     state: Mutex<Wstate>,
+    /// Senders of the stream lane wait for room in the order they asked.
+    stream_turn: tokio::sync::Mutex<()>,
     /// `write(2)` calls made to wake readers.
     wake_writes: AtomicU64,
+    /// Readers demoted over the ring's life.
+    demoted_total: AtomicU64,
+    /// Stream frames published.
+    stream_frames: AtomicU64,
+    /// Wakes of the writer's wait that found it still blocked.
+    room_spurious: AtomicU64,
 }
 
 impl BroadcastWriter {
     /// Create a broadcast ring sized for `capacity` slots of `slot_size` bytes and up
-    /// to `max_consumers` readers **at a time**. The producer holds the writable mapping
-    /// of the data region; consumers are added later with
+    /// to `max_consumers` readers **at a time**, with the clocks of §3.5. The producer holds the
+    /// writable mapping of the data region; consumers are added later with
     /// [`register_consumer`](Self::register_consumer).
     pub fn create(capacity: u32, slot_size: u32, max_consumers: u32) -> Result<Self, ShmError> {
+        Self::create_with(capacity, slot_size, max_consumers, RingTiming::default())
+    }
+
+    /// [`create`](Self::create) with the flow-control clocks given (a relay ring's writer
+    /// uses [`RingTiming::relay_writer`]).
+    pub fn create_with(
+        capacity: u32,
+        slot_size: u32,
+        max_consumers: u32,
+        timing: RingTiming,
+    ) -> Result<Self, ShmError> {
         if capacity == 0 || slot_size == 0 || max_consumers == 0 {
             return Err(ShmError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "broadcast ring: capacity/slot_size/max_consumers must be non-zero",
+            )));
+        }
+        if max_consumers > RING_MAX_READERS {
+            return Err(ShmError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "broadcast ring: at most {RING_MAX_READERS} readers at a time (the stream \
+                     lane keeps one demotion word each), {max_consumers} asked"
+                ),
             )));
         }
         let (data, data_ro_fd) = ShmRegion::create_anon_ro(bcast_data_size(capacity, slot_size))?;
@@ -193,18 +259,39 @@ impl BroadcastWriter {
             (data.as_ptr().add(12) as *mut u32).write_unaligned(slot_size);
             // tail and pubseq are zero from ftruncate.
         }
+        let (s_capacity, s_slot_size) = (STREAM_SLOTS, STREAM_SLOT_SIZE);
+        let (stream, stream_ro_fd) = ShmRegion::create_anon_ro(s_size(s_capacity, s_slot_size))?;
+        unsafe {
+            (stream.as_ptr() as *mut u64).write_unaligned(stream_lane::S_MAGIC);
+            (stream.as_ptr().add(8) as *mut u32).write_unaligned(s_capacity);
+            (stream.as_ptr().add(12) as *mut u32).write_unaligned(s_slot_size);
+            // The tail, `waiting`, `closed`, `attaches` and `demoted` are zero from ftruncate.
+        }
         Ok(Self {
             data,
             data_ro_fd,
             capacity,
             slot_size,
             max_consumers,
+            stream,
+            stream_ro_fd,
+            s_capacity,
+            s_slot_size,
             wake: new_eventfd()?,
+            room: new_eventfd()?,
+            room_rx: RoomRx::new(),
+            timing,
             state: Mutex::new(Wstate {
                 consumers: Vec::new(),
                 notified_upto: 0,
+                history: PenaltyHistory::default(),
+                safe_until: 0,
             }),
+            stream_turn: tokio::sync::Mutex::new(()),
             wake_writes: AtomicU64::new(0),
+            demoted_total: AtomicU64::new(0),
+            stream_frames: AtomicU64::new(0),
+            room_spurious: AtomicU64::new(0),
         })
     }
 
@@ -220,16 +307,28 @@ impl BroadcastWriter {
         unsafe { AtomicU64::from_ptr(self.data.as_ptr().add(BCAST_OFF_PUBSEQ) as *mut u64) }
     }
 
+    /// Allocate an audience reader's place: [`register_consumer_as`](Self::register_consumer_as)
+    /// with the audience role and no process known.
+    pub fn register_consumer(&self) -> Result<RingFds, ShmError> {
+        self.register_consumer_as(RingRole::Audience, None)
+    }
+
     /// Allocate a reader's place: a registry page of its own, a liveness pipe and the lowest free
-    /// index, and the ring's wake eventfd. Returns the descriptors to hand it ([`RingFds`]).
+    /// index, the ring's wake and room eventfds, and both lanes' regions. Returns the descriptors
+    /// to hand it ([`RingFds`]). `pid` is the reader's process (`SO_PEERCRED` of its attach), the
+    /// key its penalties are kept by.
     ///
     /// A place is free again once its reader has left (the pipe it held has no reader), so a ring
     /// serves any number of readers over its life, up to `max_consumers` at once. When all places
     /// are held by live readers the error is [`ShmError::Refused`], which says so and what to do.
     ///
-    /// The reader starts at the frame the ring has published **now**: one published after this
-    /// call is its, whenever it builds its end.
-    pub fn register_consumer(&self) -> Result<RingFds, ShmError> {
+    /// The reader starts at the frame each lane has published **now**: one published after this
+    /// call is its, whenever it builds its end, and the stream lane is held for it from now.
+    pub fn register_consumer_as(
+        &self,
+        role: RingRole,
+        pid: Option<i32>,
+    ) -> Result<RingFds, ShmError> {
         let mut st = self.state();
         st.consumers.retain(|c| !pipe_reader_gone(&c.pipe));
         let Some(idx) = (0..self.max_consumers).find(|i| st.consumers.iter().all(|c| c.idx != *i))
@@ -243,31 +342,53 @@ impl BroadcastWriter {
         };
         let (pipe_r, pipe_w) = anon_pipe()?;
         let (page, reg_fd) = ShmRegion::create_anon(BCAST_ENTRY_SIZE)?;
+        let s_start = self.s_tail().load(Ordering::Relaxed);
         unsafe {
             (page.as_ptr() as *mut u64).write_unaligned(BCAST_MAGIC);
             (page.as_ptr().add(8) as *mut u32).write_unaligned(self.max_consumers);
             (page.as_ptr().add(12) as *mut u32).write_unaligned(idx);
             (page.as_ptr().add(BCAST_HDR_D_START) as *mut u64)
                 .write_unaligned(self.tail().load(Ordering::Relaxed));
-            // parked and parked_at are zero from ftruncate.
+            (page.as_ptr().add(BCAST_HDR_S_START) as *mut u64).write_unaligned(s_start);
+            // The cursor starts where the reader starts: the writer is held for it from now.
+            AtomicU64::from_ptr(
+                page.as_ptr()
+                    .add(BCAST_REG_HEADER + stream_lane::BCAST_OFF_CURSOR)
+                    as *mut u64,
+            )
+            .store(s_start, Ordering::Relaxed);
+            // parked, parked_at and hold are zero from ftruncate.
         }
         // Keep only a read-only view: what the writer reads of the reader's page, it
         // cannot write; the writable mapping above ends here.
         let entry = ShmRegion::from_fd_ro(reg_fd.as_raw_fd(), BCAST_ENTRY_SIZE)?;
         drop(page);
         let data = self.data_ro_fd.try_clone().map_err(ShmError::Io)?;
+        let stream = self.stream_ro_fd.try_clone().map_err(ShmError::Io)?;
         let wake = self.wake.try_clone().map_err(ShmError::Io)?;
+        let room = self.room.try_clone().map_err(ShmError::Io)?;
+        self.s_demoted(idx).store(0, Ordering::Release);
+        self.s_attaches().fetch_add(1, Ordering::AcqRel);
+        st.safe_until = 0;
         st.consumers.push(Consumer {
             idx,
+            role,
+            pid,
             entry,
             pipe: pipe_w,
+            last_cursor: s_start,
+            block_since: None,
+            demoted: None,
         });
         Ok(RingFds {
             data,
+            stream,
             reg: reg_fd,
             pipe: pipe_r,
             wake,
+            room,
             idx,
+            role,
         })
     }
 
@@ -426,19 +547,26 @@ impl BroadcastWriter {
     }
 }
 
-/// What a reader is handed: the descriptors of its end of a ring and its index.
+/// What a reader is handed: the descriptors of its end of a ring, its index and its role.
 #[derive(Debug)]
 pub struct RingFds {
-    /// The sealed data region, to map read-only.
+    /// The sealed datagram lane's region, to map read-only.
     pub data: OwnedFd,
+    /// The sealed stream lane's region, to map read-only.
+    pub stream: OwnedFd,
     /// The reader's own registry page, to map read-write.
     pub reg: OwnedFd,
     /// The read end of the liveness pipe: it reads end-of-file when the writer is gone.
     pub pipe: OwnedFd,
     /// The ring's wake eventfd: it is waited on and never read.
     pub wake: OwnedFd,
+    /// The ring's room eventfd: the reader writes it when it advances past the frame the writer waits
+    /// for. It is written and never read.
+    pub room: OwnedFd,
     /// The reader's registry index.
     pub idx: u32,
+    /// What the reader is in its ring.
+    pub role: RingRole,
 }
 
 /// What one look at the lane found.
@@ -456,13 +584,51 @@ enum BcastPeek {
     Retry, // slot was being written / overwritten — re-read tail and try again
 }
 
-/// The wake guard of one reader (§3.3): how many empty wakes it has had in a row and whether it
-/// is polling.
+/// The guard of a wait on an edge-triggered eventfd that a reader of the ring can also write
+/// (§3.3): how many empty wakes it has had in a row, and whether it has tripped and polls.
 #[derive(Default)]
 struct WakeGuard {
     empties: u32,
     window: Option<Instant>,
     poll_until: Option<Instant>,
+}
+
+impl WakeGuard {
+    /// Whether the guard has tripped and the wait polls now.
+    fn polling(&mut self, now: Instant) -> bool {
+        match self.poll_until {
+            Some(until) if now < until => true,
+            Some(_) => {
+                self.poll_until = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// A wake found nothing: trip the guard after [`SPURIOUS_WAKES`] in a row inside
+    /// [`SPURIOUS_WINDOW`].
+    fn note_empty(&mut self, now: Instant) {
+        if self
+            .window
+            .is_none_or(|w| now.duration_since(w) > SPURIOUS_WINDOW)
+        {
+            self.window = Some(now);
+            self.empties = 0;
+        }
+        self.empties += 1;
+        if self.empties >= SPURIOUS_WAKES {
+            self.empties = 0;
+            self.window = None;
+            self.poll_until = Some(now + POLL_FOR);
+        }
+    }
+
+    /// A wake found what it waited for.
+    fn note_ready(&mut self) {
+        self.empties = 0;
+        self.window = None;
+    }
 }
 
 /// Consumer end of a broadcast ring: maps the data region **read-only** (cannot
@@ -477,11 +643,25 @@ pub struct BroadcastReader {
     capacity: u32,
     slot_size: u32,
     idx: u32,
+    role: RingRole,
     next: AtomicU64,    // reader-local absolute cursor (next seq wanted)
     dropped: AtomicU64, // frames lost to lapping
+    /// The stream lane's region, read-only.
+    stream: ShmRegion,
+    s_capacity: u32,
+    s_slot_size: u32,
+    s_next: AtomicU64,   // stream frames consumed: the cursor the writer reads
+    s_missed: AtomicU64, // stream frames lost to the writer lapping this reader
+    gaps: AtomicU64,
+    /// The room eventfd, written when the cursor moves while the writer waits for this reader.
+    room_tx: OwnedFd,
+    room_writes: AtomicU64,
     wake_rx: tokio::io::unix::AsyncFd<OwnedFd>,
     pipe_rx: tokio::io::unix::AsyncFd<OwnedFd>,
     guard: Mutex<WakeGuard>,
+    /// Tasks waiting on the ring now (a forwarder reads each lane in a task of its own): the
+    /// parked word is set while there is one.
+    waiters: Mutex<u32>,
     spurious_wakes: AtomicU64,
     timer_looks: AtomicU64,
     stuck_slots: AtomicU64,
@@ -490,18 +670,25 @@ pub struct BroadcastReader {
     spin: AtomicU32,
 }
 
-/// The word a reader sets while it is parked, cleared when it stops being so, wherever it stops:
-/// a `recv` that is dropped (a relay with no sink) must not leave the writer waking it for ever.
+/// The word a reader sets while it is parked, cleared when the last task that waited has stopped,
+/// wherever it stops: a `recv` that is dropped (a relay with no sink) must not leave the writer
+/// waking it for ever.
 struct Parked<'a>(&'a BroadcastReader);
 
 impl<'a> Parked<'a> {
     /// Say the reader is about to wait, having seen the ring's publish counter at its present
-    /// value: the writer writes the eventfd if it publishes anything after this.
+    /// value: the writer writes the eventfd if it publishes anything after this. A second task that
+    /// waits while the first does raises `parked_at` to what it has seen: the writer then announces
+    /// the next frame, once, for every task that waits (one eventfd wakes them all).
     fn arm(r: &'a BroadcastReader) -> Self {
-        r.parked_at()
-            .store(r.pubseq().load(Ordering::Acquire), Ordering::Relaxed);
-        r.parked().store(1, Ordering::SeqCst);
-        // The store above and the look that follows are ordered against the writer's tail store
+        {
+            let mut waiters = r.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            r.parked_at()
+                .store(r.pubseq().load(Ordering::Acquire), Ordering::Relaxed);
+            r.parked().store(1, Ordering::SeqCst);
+            *waiters += 1;
+        }
+        // The stores above and the look that follows are ordered against the writer's tail store
         // and scan: a frame the writer published and did not see this reader parked for is seen
         // by the look.
         fence(Ordering::SeqCst);
@@ -511,7 +698,39 @@ impl<'a> Parked<'a> {
 
 impl Drop for Parked<'_> {
     fn drop(&mut self) {
-        self.0.parked().store(0, Ordering::Relaxed);
+        let mut waiters = self.0.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        *waiters -= 1;
+        if *waiters == 0 {
+            self.0.parked().store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Read the geometry (`capacity`, `slot_size`) a ring's writer put in the header of a region it
+/// handed over, which is read-only to this process: the header is `magic u64 | capacity u32 | slot_size u32`.
+fn read_geometry(fd: &OwnedFd, magic: u64, header: usize) -> Result<(u32, u32), ShmError> {
+    fstat_at_least(fd.as_raw_fd(), header)?;
+    unsafe {
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            header,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd.as_raw_fd(),
+            0,
+        );
+        if p == libc::MAP_FAILED {
+            return Err(ShmError::Io(std::io::Error::last_os_error()));
+        }
+        let base = p as *const u8;
+        let got = (base as *const u64).read_unaligned();
+        let cap = (base.add(8) as *const u32).read_unaligned();
+        let slen = (base.add(12) as *const u32).read_unaligned();
+        libc::munmap(p, header);
+        if got != magic {
+            return Err(ShmError::InvalidMagic);
+        }
+        Ok((cap, slen))
     }
 }
 
@@ -527,39 +746,20 @@ impl BroadcastReader {
     pub fn from_fds(fds: RingFds) -> Result<Self, ShmError> {
         let RingFds {
             data: data_fd,
+            stream: stream_fd,
             reg: reg_fd,
             pipe,
             wake,
+            room,
             idx,
+            role,
         } = fds;
-        // What a peer hands over must be unshrinkable under our mappings, and the data
-        // region unwritable by anyone, before it is mapped or read.
+        // What a peer hands over must be unshrinkable under our mappings, and the lanes' regions
+        // unwritable by anyone, before they are mapped or read.
         check_peer_seals(data_fd.as_raw_fd(), false)?;
+        check_peer_seals(stream_fd.as_raw_fd(), false)?;
         check_peer_seals(reg_fd.as_raw_fd(), true)?;
-        fstat_at_least(data_fd.as_raw_fd(), BCAST_DATA_HEADER)?;
-        // DATA header: magic + capacity + slot_size.
-        let (capacity, slot_size) = unsafe {
-            let p = libc::mmap(
-                std::ptr::null_mut(),
-                BCAST_DATA_HEADER,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                data_fd.as_raw_fd(),
-                0,
-            );
-            if p == libc::MAP_FAILED {
-                return Err(ShmError::Io(std::io::Error::last_os_error()));
-            }
-            let base = p as *const u8;
-            let magic = (base as *const u64).read_unaligned();
-            let cap = (base.add(8) as *const u32).read_unaligned();
-            let slen = (base.add(12) as *const u32).read_unaligned();
-            libc::munmap(p, BCAST_DATA_HEADER);
-            if magic != BCAST_MAGIC {
-                return Err(ShmError::InvalidMagic);
-            }
-            (cap, slen)
-        };
+        let (capacity, slot_size) = read_geometry(&data_fd, BCAST_MAGIC, BCAST_DATA_HEADER)?;
         if capacity == 0 || slot_size == 0 || bcast_data_size(capacity, slot_size) > BCAST_MAX_MAP {
             return Err(ShmError::InvalidMagic);
         }
@@ -568,22 +768,34 @@ impl BroadcastReader {
             bcast_data_size(capacity, slot_size),
             false,
         )?;
-        // The reader's own page: header (magic, max_consumers, idx, start) and its one entry. Only
+        let (s_capacity, s_slot_size) =
+            read_geometry(&stream_fd, stream_lane::S_MAGIC, stream_lane::S_HEADER)?;
+        if s_capacity == 0 || s_slot_size == 0 || s_size(s_capacity, s_slot_size) > BCAST_MAX_MAP {
+            return Err(ShmError::InvalidMagic);
+        }
+        let stream = ShmRegion::from_fd_sealed(
+            stream_fd.as_raw_fd(),
+            s_size(s_capacity, s_slot_size),
+            false,
+        )?;
+        // The reader's own page: header (magic, max_consumers, idx, starts) and its one entry. Only
         // this reader holds its fd, so what it finds in the header is what the writer wrote
         // unless this reader itself changed it.
         let reg = ShmRegion::from_fd_sealed(reg_fd.as_raw_fd(), BCAST_ENTRY_SIZE, true)?;
-        let (magic, max_consumers, start) = unsafe {
+        let (magic, max_consumers, start, s_start) = unsafe {
             (
                 (reg.as_ptr() as *const u64).read_unaligned(),
                 (reg.as_ptr().add(8) as *const u32).read_unaligned(),
                 (reg.as_ptr().add(BCAST_HDR_D_START) as *const u64).read_unaligned(),
+                (reg.as_ptr().add(BCAST_HDR_S_START) as *const u64).read_unaligned(),
             )
         };
-        if magic != BCAST_MAGIC || idx >= max_consumers {
+        if magic != BCAST_MAGIC || idx >= max_consumers || idx >= RING_MAX_READERS {
             return Err(ShmError::InvalidMagic);
         }
         set_nonblock_cloexec(pipe.as_raw_fd())?;
         set_nonblock_cloexec(wake.as_raw_fd())?;
+        set_nonblock_cloexec(room.as_raw_fd())?;
         let pipe_rx = tokio::io::unix::AsyncFd::with_interest(pipe, tokio::io::Interest::READABLE)
             .map_err(ShmError::Io)?;
         // Edge-triggered and readable only: the counter is never read, so it is always readable,
@@ -599,23 +811,40 @@ impl BroadcastReader {
             AtomicU64::from_ptr(data.as_ptr().add(BCAST_OFF_TAIL) as *mut u64)
                 .load(Ordering::Acquire)
         };
-        Ok(Self {
+        let s_tail = unsafe {
+            AtomicU64::from_ptr(stream.as_ptr().add(stream_lane::S_OFF_TAIL) as *mut u64)
+                .load(Ordering::Acquire)
+        };
+        let s_next = s_start.min(s_tail);
+        let reader = Self {
             data,
             reg,
             capacity,
             slot_size,
             idx,
+            role,
             next: AtomicU64::new(start.min(tail)),
             dropped: AtomicU64::new(0),
+            stream,
+            s_capacity,
+            s_slot_size,
+            s_next: AtomicU64::new(s_next),
+            s_missed: AtomicU64::new(0),
+            gaps: AtomicU64::new(0),
+            room_tx: room,
+            room_writes: AtomicU64::new(0),
             wake_rx,
             pipe_rx,
             guard: Mutex::new(WakeGuard::default()),
+            waiters: Mutex::new(0),
             spurious_wakes: AtomicU64::new(0),
             timer_looks: AtomicU64::new(0),
             stuck_slots: AtomicU64::new(0),
             in_stuck: AtomicBool::new(false),
             spin: AtomicU32::new(SPIN_ITERS),
-        })
+        };
+        reader.set_cursor(s_next);
+        Ok(reader)
     }
 
     fn tail(&self) -> &AtomicU64 {
@@ -705,9 +934,12 @@ impl BroadcastReader {
         }
         let len = unsafe { (slot.add(8) as *const u32).read_unaligned() as usize }
             .min(self.slot_size as usize);
-        let mut buf = vec![0u8; len];
+        // One write of the octets, not a zero-fill and then the copy: the buffer is only exposed
+        // after the seqlock check below passes.
+        let mut buf = Vec::<u8>::with_capacity(len);
         unsafe {
             std::ptr::copy_nonoverlapping(slot.add(BCAST_SLOT_HDR), buf.as_mut_ptr(), len);
+            buf.set_len(len);
         }
         // Seqlock check: reject if the producer overwrote the slot during the copy.
         if seq.load(Ordering::Acquire) != next {
@@ -771,40 +1003,20 @@ impl BroadcastReader {
     /// Whether the guard has tripped and the reader is polling now.
     fn polling(&self) -> bool {
         let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-        match g.poll_until {
-            Some(until) if Instant::now() < until => true,
-            Some(_) => {
-                g.poll_until = None;
-                false
-            }
-            None => false,
-        }
+        g.polling(Instant::now())
     }
 
     /// A wake found nothing: count it, and trip the guard after [`SPURIOUS_WAKES`] in a row
     /// inside [`SPURIOUS_WINDOW`].
     fn note_empty_wake(&self) {
         self.spurious_wakes.fetch_add(1, Ordering::Relaxed);
-        let now = Instant::now();
         let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-        if g.window
-            .is_none_or(|w| now.duration_since(w) > SPURIOUS_WINDOW)
-        {
-            g.window = Some(now);
-            g.empties = 0;
-        }
-        g.empties += 1;
-        if g.empties >= SPURIOUS_WAKES {
-            g.empties = 0;
-            g.window = None;
-            g.poll_until = Some(now + POLL_FOR);
-        }
+        g.note_empty(Instant::now());
     }
 
     fn note_ready(&self) {
         let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-        g.empties = 0;
-        g.window = None;
+        g.note_ready();
     }
 
     /// Wait one poll interval (the guard has tripped, or a slot is stuck).
@@ -813,18 +1025,26 @@ impl BroadcastReader {
         tokio::time::sleep(POLL_EVERY).await;
     }
 
-    /// Blocking (async) receive: look, spin, park on the ring's eventfd, look again. `None` when
-    /// the producer is gone (liveness pipe EOF) and nothing it published is left — end of stream.
+    /// Blocking (async) receive of the next datagram-lane frame: look, spin, park on the ring's
+    /// eventfd, look again. `None` when the producer is gone (liveness pipe EOF) and nothing it
+    /// published is left — end of stream.
     ///
     /// Cancel-safe: a dropped `recv` leaves the reader not parked.
     pub async fn recv(&self) -> Option<Vec<u8>> {
+        self.wait_for(|| self.look()).await
+    }
+
+    /// Wait for `look` to find something: look, spin, park on the ring's eventfd, look again. One
+    /// wait serves either lane, since the ring has one wake. `None` when the writer is gone and the
+    /// last look finds nothing.
+    pub(super) async fn wait_for<T>(&self, mut look: impl FnMut() -> Look<T>) -> Option<T> {
         loop {
             // Look, then spin.
-            let mut found = self.look();
+            let mut found = look();
             if matches!(found, Look::Empty) && !self.polling() {
                 for _ in 0..self.spin.load(Ordering::Relaxed) {
                     std::hint::spin_loop();
-                    found = self.look();
+                    found = look();
                     if !matches!(found, Look::Empty) {
                         break;
                     }
@@ -848,7 +1068,7 @@ impl BroadcastReader {
             }
             // Park: say so, look once more, and only then wait for an edge.
             let park = Parked::arm(self);
-            match self.look() {
+            match look() {
                 Look::Ready(b) => {
                     self.note_ready();
                     return Some(b);
@@ -877,12 +1097,12 @@ impl BroadcastReader {
             drop(park);
             if writer_gone {
                 // What it published before it went is still in the ring.
-                return match self.look() {
+                return match look() {
                     Look::Ready(b) => Some(b),
                     _ => None,
                 };
             }
-            match self.look() {
+            match look() {
                 Look::Ready(b) => {
                     self.note_ready();
                     return Some(b);
@@ -899,9 +1119,26 @@ impl BroadcastReader {
 /// reason, and closes. A reader that gets no fds reads the reason and returns it.
 const REFUSAL: u8 = 0xEE;
 
-/// Descriptors of a hand-over, in order: the data region, the registry page, the liveness pipe and
-/// the wake eventfd.
-const RING_FDS: usize = 4;
+/// Descriptors of a hand-over, in order: the datagram lane's region, the stream lane's region, the
+/// registry page, the liveness pipe, the wake eventfd and the room eventfd.
+const RING_FDS: usize = 6;
+
+/// The process on the other end of a connected unix socket (`SO_PEERCRED`).
+fn peer_pid(fd: std::os::unix::io::RawFd) -> Option<i32> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: getsockopt fills the ucred it is given, of the length it is given.
+    let r = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    (r == 0).then_some(cred.pid)
+}
 
 /// Tell a client, best effort, why it is not given the ring.
 fn refuse(s: &mut std::os::unix::net::UnixStream, reason: &str) {
@@ -941,19 +1178,22 @@ pub async fn serve_broadcast_handoff(
         let ring = std::sync::Arc::clone(&writer);
         let sent = on_blocking(s, move |s| {
             use std::io::Write;
-            match ring.register_consumer() {
+            match ring.register_consumer_as(RingRole::Audience, peer_pid(s.as_raw_fd())) {
                 Ok(fds) => {
                     send_fds(
                         s.as_raw_fd(),
                         &[
                             fds.data.as_raw_fd(),
+                            fds.stream.as_raw_fd(),
                             fds.reg.as_raw_fd(),
                             fds.pipe.as_raw_fd(),
                             fds.wake.as_raw_fd(),
+                            fds.room.as_raw_fd(),
                         ],
                     )?;
-                    // The registry index follows the fd message as four bytes.
-                    s.write_all(&fds.idx.to_le_bytes())
+                    // The registry index follows the fd message as four bytes, then the role.
+                    s.write_all(&fds.idx.to_le_bytes())?;
+                    s.write_all(&[fds.role.code()])
                 }
                 Err(e) => {
                     let reason = match &e {
@@ -1009,19 +1249,31 @@ pub fn connect_broadcast_handoff(
             fds.len()
         ))));
     }
-    let mut idx_buf = [0u8; 4];
+    let mut idx_buf = [0u8; 5];
     b.read_exact(&mut idx_buf).map_err(ShmError::Io)?;
+    let role = RingRole::from_code(idx_buf[4]).ok_or_else(|| {
+        ShmError::Io(std::io::Error::other(format!(
+            "broadcast handoff: the ring's owner named a role {} this reader does not know: \
+             update this process",
+            idx_buf[4]
+        )))
+    })?;
     let mut it = fds.into_iter();
     let data = it.next().unwrap();
+    let stream = it.next().unwrap();
     let reg = it.next().unwrap();
     let pipe = it.next().unwrap();
     let wake = it.next().unwrap();
+    let room = it.next().unwrap();
     Ok(RingFds {
         data,
+        stream,
         reg,
         pipe,
         wake,
-        idx: u32::from_le_bytes(idx_buf),
+        room,
+        idx: u32::from_le_bytes(idx_buf[..4].try_into().unwrap()),
+        role,
     })
 }
 
@@ -1029,3 +1281,8 @@ pub fn connect_broadcast_handoff(
 #[cfg(test)]
 #[path = "ring_wake_tests.rs"]
 mod wake_tests;
+
+/// The stream lane's tests: a child module of this one.
+#[cfg(test)]
+#[path = "ring_lane_tests.rs"]
+mod lane_tests;

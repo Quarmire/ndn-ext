@@ -4133,7 +4133,10 @@ mod broadcast;
 use broadcast::bcast_data_size;
 #[cfg(target_os = "linux")]
 pub use broadcast::{
-    BroadcastReader, BroadcastWriter, RingFds, connect_broadcast_handoff, serve_broadcast_handoff,
+    BroadcastReader, BroadcastWriter, RING_HOLD_FRESH, RING_HOLD_MAX, RING_LOSSY_BASE,
+    RING_LOSSY_MAX, RING_MAX_READERS, RING_READMIT_WITHIN, RING_RELAY_HOLD_MAX, RING_WATCHDOG,
+    RingFds, RingRole, RingTiming, STREAM_FRAME_MAX, STREAM_SLOT_SIZE, STREAM_SLOTS, StreamGap,
+    StreamItem, StreamRefusal, connect_broadcast_handoff, serve_broadcast_handoff,
 };
 
 /// The channel lanes' tests, a child module of this one: they reach the lanes themselves.

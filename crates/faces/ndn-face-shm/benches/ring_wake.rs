@@ -290,12 +290,379 @@ fn show(name: &str, row: &Row) {
 fn mark(ok: bool) -> &'static str {
     if ok { "PASS" } else { "FAIL" }
 }
+// ---------------------------------------------------------------------------------------------
+// The stream lane (S): a reliable broadcast, the writer held by its slowest live reader.
+// ---------------------------------------------------------------------------------------------
+
+/// A channel-shaped stream-class frame: as [`frame`], with the class bit of the stream lane.
+fn sframe(kind: u8, seq: u32, len: usize) -> Bytes {
+    let mut v = vec![0u8; len.max(36)];
+    v[0] = SIDE_MARKER;
+    v[1] = (1 << 5) | 0x10 | kind;
+    v[2..6].copy_from_slice(&seq.to_le_bytes());
+    v[6..14].copy_from_slice(&mono().to_le_bytes());
+    Bytes::from(v)
+}
+
+fn pace(gap: u64) {
+    if gap > 0 {
+        let until = Instant::now() + Duration::from_micros(gap);
+        while Instant::now() < until {
+            std::hint::spin_loop()
+        }
+    }
+}
+
+/// The stream writer: `READY`, then `RUN <size> <n> <gap_us>` (as the datagram writer, on the stream lane,
+/// waiting for room) and `STALL <size> <n>` (back to back; reports the longest single wait for room and the
+/// rate after it, `STALL <ns> <frames per s>`).
+fn swriter(ring: Name) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let face = rt
+        .block_on(RingFace::offer(FaceId(1), &ring, &SECRET, 9_000))
+        .unwrap();
+    println!("READY");
+    let stdin = std::io::stdin();
+    for l in stdin.lock().lines() {
+        let l = l.unwrap();
+        let w: Vec<u64> = l
+            .split(' ')
+            .skip(1)
+            .filter_map(|x| x.parse().ok())
+            .collect();
+        let size = w.first().copied().unwrap_or(64) as usize;
+        let n = w.get(1).copied().unwrap_or(0) as u32;
+        let ends = |face: &RingFace| {
+            rt.block_on(async {
+                for _ in 0..50 {
+                    let _ = face
+                        .send_side(sframe(END, 0, size), SideClass::Stream)
+                        .await;
+                    tokio::time::sleep(Duration::from_micros(200)).await;
+                }
+            });
+        };
+        if l.starts_with("RUN") {
+            let gap = w[2];
+            let wakes0 = face.stats().wakes;
+            let t0 = Instant::now();
+            rt.block_on(async {
+                for seq in 0..n {
+                    face.send_side(sframe(DATA, seq, size), SideClass::Stream)
+                        .await
+                        .unwrap();
+                    pace(gap);
+                }
+            });
+            let ns = t0.elapsed().as_nanos();
+            let wakes = face.stats().wakes - wakes0;
+            ends(&face);
+            println!("DONE {ns} {wakes}");
+        } else if l.starts_with("STALL") {
+            let (mut longest, mut resumed) = (Duration::ZERO, (Instant::now(), 0u32));
+            rt.block_on(async {
+                for seq in 0..n {
+                    let t = Instant::now();
+                    face.send_side(sframe(DATA, seq, size), SideClass::Stream)
+                        .await
+                        .unwrap();
+                    if t.elapsed() > longest {
+                        longest = t.elapsed();
+                        resumed = (Instant::now(), seq);
+                    }
+                }
+            });
+            let rate = (n - resumed.1) as f64 / resumed.0.elapsed().as_secs_f64();
+            ends(&face);
+            println!("STALL {} {rate:.0}", longest.as_nanos());
+        }
+    }
+}
+
+/// A stream reader: as [`reader`], on the stream lane (`lapped` is the frames a demotion made it miss).
+fn sreader(ring: Name, warm: u32) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let face = RingFace::attach(FaceId(2), &ring, &SECRET).await.unwrap();
+        face.set_reader_spin(env("RG_SPIN", 64u32));
+        println!("READY");
+        loop {
+            let (mut lat, mut got) = (Vec::new(), 0u64);
+            let mut first: Option<(Instant, u64)> = None;
+            let missed0 = face.stats().stream_missed;
+            loop {
+                let f = match face.recv_stream().await {
+                    Ok(ndn_face_shm::StreamItem::Frame(f)) => f,
+                    Ok(ndn_face_shm::StreamItem::Gap(_)) => continue,
+                    Err(_) => return,
+                };
+                if f[1] & 0x0f == END {
+                    break;
+                }
+                first.get_or_insert_with(|| (Instant::now(), cpu_ns()));
+                got += 1;
+                let seq = u32::from_le_bytes(f[2..6].try_into().unwrap());
+                if seq >= warm {
+                    lat.push(
+                        mono().saturating_sub(u64::from_le_bytes(f[6..14].try_into().unwrap())),
+                    );
+                }
+            }
+            lat.sort_unstable();
+            let p = |q: f64| {
+                lat.get(((lat.len() as f64 * q) as usize).min(lat.len().saturating_sub(1)))
+                    .copied()
+                    .unwrap_or(0)
+            };
+            let (span, cpu) = first.map_or((1, 0), |(t, c)| {
+                (t.elapsed().as_nanos().max(1) as u64, cpu_ns() - c)
+            });
+            println!(
+                "GOT {got} {} {} {} {cpu} {span}",
+                p(0.5),
+                p(0.99),
+                face.stats().stream_missed - missed0
+            );
+            // The end markers of this run that are still to come.
+            while let Ok(Ok(ndn_face_shm::StreamItem::Frame(f))) =
+                tokio::time::timeout(Duration::from_millis(30), face.recv_stream()).await
+            {
+                if f[1] & 0x0f != END {
+                    break;
+                }
+            }
+        }
+    });
+}
+
+/// A reader that attaches and never reads: what a stopped app is.
+fn sstopped(ring: Name) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let _face = RingFace::attach(FaceId(2), &ring, &SECRET).await.unwrap();
+        println!("READY");
+        std::future::pending::<()>().await;
+    });
+}
+
+/// Time from a reader freeing a slot to the waiting writer's send completing, in one process (the
+/// reader's cursor store is the start, the sender's task finishing the end): p50 and p99 in us.
+fn wake_latency(trials: usize) -> (f64, f64) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let name: Name = format!(
+            "/measure/ring-wake/{}/32=chan/32=ring/00fe",
+            std::process::id()
+        )
+        .parse()
+        .unwrap();
+        let writer = std::sync::Arc::new(
+            RingFace::offer(FaceId(1), &name, &SECRET, 9_000)
+                .await
+                .unwrap(),
+        );
+        let reader = RingFace::attach(FaceId(2), &name, &SECRET).await.unwrap();
+        let mut lat = Vec::with_capacity(trials);
+        for _ in 0..trials {
+            for i in 0..32 {
+                writer
+                    .forward_side(sframe(DATA, i, 64), SideClass::Stream)
+                    .unwrap();
+            }
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let sender = {
+                let (writer, done) = (writer.clone(), done.clone());
+                tokio::spawn(async move {
+                    writer
+                        .send_side(sframe(DATA, 99, 64), SideClass::Stream)
+                        .await
+                        .unwrap();
+                    done.store(mono(), std::sync::atomic::Ordering::SeqCst);
+                })
+            };
+            tokio::time::sleep(Duration::from_micros(400)).await; // the sender is in its wait
+            let t0 = mono();
+            reader.recv_side_stream().await.unwrap();
+            sender.await.unwrap();
+            lat.push(
+                done.load(std::sync::atomic::Ordering::SeqCst)
+                    .saturating_sub(t0),
+            );
+            for _ in 0..32 {
+                reader.recv_side_stream().await.unwrap();
+            }
+        }
+        lat.sort_unstable();
+        let p = |q: f64| lat[((lat.len() as f64 * q) as usize).min(lat.len() - 1)] as f64 / 1e3;
+        (p(0.5), p(0.99))
+    })
+}
+
+const S_SIZES: [(usize, &str); 2] = [(1 << 10, "1 KiB"), (128 << 10, "128 KiB")];
+
+/// The stream lane's rows and gates (§3.7): back to back with one and four readers, paced one way,
+/// a reader that stops, and the writer's wake after a reader frees a slot.
+fn stream_rows(
+    cores: &[String],
+    n: u32,
+    warm: u32,
+    gap: u64,
+    back_s: f64,
+    d_paced: &std::collections::BTreeMap<(usize, usize), Vec<f64>>,
+) {
+    println!("\nstream lane (reliable): the writer waits for room");
+    let mut paced1: Vec<f64> = Vec::new();
+    let mut b2b: std::collections::BTreeMap<(usize, usize), Row> = Default::default();
+    for k in [1usize, 4] {
+        let ring = ring_name().to_string();
+        let mut w = kid(&cores[0], &["swriter".into(), ring.clone()]);
+        w.want("READY");
+        let mut rs: Vec<Kid> = Vec::new();
+        for i in 0..k {
+            let mut r = kid(
+                &cores[1 + i % (cores.len() - 1)],
+                &["sreader".into(), ring.clone(), warm.to_string()],
+            );
+            r.want("READY");
+            rs.push(r);
+        }
+        if k == 1 {
+            println!(
+                "\n{k} reader(s), one-way, a frame every {gap} us: p50 / p99 us (received %, missed, cpu)"
+            );
+            for (size, name) in SIZES {
+                let row = run(&mut w, &mut rs, size, n + warm, gap);
+                show(name, &row);
+                paced1.push(row.readers[0].0);
+            }
+        }
+        println!("\n{k} reader(s), back to back, {back_s} s");
+        for (si, (size, name)) in S_SIZES.iter().enumerate() {
+            let probe = run(&mut w, &mut rs, *size, 5_000, 0);
+            let count = ((back_s * probe.writer_mps * 1e6) as u32).max(5_000);
+            let row = run(&mut w, &mut rs, *size, count, 0);
+            show(name, &row);
+            b2b.insert((k, si), row);
+        }
+    }
+
+    // A reader that stops: the writer is held until it is demoted, then the others flow.
+    let (demotion_s, rate_after) = {
+        let ring = ring_name().to_string();
+        let mut w = kid(&cores[0], &["swriter".into(), ring.clone()]);
+        w.want("READY");
+        let mut stopped = kid(&cores[4 % cores.len()], &["sstopped".into(), ring.clone()]);
+        stopped.want("READY");
+        let mut rs: Vec<Kid> = Vec::new();
+        for i in 0..3 {
+            let mut r = kid(
+                &cores[1 + i % (cores.len() - 1)],
+                &["sreader".into(), ring.clone(), warm.to_string()],
+            );
+            r.want("READY");
+            rs.push(r);
+        }
+        println!(
+            "\nthree readers and one that stopped, 1 KiB back to back (this takes a hold bound):"
+        );
+        w.say(&format!("STALL {} 400000", 1 << 10));
+        let v: Vec<f64> = w
+            .want("STALL")
+            .split(' ')
+            .map(|x| x.parse().unwrap())
+            .collect();
+        for r in rs.iter_mut() {
+            r.want("GOT");
+        }
+        println!(
+            "  the writer waited {:.2} s once, then {:.2} M frames/s",
+            v[0] / 1e9,
+            v[1] / 1e6
+        );
+        (v[0] / 1e9, v[1] / 1e6)
+    };
+    let (wake_p50, wake_p99) = wake_latency(2_000);
+    println!(
+        "\nwriter wake after a reader frees a slot (in process, 2000 trials): p50 {wake_p50:.1} us, p99 {wake_p99:.1} us"
+    );
+
+    println!("\nGates (SHAPES-RING §3.7, stream lane):");
+    if let (Some(r1), Some(r4)) = (b2b.get(&(1, 0)), b2b.get(&(4, 0))) {
+        println!(
+            "  S, one reader, back to back, 1 KiB: {:.2} M frames/s (target >= 0.8) {}",
+            r1.writer_mps,
+            mark(r1.writer_mps >= 0.8)
+        );
+        println!(
+            "  S, four readers, back to back, 1 KiB: {:.2} M frames/s (target >= 50% of one reader's {:.2}) {}",
+            r4.writer_mps,
+            r1.writer_mps,
+            mark(r4.writer_mps >= 0.5 * r1.writer_mps)
+        );
+    }
+    if let (Some(r1), Some(r4)) = (b2b.get(&(1, 1)), b2b.get(&(4, 1))) {
+        println!(
+            "  S, one reader, back to back, 128 KiB: {:.1} Gbit/s (target >= 30) {}",
+            r1.gbit,
+            mark(r1.gbit >= 30.0)
+        );
+        println!(
+            "  S, four readers, back to back, 128 KiB: {:.1} Gbit/s (target >= 50% of one reader's {:.1}) {}",
+            r4.gbit,
+            r1.gbit,
+            mark(r4.gbit >= 0.5 * r1.gbit)
+        );
+    }
+    for (si, (_, name)) in SIZES.iter().enumerate() {
+        if let (Some(s), Some(d)) = (paced1.get(si), d_paced.get(&(1, si))) {
+            println!(
+                "  S, one reader, paced p50, {name}: {s:.1} us (D {:.1}; target <= D + 2.0) {}",
+                d[0],
+                mark(*s <= d[0] + 2.0)
+            );
+        }
+    }
+    println!(
+        "  S, a reader stopped: the writer waited {demotion_s:.2} s (target 10 s +- 0.5) {}",
+        mark((demotion_s - 10.0).abs() <= 0.5)
+    );
+    if let Some(r4) = b2b.get(&(4, 0)) {
+        println!(
+            "  S, the others' rate after: {rate_after:.2} M frames/s (target >= 90% of the four-reader rate {:.2}) {}",
+            r4.writer_mps,
+            mark(rate_after >= 0.9 * r4.writer_mps)
+        );
+    }
+    println!(
+        "  S, writer wake after a reader frees a slot, p50: {wake_p50:.1} us (target <= 25) {}",
+        mark(wake_p50 <= 25.0)
+    );
+}
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     match a.first().map(String::as_str) {
         Some("writer") => return writer(a[1].parse().unwrap()),
         Some("reader") => return reader(a[1].parse().unwrap(), a[2].parse().unwrap()),
+        Some("swriter") => return swriter(a[1].parse().unwrap()),
+        Some("sreader") => return sreader(a[1].parse().unwrap(), a[2].parse().unwrap()),
+        Some("sstopped") => return sstopped(a[1].parse().unwrap()),
         _ => {}
     }
     let cores: Vec<String> = env("RG_CORES", "6,7,56,57,24".to_owned())
@@ -312,7 +679,7 @@ fn main() {
         .split(',')
         .filter_map(|x| x.parse().ok())
         .collect();
-    let rows: String = env("RG_ROWS", "paced,b2b".to_owned());
+    let rows: String = env("RG_ROWS", "paced,b2b,stream".to_owned());
     println!(
         "ring_wake (datagram lane): {n} frames after {warm} warm-up per size paced, {back_s} s back to back; cores {}; load {}",
         cores.join(","),
@@ -437,5 +804,8 @@ fn main() {
         println!(
             "  D, four readers, 64 B back to back, frames lapped per reader (about 1,300 today; no more): {lapped:.0}"
         );
+    }
+    if rows.contains("stream") {
+        stream_rows(&cores, n, warm, gap, back_s, &paced);
     }
 }
