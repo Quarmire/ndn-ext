@@ -5,9 +5,9 @@ use ndn_heap::{CarrierFuture, CarrierHost, RingAttached, RingOffered, RingRefuse
 
 use crate::config::{EngineBinding, RingHostConfig};
 
-/// Why a ring cannot run here, on a target that has no rings.
+/// Why a ring cannot be offered here, on a target that has no rings.
 #[cfg(not(target_os = "linux"))]
-const NOT_LINUX: &str = "this platform has no shared-memory channel rings (they need Linux's \
+const NOT_LINUX: &str = "this platform cannot offer shared-memory channel rings (they need Linux's \
      eventfd and memfd seals): use the shared-memory plane through the forwarder, channel.md §14.14";
 
 /// A host of same-host channel rings for `ndn-heap` nodes (SHAPES-RING §4.1).
@@ -28,10 +28,12 @@ const NOT_LINUX: &str = "this platform has no shared-memory channel rings (they 
 ///   directory, mode 0700, same user only); the host makes none of its own and has no fallback to
 ///   another directory: where the directory cannot be trusted, offering and attaching are refused
 ///   [`Unavailable`](RingRefused::Unavailable) with the reason and what to do.
-/// * **Linux only.** On any other target the host compiles and refuses both calls
-///   [`Unavailable`](RingRefused::Unavailable) ("use the shared-memory plane through the
-///   forwarder, channel.md §14.14"); do not give such a host to a node that has peers on Linux
-///   (its asks would list a ring it cannot attach to).
+/// * **Linux only.** On any other target the host compiles. [`offer_ring`](CarrierHost::offer_ring)
+///   is refused [`Unavailable`](RingRefused::Unavailable) ("use the shared-memory plane through
+///   the forwarder, channel.md §14.14"); [`attach_ring`](CarrierHost::attach_ring) answers
+///   [`NotHere`](RingRefused::NotHere), so a node there that a Linux sender offers a ring to
+///   falls back to the route and is an ordinary route receiver. Such a node may hold a host: its
+///   asks list the ring carrier and the fallback costs nothing.
 pub struct RingHost {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     config: RingHostConfig,
@@ -111,7 +113,9 @@ impl CarrierHost for RingHost {
         _ring: &Name,
         _secret: [u8; 32],
     ) -> CarrierFuture<'_, Result<RingAttached, RingRefused>> {
-        Box::pin(async { Err(RingRefused::Unavailable(NOT_LINUX.to_owned())) })
+        // A Linux sender's ring offered to this node: there is no ring here to attach, so fall
+        // back to the route (the heap then makes this node an ordinary route receiver).
+        Box::pin(async { Err(RingRefused::NotHere) })
     }
 }
 
@@ -163,5 +167,37 @@ impl RingHost {
 impl Drop for RingHost {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// Compiled for non-Linux targets only (`cargo check --tests --target aarch64-apple-darwin`); it
+/// was never run: this workstation has no macOS to run it on.
+#[cfg(all(test, not(target_os = "linux")))]
+mod non_linux_tests {
+    use super::*;
+
+    fn host() -> RingHost {
+        RingHost::new(RingHostConfig::default(), None)
+    }
+
+    fn name() -> Name {
+        "/ring-host-test/non-linux/ring".parse().unwrap()
+    }
+
+    /// A Linux sender's ring is offered to this node: the node falls back to the route, so the
+    /// answer is `NotHere` (the heap makes it an ordinary route receiver), never `Unavailable`.
+    #[tokio::test]
+    async fn an_offered_ring_falls_back_to_the_route() {
+        let refused = host().attach_ring(&name(), [7; 32]).await.err();
+        assert_eq!(refused, Some(RingRefused::NotHere));
+    }
+
+    /// This host cannot make a ring: it says so and where to go instead.
+    #[tokio::test]
+    async fn offering_a_ring_is_unavailable_and_points_at_the_shm_plane() {
+        match host().offer_ring(&name(), 1, 1_000).await.err() {
+            Some(RingRefused::Unavailable(why)) => assert!(why.contains("§14.14"), "{why}"),
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
     }
 }

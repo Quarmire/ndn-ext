@@ -1057,8 +1057,13 @@ pub fn recv_fds(sock: RawFd, max: usize) -> std::io::Result<Vec<OwnedFd>> {
     let n = unsafe {
         loop {
             // Close-on-exec on every descriptor received: a ring's regions must not leak into a
-            // child process this process forks and executes while it holds them.
-            let r = libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC);
+            // child process this process forks and executes while it holds them. Linux does it
+            // atomically in the call; elsewhere `mark_cloexec` does it right after (see there).
+            #[cfg(target_os = "linux")]
+            let flags = libc::MSG_CMSG_CLOEXEC;
+            #[cfg(not(target_os = "linux"))]
+            let flags = 0;
+            let r = libc::recvmsg(sock, &mut msg, flags);
             if r < 0 {
                 let e = std::io::Error::last_os_error();
                 if e.kind() == std::io::ErrorKind::Interrupted {
@@ -1100,7 +1105,35 @@ pub fn recv_fds(sock: RawFd, max: usize) -> std::io::Result<Vec<OwnedFd>> {
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    mark_cloexec(&fds)?;
     Ok(fds)
+}
+
+/// Set `FD_CLOEXEC` on every descriptor, the post-`recvmsg` step for targets without
+/// `MSG_CMSG_CLOEXEC` (macOS and the other BSDs). `recv_fds` calls it there; on Linux the kernel
+/// sets the flag atomically inside `recvmsg` and this is not called, but the unit test runs it on
+/// Linux so the step is exercised.
+///
+/// Unavoidable window: between `recvmsg` returning and the `fcntl`, another thread that forks and
+/// execs would inherit the descriptor. The shared-memory plane (channel.md §14.14) accepts that
+/// window on macOS; the ring and its sealed memfds (`memfd_create`, `F_ADD_SEALS`) are Linux-only
+/// and never exist on those targets.
+#[cfg(any(test, not(target_os = "linux")))]
+fn mark_cloexec(fds: &[OwnedFd]) -> std::io::Result<()> {
+    for fd in fds {
+        let raw = fd.as_raw_fd();
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+        if flags == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if flags & libc::FD_CLOEXEC == 0
+            && unsafe { libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// A 32-byte one-time capability token gating the SHM control-socket fd handoff.
@@ -1162,7 +1195,7 @@ const AUTH_TAG_CLIENT: u8 = b'C';
 /// 32-byte uniformly-random secret and the message is fixed-length, so this is a
 /// sound MAC here — length-extension doesn't apply to a fixed-format message, and
 /// the `S`/`C` tag domain-separates the two directions (defeats reflection).
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn auth_mac(k: &ShmToken, tag: u8, nc: &[u8; 32], ns: &[u8; 32]) -> [u8; 32] {
     auth_mac_ctx(k, tag, nc, ns, &[])
 }
@@ -1533,6 +1566,7 @@ impl UnauthGate {
     }
 
     /// A gate that bounds each process and never a uid as a whole.
+    #[cfg(any(target_os = "linux", test))]
     fn per_process_only() -> Self {
         Self {
             by_uid: false,
@@ -1711,6 +1745,7 @@ impl Handoff {
 
     /// A ring's: the same loop, with a gate that bounds each process and never a uid as a whole (the
     /// uid is the ring's whole legitimate population).
+    #[cfg(target_os = "linux")]
     fn for_ring(listener: tokio::net::UnixListener, token: ShmToken, what: &'static str) -> Self {
         let mut hs = Self::new(listener, token, what);
         hs.gate = UnauthGate::per_process_only();
@@ -4211,6 +4246,47 @@ mod tests {
 
     fn test_name() -> String {
         format!("test-spsc-{}", std::process::id())
+    }
+
+    fn is_cloexec(fd: RawFd) -> bool {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0, "F_GETFD: {}", std::io::Error::last_os_error());
+        flags & libc::FD_CLOEXEC != 0
+    }
+
+    /// The post-receive step that non-Linux targets rely on (they have no `MSG_CMSG_CLOEXEC`):
+    /// every received descriptor ends up close-on-exec. Runs here on Linux through the same
+    /// function, on a descriptor made without the flag.
+    #[test]
+    fn mark_cloexec_sets_the_flag_on_every_received_fd() {
+        let mut pair = [0 as RawFd; 2];
+        assert_eq!(unsafe { libc::pipe(pair.as_mut_ptr()) }, 0);
+        let fds: Vec<OwnedFd> = pair
+            .iter()
+            .map(|&fd| unsafe { OwnedFd::from_raw_fd(fd) })
+            .collect();
+        assert!(
+            fds.iter().all(|f| !is_cloexec(f.as_raw_fd())),
+            "pipe() starts without the flag"
+        );
+        mark_cloexec(&fds).unwrap();
+        assert!(fds.iter().all(|f| is_cloexec(f.as_raw_fd())));
+    }
+
+    /// What `recv_fds` hands back is close-on-exec on every target, whichever way it got there.
+    #[test]
+    fn recv_fds_returns_close_on_exec_descriptors() {
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut pair = [0 as RawFd; 2];
+        assert_eq!(unsafe { libc::pipe(pair.as_mut_ptr()) }, 0);
+        let sent: Vec<OwnedFd> = pair
+            .iter()
+            .map(|&fd| unsafe { OwnedFd::from_raw_fd(fd) })
+            .collect();
+        send_fds(a.as_raw_fd(), &[sent[0].as_raw_fd(), sent[1].as_raw_fd()]).unwrap();
+        let got = recv_fds(b.as_raw_fd(), 2).unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|f| is_cloexec(f.as_raw_fd())));
     }
 
     #[test]

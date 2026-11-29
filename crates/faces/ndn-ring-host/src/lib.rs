@@ -29,9 +29,11 @@
 //! # Linux only
 //!
 //! The ring needs an eventfd no reader reads and `memfd` seals. On any other target the crate
-//! compiles and [`RingHost`] refuses both calls
+//! compiles and [`RingHost`] makes no ring: `offer_ring` is refused
 //! [`Unavailable`](ndn_heap::RingRefused::Unavailable) ("use the shared-memory plane through the
-//! forwarder, channel.md §14.14").
+//! forwarder, channel.md §14.14"), and `attach_ring` answers
+//! [`NotHere`](ndn_heap::RingRefused::NotHere), so a node on such a host that a Linux sender
+//! offers a ring to falls back to the route and becomes an ordinary route receiver.
 //!
 //! # Sockets
 //!
