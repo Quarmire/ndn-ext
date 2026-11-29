@@ -1239,30 +1239,35 @@ async fn latest_arrives_newest_per_path_in_order_and_frames_put_into_the_ring_re
 
 // ---- a reader that stops reading ----
 
+/// One local reader stops reading a `Reliable` channel. The writer waits for it, and with **the
+/// ring's default hold** (2 s, below the receivers' 3 s silence bound: channel.md §14.9, §15.7)
+/// demotes it and goes on: the other local reader (on the ring) and the remote node behind the
+/// forwarder (over the link) lose neither their session nor a message, every item is listed by a
+/// checkpoint before it was given, and they **keep receiving after the demotion** (40 messages
+/// more). The stalled reader is counted, told `Lagged`, and stays demoted. (With the hold at 10 s
+/// the other readers ended `Unverifiable` at 3 s, because the writer writes no checkpoint while it
+/// waits: channel.md §13.12 item 83.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_local_reader_that_stops_reading_is_told_lagged_and_the_others_read_on() {
-    let timing = RingTiming {
-        hold_max: Duration::from_millis(800),
-        penalty_base: Duration::from_secs(60),
-        ..RingTiming::default()
-    };
-    let rig = Rig::new(Some(timing)).await;
+    let rig = Rig::new(None).await;
     let mut stopped = live(&rig.carol_heap, Trust::Prompt);
-    let dave = live(&rig.dave_heap, Trust::Prompt);
-    let erin = live(&rig.erin_heap, Trust::Prompt);
+    let dave = live(&rig.dave_heap, Trust::Verified);
+    let erin = live(&rig.erin_heap, Trust::Verified);
     let info = ask_all(&rig, ChannelMode::Reliable).await;
     common::eventually("HELLO", 20, || stopped.hello_seen()).await;
     settled(&rig, &info).await;
     let ring = ring_of(&rig, &info);
     let path = name("/lag");
-    let total = 60u32;
+    let (stall, after) = (60u32, 40u32);
+    let total = stall + after;
     let size = 100 * 1024;
 
     // Carol reads nothing: 6 MB is more than her items' queue, her pipeline and the lane's frames
-    // hold, so the writer waits for her and, after 800 ms, demotes her and goes on. Dave (on the
-    // ring) and erin (over the link) read every message meanwhile.
+    // hold, so the writer waits for her and, after 2 s, demotes her and goes on. Dave (on the
+    // ring) and erin (over the link) read every message meanwhile, and the 40 after it.
     let emitting = async {
         let start = Instant::now();
+        let mut waited = Duration::ZERO;
         for i in 0..total {
             tokio::time::timeout(
                 Duration::from_secs(60),
@@ -1272,27 +1277,43 @@ async fn a_local_reader_that_stops_reading_is_told_lagged_and_the_others_read_on
             .await
             .expect("the writer was not held for ever")
             .unwrap();
+            if i + 1 == stall {
+                waited = start.elapsed();
+            }
         }
-        start.elapsed()
+        waited
     };
     let read = |who: &'static str, mut items: Items| async move {
         for expected in 0..total {
             let got = next_item(who, &mut items).await;
             assert!(whole(&got.bytes, size), "{who}: message {expected} is torn");
             assert_eq!(number(&got.bytes), expected, "{who}: in order, none lost");
+            assert!(
+                verified(&got),
+                "{who}: message {expected} was given before a checkpoint listed it"
+            );
         }
         items
     };
-    let (waited, _dave, _erin) = tokio::time::timeout(Duration::from_secs(90), async {
+    let (waited, mut dave, mut erin) = tokio::time::timeout(Duration::from_secs(90), async {
         tokio::join!(emitting, read("dave", dave), read("erin", erin))
     })
     .await
     .expect("the others read on");
     assert!(
-        waited >= Duration::from_millis(600),
-        "the writer waited for carol first: {waited:?}"
+        waited >= Duration::from_millis(1_500),
+        "the writer waited for carol first, for the ring's 2 s: {waited:?}"
     );
     assert_eq!(ring.stats().readers_demoted, 1, "carol, and no one else");
+    for (who, it) in [("dave", &mut dave), ("erin", &mut erin)] {
+        nothing_more(who, it).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), it.next())
+                .await
+                .is_err(),
+            "{who}'s session did not end"
+        );
+    }
 
     // She reads: what she had, a notice that says frames were lost, and then the newest.
     let (mut seen, mut lagged) = (Vec::new(), 0u64);

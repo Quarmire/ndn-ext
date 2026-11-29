@@ -32,9 +32,10 @@
 //     reader that keeps consuming is owed the time it takes: it holds the writer no longer than
 //     one lane's turnover per `hold_max`); a net credit repays `blocked`;
 //   * it was not: the time repays `blocked` (decays at the same rate).
-// A reader that is the blocker with `blocked >= hold_max` is **demoted** (twice `hold_max` for the
-// relay slot while its declared hold is fresh: the forwarder's own wait is bounded by
-// `STREAM_HOLD_MAX`, so a declared wait is at most that long, and twice the bound is the writer's
+// A reader that is the blocker with `blocked >= hold_max` is **demoted** (`RING_HOLD_DECLARED_FACTOR`
+// times `hold_max`, 20 s, for the relay slot while its declared hold is fresh: the forwarder's own
+// wait is bounded by `STREAM_HOLD_MAX` (10 s), so a declared wait is at most that long and the
+// ring's writer must not demote the forwarder before it has demoted its slow sink: the writer's
 // absolute cap). So a reader that never moves is demoted after `hold_max`; one that moves a frame
 // now and then to look alive is demoted after a few moves (every move pays one `hold_max / 32`, not
 // the whole wait); one that keeps up, or reads in bursts between idle times, never accrues. The
@@ -58,12 +59,24 @@ pub const STREAM_FRAME_MAX: usize =
 
 /// Readers a ring serves at once (the `demoted` array of the stream header has one word each).
 pub const RING_MAX_READERS: u32 = 32;
-/// How long the writer waits for the reader that holds it before it demotes that reader (a third of
-/// the peer's 30 s `STREAM_STALL`, the forwarder's own `STREAM_HOLD_MAX`).
-pub const RING_HOLD_MAX: Duration = Duration::from_secs(10);
+/// How long the writer waits for the reader that holds it before it demotes that reader: **2 s**,
+/// below the receivers' silence bound (3 s, `ndn-heap`'s `UNVERIFIED_MAX`, channel.md §15.7). While
+/// the writer waits it writes no frame and **no checkpoint**, and a receiver that has frames no
+/// verified checkpoint has listed ends its session `Unverifiable` after 3 s, so a wait that long
+/// lets **one** stalled audience reader end every other reader's session and the forwarder's
+/// remote receivers' (10 s did: channel.md §13.12 item 83). The relation
+/// `RING_HOLD_MAX + 2 × RING_WATCHDOG < UNVERIFIED_MAX` (the writer looks at least every watchdog
+/// and books a blocked interval one survey late) is asserted at compile time in `ndn-ring-host`,
+/// the crate that sees both; [`RING_RELAY_HOLD_MAX`] under this one is asserted just below.
+pub const RING_HOLD_MAX: Duration = Duration::from_secs(2);
 /// The same for a **relay ring's** writer, whose own source lane waits at most [`RING_HOLD_MAX`] for
-/// this sink: one slow local app is demoted before the lane gives up on the whole sink.
-pub const RING_RELAY_HOLD_MAX: Duration = Duration::from_secs(5);
+/// this sink: one slow local app is demoted before the lane gives up on the whole sink, and before
+/// the receivers behind it end their sessions (half the ring's hold, so under the silence bound too).
+pub const RING_RELAY_HOLD_MAX: Duration = Duration::from_secs(1);
+const _: () = assert!(
+    RING_RELAY_HOLD_MAX.as_millis() < RING_HOLD_MAX.as_millis(),
+    "a relay ring's writer demotes a slow local reader before the ring it reads waits for the relay"
+);
 /// A demoted reader's first penalty (`STREAM_LOSSY_BASE`); it doubles per repeat.
 pub const RING_LOSSY_BASE: Duration = Duration::from_secs(60);
 /// The longest penalty, and how long a reader's record of penalties lasts after the last one ended.
@@ -71,9 +84,13 @@ pub const RING_LOSSY_MAX: Duration = Duration::from_secs(3600);
 /// How old a relay slot's declared hold may be and still not be a stall.
 pub const RING_HOLD_FRESH: Duration = Duration::from_secs(2);
 /// The relay slot's declared hold extends the demotion bound by this factor, never removes it:
-/// the forwarder's own wait for its sinks is bounded at its `STREAM_HOLD_MAX`, so a declared wait
-/// is at most that long and `RING_HOLD_DECLARED_FACTOR * hold_max` is the writer's absolute cap.
-pub const RING_HOLD_DECLARED_FACTOR: u32 = 2;
+/// the forwarder's own wait for its sinks is bounded at its `STREAM_HOLD_MAX` (10 s), after which
+/// it demotes the slow sink, so the ring's writer must not demote the forwarder first:
+/// `RING_HOLD_DECLARED_FACTOR * hold_max` (20 s, as when the hold was 10 s and the factor 2) is the
+/// writer's absolute cap for a relay slot that declares a wait. That wait is the forwarder's for a
+/// slow **sink** (a link's receiver), not an audience reader's: the audience reader's bound is
+/// [`RING_HOLD_MAX`] (channel.md §13.12 item 83 says what the longer one costs).
+pub const RING_HOLD_DECLARED_FACTOR: u32 = 10;
 /// A hold stamp this far in the future is still taken as written now (clock reads of two processes
 /// differ by a little); one further ahead is stale.
 const HOLD_STAMP_SLACK: Duration = Duration::from_millis(100);

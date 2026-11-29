@@ -99,7 +99,7 @@ pub use spsc::{
 /// Broadcast ring (sealed): one producer, N read-only consumers, each with its own cursor. Its
 /// **datagram lane** is lossy: a reader that lags by more than the lane's slots is lapped (DropOld)
 /// and never blocks the producer or its peers. Its **stream lane** is reliable: the producer is
-/// held by its slowest live reader, a reader that holds it for 10 s is demoted (60 s doubling to
+/// held by its slowest live reader, a reader that holds it for 2 s is demoted (60 s doubling to
 /// 1 h, told it lost frames) and the others flow. The SHM transport for fan-out live streams (e.g.
 /// NDF Spark) and for a channel's frames between processes of a host — kernel-RO data + per-consumer
 /// registry. Linux only, as is the ring carrier.

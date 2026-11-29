@@ -13,7 +13,7 @@
 //!   never paced. A **stream-class** frame goes on the ring's second lane, a *reliable* one: 32 slots
 //!   of 131,081 octets, a frame of at most [`STREAM_FRAME_MAX`], the writer held back by its slowest
 //!   live reader (`send_side` waits for room; `forward_side` is [`Full`](SideRefused::Full) when
-//!   there is none). A reader that does not read it for 10 s is demoted for 60 s, doubling to an
+//!   there is none). A reader that does not read it for 2 s is demoted for 60 s, doubling to an
 //!   hour, counted ([`RingStats::readers_demoted`]), and told it lost frames
 //!   ([`StreamItem::Gap`]); the others flow. The class bit of a frame (octet 1, `0x10`) must be its
 //!   lane's: a frame whose bit says the other lane is [`Malformed`](SideRefused::Malformed) at the
@@ -866,7 +866,7 @@ impl RingFace {
     /// (the frames of the stream lane this reader lost, and for how long it is demoted: what a
     /// receive pipeline turns into `Lagged`). The lane's frames come in the order of the writer's
     /// sequences; **taking the next one is the back pressure**: a reader that does not call this holds
-    /// the writer for 10 s and is then demoted. `Err(Closed)` once the writer has closed the lane (or
+    /// the writer for 2 s and is then demoted. `Err(Closed)` once the writer has closed the lane (or
     /// died) and every frame it published has been read. A frame that is not a stream-class channel
     /// frame is dropped and counted ([`RingStats::malformed`]).
     ///
@@ -1256,7 +1256,7 @@ impl Transport for RingFace {
 
     /// Publish one frame into the ring: a datagram-class frame into the lossy lane without waiting;
     /// a stream-class frame into the reliable lane, **waiting** for room while a reader that is not
-    /// demoted has the oldest 32 frames unread (at most the hold bound, 10 s, per reader: then that
+    /// demoted has the oldest 32 frames unread (at most the hold bound, 2 s, per reader: then that
     /// reader is demoted and the lane flows). See [`forward_side`](Self::forward_side) for the
     /// refusals.
     async fn send_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {

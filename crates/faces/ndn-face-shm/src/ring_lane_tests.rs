@@ -112,8 +112,9 @@ async fn every_reader_sees_every_stream_frame_in_order() {
 }
 
 /// The bound, on the clock the writer runs by (paused: the one reader does nothing, so nothing but the
-/// writer's own wait is on the runtime): a reader that reads nothing holds the writer 10 s, and then
-/// it is demoted and the writer never waits for it again.
+/// writer's own wait is on the runtime): a reader that reads nothing holds the writer 2 s (below the
+/// receivers' 3 s silence bound, asserted in `ndn-ring-host`), and then it is demoted and the writer
+/// never waits for it again.
 #[tokio::test(start_paused = true)]
 async fn a_stopped_reader_is_demoted_after_the_bound() {
     let w = Arc::new(BroadcastWriter::create(8, 64, 4).unwrap());
@@ -125,8 +126,8 @@ async fn a_stopped_reader_is_demoted_after_the_bound() {
     }
     let held = start.elapsed();
     assert!(
-        held >= secs(10) && held < secs(10) + Duration::from_millis(600),
-        "the writer was held {held:?} by a reader that read nothing: the bound is 10 s (the hold \
+        held >= secs(2) && held < secs(2) + Duration::from_millis(600),
+        "the writer was held {held:?} by a reader that read nothing: the bound is 2 s (the hold \
          clock plus at most one 250 ms look)"
     );
     assert_eq!(w.readers_demoted(), 1);
@@ -311,13 +312,13 @@ async fn the_relay_slots_declared_hold_is_not_a_stall_and_a_stale_hold_is() {
         let w = Arc::clone(&w);
         tokio::spawn(async move { w.send_stream(&frame(32, 16)).await })
     };
-    // 15 s of the writer's clock pass, past `hold_max` (10 s): a declared wait extends the bound to
-    // twice it, it does not remove the bound.
+    // 15 s of the writer's clock pass, past `hold_max` (2 s): a declared wait extends the bound to
+    // `RING_HOLD_DECLARED_FACTOR` times it (20 s), it does not remove the bound.
     tokio::time::sleep(secs(15)).await;
     assert_eq!(
         w.readers_demoted(),
         0,
-        "a relay that declared a fresh wait (its sinks are full) was demoted before twice the bound"
+        "a relay that declared a fresh wait (its sinks are full) was demoted before the declared bound"
     );
     assert!(!sender.is_finished());
 
@@ -357,10 +358,11 @@ async fn the_relay_slots_declared_hold_is_not_a_stall_and_a_stale_hold_is() {
 }
 
 /// The relay's fresh declaration is the writer's absolute cap, not a licence: a relay that keeps its
-/// hold fresh and never moves its cursor is demoted at twice the bound (here on the paused clock;
-/// the stamps are the machine's real time, which does not move, so the hold stays fresh throughout).
+/// hold fresh and never moves its cursor is demoted at `RING_HOLD_DECLARED_FACTOR` times the bound
+/// (20 s; here on the paused clock; the stamps are the machine's real time, which does not move, so
+/// the hold stays fresh throughout).
 #[tokio::test(start_paused = true)]
-async fn a_fresh_declared_hold_is_demoted_at_twice_the_bound() {
+async fn a_fresh_declared_hold_is_demoted_at_the_declared_cap() {
     let w = Arc::new(BroadcastWriter::create(8, 64, 4).unwrap());
     let relay = attach_as(&w, RingRole::Relay);
     for i in 0..32u32 {
@@ -372,13 +374,13 @@ async fn a_fresh_declared_hold_is_demoted_at_twice_the_bound() {
         tokio::spawn(async move { w.send_stream(&frame(32, 16)).await })
     };
     tokio::time::sleep(secs(19)).await;
-    assert_eq!(w.readers_demoted(), 0, "demoted before twice the bound");
+    assert_eq!(w.readers_demoted(), 0, "demoted before the declared cap");
     tokio::time::sleep(secs(2)).await;
     assert_eq!(
         w.readers_demoted(),
         1,
-        "a relay with a fresh declared hold and a cursor that never moves must be demoted at twice \
-         the bound (20 s), not wait for ever"
+        "a relay with a fresh declared hold and a cursor that never moves must be demoted at the \
+         declared cap (20 s), not wait for ever"
     );
     sender.await.unwrap().unwrap();
 }
@@ -438,10 +440,15 @@ async fn a_relay_hold_stamped_in_the_future_is_not_a_hold() {
 }
 
 /// An honest fresh hold (refreshed every 100 ms) with a cursor that never moves: not demoted at the
-/// plain bound (the declaration extends it), demoted at twice the bound.
+/// plain bound (the declaration extends it), demoted at the declared cap (`RING_HOLD_DECLARED_FACTOR`
+/// times the bound: 80 ms and 800 ms here).
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn a_relay_with_a_fresh_hold_and_no_progress_is_demoted_at_twice_the_bound_not_never() {
-    let w = Arc::new(BroadcastWriter::create_with(8, 64, 4, bound_400()).unwrap());
+async fn a_relay_with_a_fresh_hold_and_no_progress_is_demoted_at_the_declared_cap_not_never() {
+    let timing = RingTiming {
+        hold_max: Duration::from_millis(80),
+        ..bound_400()
+    };
+    let w = Arc::new(BroadcastWriter::create_with(8, 64, 4, timing).unwrap());
     let relay = Arc::new(attach_as(&w, RingRole::Relay));
     for i in 0..32u32 {
         w.try_send_stream(&frame(i, 16)).unwrap();
@@ -461,15 +468,15 @@ async fn a_relay_with_a_fresh_hold_and_no_progress_is_demoted_at_twice_the_bound
     assert_eq!(
         w.demoted_readers(),
         0,
-        "demoted at the plain bound (400 ms) although its fresh hold extends it to twice that"
+        "demoted at the plain bound (80 ms) although its fresh hold extends it to the declared cap"
     );
     tokio::time::sleep(Duration::from_millis(1_050)).await;
     stop.store(true, Ordering::Relaxed);
     assert_eq!(
         w.demoted_readers(),
         1,
-        "a relay that refreshes its hold but never moves its cursor must be demoted by twice the \
-         bound (800 ms), not held for ever"
+        "a relay that refreshes its hold but never moves its cursor must be demoted at the declared \
+         cap (800 ms), not held for ever"
     );
     sender.await.unwrap();
     refresher.join().unwrap();

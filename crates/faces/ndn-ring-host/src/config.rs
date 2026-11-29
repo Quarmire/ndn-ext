@@ -34,7 +34,9 @@ pub struct RingHostConfig {
     pub fd_limit: Option<u64>,
     /// The clocks the flow control of every ring's stream lane runs on (how long the writer waits
     /// for a reader that does not read before it demotes it, and for how long it stays demoted).
-    /// The defaults are the specification's (10 s, 60 s doubling to an hour); a test shortens them.
+    /// The defaults are the specification's (2 s, below the receivers' 3 s silence bound, and 60 s
+    /// doubling to an hour); a test shortens them. A hold above the silence bound would let one
+    /// reader that stops reading end the others' sessions (channel.md §13.12 item 83).
     #[cfg(target_os = "linux")]
     pub timing: ndn_face_shm::RingTiming,
 }

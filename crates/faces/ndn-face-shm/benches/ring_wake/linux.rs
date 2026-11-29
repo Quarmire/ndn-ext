@@ -691,8 +691,8 @@ fn stream_rows(
         }
     }
     println!(
-        "  S, a reader stopped: the writer waited {demotion_s:.2} s (target 10 s +- 0.5) {}",
-        mark((demotion_s - 10.0).abs() <= 0.5)
+        "  S, a reader stopped: the writer waited {demotion_s:.2} s (target 2 s +- 0.5) {}",
+        mark((demotion_s - 2.0).abs() <= 0.5)
     );
     if let Some(r4) = b2b.get(&(4, 0)) {
         println!(
