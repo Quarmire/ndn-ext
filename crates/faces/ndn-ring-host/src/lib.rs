@@ -75,19 +75,24 @@ pub use carrier::{DATAGRAM_FRAME_MAX, ENGINE_DRAIN, ROUTE_WAIT, RingCarrier, SIN
 #[cfg(target_os = "linux")]
 pub use linux::INGRESS_BASE;
 
-/// **The ring's hold is below the receivers' silence bound** (channel.md §14.9, §15.7, §13.12 item
-/// 83). While a ring's writer waits for a reader that has stopped reading it writes no frame and no
-/// checkpoint, and a receiver ends its session `Unverifiable` after `UNVERIFIED_MAX` (3 s) without a
-/// verified checkpoint, so the wait must end, by demoting that reader, first: the hold, plus two
-/// watchdog looks (the writer looks at least that often and books a blocked interval one survey
-/// late), is under the bound; so is a relay ring's. Not a timing test: a constant that grows past
-/// the bound stops the build, as `STREAM_HOLD_MAX` is held under `STREAM_STALL`.
+/// **The ring's hold is below the receivers' silence bound** (channel.md §14.9, §15.7, §13.12 items
+/// 83 and 86). While a ring's writer waits for a reader that has stopped reading it writes no frame
+/// and no checkpoint, and a receiver ends its session `Unverifiable` after `UNVERIFIED_MAX` (3 s)
+/// without a verified checkpoint, so the wait must end, by demoting that reader, first: the hold,
+/// plus two watchdog looks (the writer looks at least that often and books a blocked interval one
+/// survey late), plus one checkpoint period (the oldest frame no checkpoint has listed is up to a
+/// period older than the stall; the default one, a longer period is item 86's limit), is under
+/// the bound; so is a relay ring's. Not a timing test: a constant that grows past the bound stops
+/// the build, as `STREAM_HOLD_MAX` is held under `STREAM_STALL`.
 #[cfg(target_os = "linux")]
 const _: () = assert!(
-    ndn_face_shm::RING_HOLD_MAX.as_millis() + 2 * ndn_face_shm::RING_WATCHDOG.as_millis()
+    ndn_face_shm::RING_HOLD_MAX.as_millis()
+        + 2 * ndn_face_shm::RING_WATCHDOG.as_millis()
+        + ndn_heap::CHECKPOINT_DEFAULT.as_millis()
         < ndn_heap::UNVERIFIED_MAX.as_millis()
         && ndn_face_shm::RING_RELAY_HOLD_MAX.as_millis()
             + 2 * ndn_face_shm::RING_WATCHDOG.as_millis()
+            + ndn_heap::CHECKPOINT_DEFAULT.as_millis()
             < ndn_heap::UNVERIFIED_MAX.as_millis(),
     "a ring writer's hold on a reader must end before the receivers' silence bound: lower \
      RING_HOLD_MAX or RING_RELAY_HOLD_MAX (an audience reader that stops reading would end every \

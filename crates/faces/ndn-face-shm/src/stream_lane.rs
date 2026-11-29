@@ -69,9 +69,10 @@ pub const RING_MAX_READERS: u32 = 32;
 /// and books a blocked interval one survey late) is asserted at compile time in `ndn-ring-host`,
 /// the crate that sees both; [`RING_RELAY_HOLD_MAX`] under this one is asserted just below.
 pub const RING_HOLD_MAX: Duration = Duration::from_secs(2);
-/// The same for a **relay ring's** writer, whose own source lane waits at most [`RING_HOLD_MAX`] for
-/// this sink: one slow local app is demoted before the lane gives up on the whole sink, and before
-/// the receivers behind it end their sessions (half the ring's hold, so under the silence bound too).
+/// The same for a **relay ring's** writer, whose own source lane (the forwarder's side-table lane,
+/// which waits for a full sink at most `STREAM_HOLD_MAX`, 10 s) is waiting for this sink: one slow
+/// local app is demoted before the lane gives up on the whole sink, and before the receivers
+/// behind it end their sessions (half the ring's hold, so under the silence bound too).
 pub const RING_RELAY_HOLD_MAX: Duration = Duration::from_secs(1);
 const _: () = assert!(
     RING_RELAY_HOLD_MAX.as_millis() < RING_HOLD_MAX.as_millis(),
