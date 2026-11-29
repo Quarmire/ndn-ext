@@ -23,45 +23,43 @@ pub(crate) struct Words {
     pub keeps: u64,
 }
 
-/// What a receiver judged in is owed: one more attach, or one more `Keep` of the epoch it was owed in.
+/// What the receivers judged in are owed: one attach or one `Keep` (of one epoch) for each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Owed {
-    attaches: u64,
-    epoch: u64,
-    keeps: u64,
+    /// Receivers still to come.
+    left: u64,
+    /// The words as last looked at.
+    seen: Words,
 }
 
 impl Owed {
     /// A receiver was judged in with the words as `now` says.
     pub(crate) fn new(now: Words) -> Owed {
-        Owed {
-            attaches: now.attaches + 1,
-            epoch: now.epoch,
-            keeps: now.keeps + 1,
-        }
+        Owed { left: 1, seen: now }
     }
 
-    /// Another receiver was judged in before the gate opened for the first: one more is owed, not
-    /// two for each.
+    /// Another receiver was judged in before the gate opened: one more is owed on top of what is.
+    /// (The heap calls `receiver_added` once per welcome it queues, so `N` calls are `N`
+    /// welcomes, each of which a reader that attaches later would miss.)
     pub(crate) fn again(&mut self, now: Words) {
-        self.attaches = self.attaches.max(now.attaches + 1);
-        if now.epoch == self.epoch {
-            self.keeps = self.keeps.max(now.keeps + 1);
-        } else {
-            self.epoch = now.epoch;
-            self.keeps = now.keeps + 1;
-        }
+        self.met(now);
+        self.left += 1;
     }
 
-    /// Whether what was owed has come, as the words say now.
+    /// Whether what was owed has come, as the words say now. Each attach and each `Keep` since the
+    /// last look is one receiver come: an unrelated one supplies the count it is and no more.
     pub(crate) fn met(&mut self, now: Words) -> bool {
-        if now.epoch != self.epoch {
-            // A new forwarder, a new page: what was counted in the old one says nothing. Owe one
-            // more than the new page says now.
-            self.epoch = now.epoch;
-            self.keeps = now.keeps + 1;
-        }
-        now.attaches >= self.attaches || now.keeps >= self.keeps
+        let attached = now.attaches.saturating_sub(self.seen.attaches);
+        // A new forwarder, a new page: what was counted in the old one says nothing, and the
+        // new page is read from where it stands now.
+        let kept = if now.epoch == self.seen.epoch {
+            now.keeps.saturating_sub(self.seen.keeps)
+        } else {
+            0
+        };
+        self.left = self.left.saturating_sub(attached + kept);
+        self.seen = now;
+        self.left == 0
     }
 }
 
@@ -155,12 +153,34 @@ mod tests {
         assert!(gate.open(words(4, 1, 8)), "a keep came");
     }
 
+    /// F5: this test used to say `a_second_receiver_before_the_first_came_owes_one_not_two` and
+    /// asserted that one attach opened the gate for both, which wrote B's welcome before B was
+    /// there. A receiver judged in is a receiver owed.
     #[test]
-    fn a_second_receiver_before_the_first_came_owes_one_not_two() {
+    fn two_receivers_judged_in_together_owe_two() {
         let mut gate = Gate::default();
         gate.receiver_added(words(0, 1, 0));
         gate.receiver_added(words(0, 1, 0));
-        assert!(gate.open(words(1, 1, 0)));
+        assert!(
+            !gate.open(words(1, 1, 0)),
+            "one attach is one receiver of two"
+        );
+        assert!(gate.open(words(2, 1, 0)), "the second attach is the other");
+
+        let mut gate = Gate::default();
+        gate.receiver_added(words(5, 1, 7));
+        gate.receiver_added(words(5, 1, 7));
+        assert!(!gate.open(words(5, 1, 8)), "a keep is one receiver of two");
+        assert!(gate.open(words(6, 1, 8)), "a keep and an attach are two");
+
+        // A receiver judged in after some had come is owed on top of what is still owed.
+        let mut gate = Gate::default();
+        gate.receiver_added(words(0, 1, 0));
+        gate.receiver_added(words(0, 1, 0));
+        assert!(!gate.open(words(1, 1, 0)));
+        gate.receiver_added(words(1, 1, 0));
+        assert!(!gate.open(words(2, 1, 0)), "one of the three still owed");
+        assert!(gate.open(words(3, 1, 0)));
     }
 
     #[test]

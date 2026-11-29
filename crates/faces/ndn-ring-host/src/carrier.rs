@@ -248,13 +248,15 @@ impl RingCarrier {
         if gate.open(self.words(face)) {
             return true;
         }
-        // The receiver did not come. The readers that did are owed their frames, as the receivers
-        // of a link that has routes are; with none at all, the frame and the ones after it are
-        // dropped until an attach or a keep (no route, no send).
+        // The receiver did not come. The receivers that are in are owed their frames, as those of
+        // a link that has routes are: an audience reader on the ring, or a route that the relay
+        // slot's forwarder holds (`Keep`s within this epoch). Only with neither, the frame and the
+        // ones after it are dropped until an attach or a keep (no route, no send).
         let audience = face.readers().saturating_sub(usize::from(
             self.view.as_ref().is_some_and(RelayView::attached),
         ));
-        if audience > 0 {
+        let routed = self.view.as_ref().is_some_and(|view| view.keeps() > 0);
+        if audience > 0 || routed {
             gate.stop_waiting();
             true
         } else {

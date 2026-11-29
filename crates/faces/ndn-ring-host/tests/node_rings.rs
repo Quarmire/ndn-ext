@@ -369,7 +369,10 @@ impl Rig {
         };
 
         let host_s = options.bob_host.map(|engine| {
-            let mut cfg = RingHostConfig::default();
+            let mut cfg = RingHostConfig {
+                local_only: true,
+                ..RingHostConfig::default()
+            };
             if let Some(timing) = options.timing {
                 cfg.timing = timing;
             }
@@ -384,9 +387,15 @@ impl Rig {
                 .handle()
                 .attach_ring_host(Arc::clone(host) as Arc<_>);
         }
-        let host_r = options
-            .carol_host
-            .then(|| Arc::new(RingHost::new(RingHostConfig::default(), None)));
+        let host_r = options.carol_host.then(|| {
+            Arc::new(RingHost::new(
+                RingHostConfig {
+                    local_only: true,
+                    ..RingHostConfig::default()
+                },
+                None,
+            ))
+        });
         if let Some(host) = &host_r {
             carol
                 .node

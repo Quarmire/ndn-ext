@@ -35,6 +35,20 @@
 //! [`NotHere`](ndn_heap::RingRefused::NotHere), so a node on such a host that a Linux sender
 //! offers a ring to falls back to the route and becomes an ordinary route receiver.
 //!
+//! # Who carries a ring onward
+//!
+//! * **(a) An [`EngineBinding`]** (the engine that carries your links is in this process): built.
+//! * **(c) [`RingHostConfig::local_only`]**: the rings serve readers on this host and nothing else;
+//!   a host with neither refuses `offer_ring` (`Unavailable`, saying what to do), so the channel
+//!   stays on the node's fixed carrier instead of being stranded on a ring nobody reads.
+//! * **(b) A forwarder in another process** (`ndn-fwd`, told of each ring by the signed
+//!   `side/ring-attach` command from the holder): **not built**. The client side (a holder that
+//!   sends the command with the ring's relay secret) does not exist, and the heap never gives the
+//!   relay secret out; such a node is refused as above until it does.
+//!
+//! Also fail-closed: an offer near the process's `RLIMIT_NOFILE` is refused
+//! (`RingHostConfig::fd_limit` overrides the limit read from `/proc/self/limits`).
+//!
 //! # Sockets
 //!
 //! A ring's control socket lives in `$XDG_RUNTIME_DIR/ndn/ring/`, the directory `ndn-face-shm`

@@ -19,6 +19,7 @@ tokio = { workspace = true, features = ["rt", "time", "net", "sync"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 getrandom = { workspace = true }
+zeroize = "1"
 
 # The ring exists on Linux only (an eventfd no reader reads, memfd seals): elsewhere the crate
 # builds without it and its host refuses both calls.

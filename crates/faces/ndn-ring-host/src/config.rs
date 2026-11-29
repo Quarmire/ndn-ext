@@ -18,6 +18,20 @@ pub struct RingHostConfig {
     /// RingHostConfig::budget")`; a ring that closes gives its capacity back. The budget is the
     /// host's own, not the process's: two hosts in one process each have theirs.
     pub budget: u64,
+    /// Offer rings although no forwarder of this host reads them (no [`EngineBinding`]): topology
+    /// (c) of SHAPES-RING §5.2, for a node whose frames are read only by readers on this host.
+    /// `false` (the default) is fail-closed: a host with no binding **refuses** `offer_ring`
+    /// (`Unavailable`, saying what to do), so the channel stays on the node's fixed carrier and no
+    /// receiver that is not on the ring is stranded by a ring nobody carries onward. Topology (b)
+    /// (a holder whose forwarder is another process, `ndn-fwd`, told of the ring by the
+    /// `side/ring-attach` command) has **no client in this crate**: the host cannot give a
+    /// relay secret to another process, so such a node has no forwarder reading its rings.
+    pub local_only: bool,
+    /// The soft limit on open file descriptors to hold the host to, in place of the process's
+    /// `RLIMIT_NOFILE` (read from `/proc/self/limits`): an offer that would leave fewer than 64 of
+    /// them free after the ring's own is refused. `None`: the process's limit. A test sets it
+    /// (a process cannot lower its own limit in a test without `setrlimit`).
+    pub fd_limit: Option<u64>,
     /// The clocks the flow control of every ring's stream lane runs on (how long the writer waits
     /// for a reader that does not read before it demotes it, and for how long it stays demoted).
     /// The defaults are the specification's (10 s, 60 s doubling to an hour); a test shortens them.
@@ -29,6 +43,8 @@ impl Default for RingHostConfig {
     fn default() -> Self {
         Self {
             budget: DEFAULT_BUDGET,
+            local_only: false,
+            fd_limit: None,
             #[cfg(target_os = "linux")]
             timing: ndn_face_shm::RingTiming::default(),
         }

@@ -33,7 +33,13 @@ use ndn_transport::side_header::{UpOp, UpRecord};
 const SECRET_NAME: &str = "ring";
 
 fn host() -> Arc<RingHost> {
-    Arc::new(RingHost::new(RingHostConfig::default(), None))
+    Arc::new(RingHost::new(
+        RingHostConfig {
+            local_only: true,
+            ..RingHostConfig::default()
+        },
+        None,
+    ))
 }
 
 async fn offer(host: &RingHost, tag: &str) -> (Name, u64, RingOffered) {
@@ -321,6 +327,12 @@ fn an_unusable_xdg_runtime_dir_is_unavailable_and_says_what_to_do() {
                     String::from_utf8_lossy(&out.stderr)
                 )
             });
+            if line == "ATTACH=" {
+                // The sender may be on another host, and then the route works: an attach with no
+                // usable ring directory is "not here", never a refusal that ends the session.
+                assert!(seen.ends_with("Some(NotHere)"), "{what}: {seen}");
+                continue;
+            }
             assert!(
                 seen.contains("Unavailable(") && seen.contains("XDG_RUNTIME_DIR"),
                 "{what}: {seen}"
@@ -398,6 +410,7 @@ async fn the_hosts_ring_budget_refuses_a_ring_past_a_gigabyte() {
     let small = RingHost::new(
         RingHostConfig {
             budget: 10_000_000,
+            local_only: true,
             ..RingHostConfig::default()
         },
         None,
@@ -907,6 +920,7 @@ async fn a_reader_that_does_not_read_is_demoted_and_told_it_was_and_the_writer_g
     };
     let host = RingHost::new(
         RingHostConfig {
+            local_only: true,
             timing,
             ..RingHostConfig::default()
         },
@@ -980,6 +994,7 @@ async fn the_rings_watchdog_demotes_a_holder_the_writer_is_not_waiting_on() {
     };
     let host = RingHost::new(
         RingHostConfig {
+            local_only: true,
             timing,
             ..RingHostConfig::default()
         },
@@ -1026,4 +1041,199 @@ async fn a_datagram_lap_is_told_as_a_gap_before_the_next_frame() {
         matches!(next(&*slow.reader, false, 5).await, RingItem::Frame(_)),
         "then the lane goes on"
     );
+}
+
+// ---- security review fixes (F3, F5, F7, F8, F10) ----
+
+/// F3: a ring whose receivers are routed (the relay has `Keep`s) and that has no reader on the
+/// ring: an owed receiver that never comes costs the wait of one second, then the frame is
+/// written (the routed receivers need it) and nothing is dropped, as the link's gate does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_receiver_that_never_comes_does_not_cost_the_routed_receivers_their_frames() {
+    let w = Wired::new("routed", 9_000).await;
+    let view = w.host.ring(&w.name).unwrap().relay_view().unwrap();
+    w.keep();
+    eventually("a routed receiver kept its route", 5, || view.keeps() >= 1).await;
+    let carrier = &w.offered.carrier;
+    carrier.receiver_added(w.id); // an asker that will never attach nor keep
+    let start = Instant::now();
+    carrier.send_stream(stream(w.id, 80, 5)).await.unwrap();
+    let waited = start.elapsed();
+    assert!(
+        (Duration::from_millis(900)..Duration::from_millis(1_800)).contains(&waited),
+        "the gate waited ROUTE_WAIT for the new receiver: {waited:?}"
+    );
+    let ring = w.host.ring(&w.name).unwrap();
+    assert_eq!(ring.unrouted(), 0, "the frame was written, not dropped");
+    eventually("the routed receiver was given the frame", 5, || {
+        w.sink.1.got.lock().unwrap().iter().any(|f| tag(f) == 5)
+    })
+    .await;
+    // And the next frames are not held up behind the receiver that did not come.
+    let start = Instant::now();
+    carrier.send_stream(stream(w.id, 80, 6)).await.unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(ring.unrouted(), 0);
+}
+
+/// F5: two receivers judged in together, A attaches: B's welcome must not be written before B
+/// is there (it starts at its registration point and would miss it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_receivers_judged_in_together_each_get_their_welcome() {
+    let host = host();
+    let (name, id, offered) = offer(&host, "joiners").await;
+    let carrier = Arc::clone(&offered.carrier);
+    carrier.receiver_added(id);
+    carrier.receiver_added(id);
+    let (hello, binds) = (stream(id, 80, 1), stream(id, 80, 2));
+    let sent = {
+        let (carrier, hello, binds) = (Arc::clone(&carrier), hello.clone(), binds.clone());
+        tokio::spawn(async move {
+            carrier.send_stream(hello).await.unwrap();
+            carrier.send_stream(binds).await.unwrap();
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let a = host
+        .attach_ring(&name, offered.secret)
+        .await
+        .unwrap()
+        .reader;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        stats_of(&host, &name).stream_published,
+        0,
+        "one attach is one receiver of the two owed: the welcomes are not written yet"
+    );
+    let b = host
+        .attach_ring(&name, offered.secret)
+        .await
+        .unwrap()
+        .reader;
+    tokio::time::timeout(Duration::from_secs(3), sent)
+        .await
+        .unwrap()
+        .unwrap();
+    for reader in [&a, &b] {
+        assert_eq!(
+            next(&**reader, true, 5).await,
+            RingItem::Frame(hello.clone())
+        );
+        assert_eq!(
+            next(&**reader, true, 5).await,
+            RingItem::Frame(binds.clone())
+        );
+    }
+}
+
+/// F5: a `Keep` is one receiver, however many owed: it opens the gate for the count it supplies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unrelated_keep_opens_the_gate_only_for_the_count_it_supplies() {
+    let w = Wired::new("count", 9_000).await;
+    let carrier = Arc::clone(&w.offered.carrier);
+    carrier.receiver_added(w.id);
+    carrier.receiver_added(w.id);
+    let sent = {
+        let carrier = Arc::clone(&carrier);
+        let frame = stream(w.id, 80, 3);
+        tokio::spawn(async move { carrier.send_stream(frame).await })
+    };
+    w.keep();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !sent.is_finished(),
+        "one keep for two owed receivers does not open the gate"
+    );
+    w.keep();
+    tokio::time::timeout(Duration::from_millis(700), sent)
+        .await
+        .expect("the second keep opened it")
+        .unwrap()
+        .unwrap();
+    assert_eq!(w.host.ring(&w.name).unwrap().unrouted(), 0);
+}
+
+/// F7: no forwarder reads the rings of a host with no binding: the host refuses to offer unless
+/// it is told it is local-only, so the channel stays on the fixed carrier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_with_no_forwarder_offers_no_ring_unless_it_is_local_only() {
+    let strict = RingHost::new(RingHostConfig::default(), None);
+    let (name, id) = ring_name("strict");
+    let refused = strict.offer_ring(&name, id, 9_000).await.err();
+    let Some(RingRefused::Unavailable(why)) = &refused else {
+        panic!("a host that no forwarder serves refuses: {refused:?}");
+    };
+    assert!(
+        why.contains("no forwarder reads this host's rings")
+            && why.contains("EngineBinding")
+            && why.contains("RingHostConfig::local_only"),
+        "{why}"
+    );
+    assert_eq!(refused.unwrap().next(), ndn_heap::NextStep::FixLocal);
+    assert_eq!(strict.budget_used(), 0);
+    assert!(!served_here(&name).unwrap(), "and serves nothing");
+
+    let local = host(); // local_only: topology (c), as before
+    let (name, id) = ring_name("local");
+    local
+        .offer_ring(&name, id, 9_000)
+        .await
+        .expect("a local-only host offers");
+}
+
+/// F10: a host near the process's file descriptor limit offers no ring.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offer_near_the_file_descriptor_limit_is_refused() {
+    let tight = RingHost::new(
+        RingHostConfig {
+            local_only: true,
+            fd_limit: Some(10),
+            ..RingHostConfig::default()
+        },
+        None,
+    );
+    let (name, id) = ring_name("fds");
+    let refused = tight.offer_ring(&name, id, 9_000).await.err();
+    let Some(RingRefused::Unavailable(why)) = &refused else {
+        panic!("near the limit the host refuses: {refused:?}");
+    };
+    assert!(
+        why.contains("the process is near its file descriptor limit (")
+            && why.contains(" of 10)")
+            && why.contains("close channels or raise RLIMIT_NOFILE"),
+        "{why}"
+    );
+    assert_eq!(tight.budget_used(), 0);
+    assert!(!served_here(&name).unwrap());
+
+    let roomy = RingHost::new(
+        RingHostConfig {
+            local_only: true,
+            fd_limit: Some(1_000_000),
+            ..RingHostConfig::default()
+        },
+        None,
+    );
+    let (name, id) = ring_name("fds-roomy");
+    roomy
+        .offer_ring(&name, id, 9_000)
+        .await
+        .expect("room for a ring");
+}
+
+/// F8: the owner's words go to the user verbatim, whatever is in them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owners_words_with_control_characters_reach_the_user_verbatim() {
+    let host = host();
+    let (name, _) = ring_name("words");
+    let secret = [0x43; 32];
+    let words = "no slot \u{1b}[31mfor you\u{7}\nrun it as the owner".to_owned();
+    let owner = stand_in_owner(&name, secret, words.clone());
+    let refused = host.attach_ring(&name, secret).await.err();
+    owner.join().unwrap();
+    assert_eq!(refused, Some(RingRefused::Declined(words)));
 }
