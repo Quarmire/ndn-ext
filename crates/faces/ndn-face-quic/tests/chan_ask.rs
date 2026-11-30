@@ -140,6 +140,7 @@ async fn the_answer_reaches_only_the_asker() {
                 )))
             }
         })
+        .await
         .expect("a writer serves");
 
     // The second receiver holds a session of the server's `Ask` channel, so it is a sink of the
@@ -317,6 +318,7 @@ async fn two_askers_behind_one_relay_each_get_only_their_own_answer() {
         .serve(name("/world"), |q: Query| async move {
             Reply::Answer(Bytes::from(format!("for {}", q.asker.device)))
         })
+        .await
         .expect("a writer serves");
     let (carol, dave) = (&mesh.receivers[0], &mesh.receivers[1]);
     let (c, d) = tokio::join!(
