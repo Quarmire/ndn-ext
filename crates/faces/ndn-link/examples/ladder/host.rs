@@ -684,24 +684,33 @@ impl Host {
         }
     }
 
-    /// Every value put in `space`: what is held first, then each change as it comes.
+    /// Every value put in `space`: what is held first, then each change as it comes (`Heap::get`
+    /// of the whole space, kept values only; a reader that falls behind is given the current
+    /// values again by the stream itself).
     pub async fn watch(&self, space: &Name) -> impl Stream<Item = Bytes> + Send + use<> {
         let heap = self
             .node
             .space(space)
             .unwrap_or_else(|| panic!("{} has not opened {space}", self.ns));
-        let changes = heap.watch(&ndn_heap::Frontier::new()).await.unwrap();
-        futures::stream::unfold((changes, heap), |(mut changes, heap)| async move {
+        let items = heap
+            .get(
+                ndn_heap::Select::Prefix(Name::root()),
+                ndn_heap::GetOptions {
+                    live: ndn_heap::Live::Off,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        futures::stream::unfold(items, |mut items| async move {
             loop {
-                match changes.next().await? {
-                    Ok(ndn_heap::Change::Put(item)) if item.bytes.len() >= 24 => {
-                        return Some((item.bytes, (changes, heap)));
+                // A notice, or an item of another kind, is skipped.
+                if let Ok(got) = items.next().await? {
+                    match got.kind {
+                        ndn_heap::Kind::Kept(kept) if !kept.removed && got.bytes.len() >= 24 => {
+                            return Some((got.bytes, items));
+                        }
+                        _ => {}
                     }
-                    // Too many changes were left unread: list again from the start.
-                    Ok(ndn_heap::Change::Lagged { .. }) => {
-                        changes = heap.watch(&ndn_heap::Frontier::new()).await.ok()?
-                    }
-                    _ => {}
                 }
             }
         })

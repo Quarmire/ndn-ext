@@ -18,7 +18,7 @@
 //! 5. The data layer's put on A -> B's `watch` yields, A and B two processes of this binary, each a
 //!    person with a device on a forwarder of its own and a **fjall store on disk**, linked by
 //!    `ndn-link`: A shares a space and offers it, B joins by the short code. The layer is `ndn_heap::Node` with
-//!    `ndn_invite::Invites` (put = `Heap::put`, watch = `Heap::watch` yielding `Change::Put`). The clean runs have no
+//!    `ndn_invite::Invites` (put = `Heap::put`, watch = `Heap::get` of the whole space yielding `Kind::Kept`). The clean runs have no
 //!    recorder; the traced runs (`LADDER_TL`) install one in both children (the `ndn_heap::timeline` events of
 //!    `ndn-heap`'s `sync.rs`) and give the
 //!    1 KiB timeline, B's fetches, the flush (fsync) of the commit rounds and
