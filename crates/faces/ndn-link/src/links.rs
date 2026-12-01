@@ -137,6 +137,9 @@ pub struct Links {
     /// What strangers' introduction links may carry
     /// ([`Links::set_introductions`]); `None`: this device takes none.
     pub(crate) introductions: Mutex<Option<Arc<dyn crate::introduce::Introductions>>>,
+    /// The pairing codes this device's CAs have open ([`Links::set_pairing_codes`]): while
+    /// one is, a stranger's introduction link is taken too; `None`: it makes no codes.
+    pub(crate) pairing_codes: Mutex<Option<Arc<dyn crate::introduce::PairingCodes>>>,
     /// The space groups the host says this device follows
     /// ([`Links::set_followed_groups`]): what a relay this device uses is
     /// told in the hello. Sorted, distinct, each a valid group, at most
@@ -213,6 +216,7 @@ impl Links {
             members: Mutex::new(HashMap::new()),
             present: Mutex::new(HashMap::new()),
             introductions: Mutex::new(None),
+            pairing_codes: Mutex::new(None),
             followed_groups: Mutex::new(Vec::new()),
             introduced: Mutex::new(HashMap::new()),
             first_contacts: Mutex::new(HashSet::new()),

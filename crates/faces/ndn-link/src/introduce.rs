@@ -112,6 +112,71 @@ pub trait Introductions: Send + Sync {
     }
 }
 
+/// The pairing codes a device running its namespace's CA has open (ndn-rs pairing.md §5): the
+/// other condition, beside an open offer, under which it takes a stranger's first contact
+/// (§8.6). The host gives it to [`Links::set_pairing_codes`]; for a host running
+/// `ndn_namespace::ca_host` it is the CA's `Pairing`.
+pub trait PairingCodes: Send + Sync {
+    /// The prefixes `<ns>/CA/32=hint` of the CAs with a code open now; empty when none is.
+    fn open_hints(&self) -> Vec<Name>;
+}
+
+#[cfg(feature = "engine")]
+impl PairingCodes for ndn_namespace::pair::ca::Pairing {
+    fn open_hints(&self) -> Vec<Name> {
+        self.open_hint_prefix().into_iter().collect()
+    }
+}
+
+/// The introduction surface open while an offer **or** a pairing code is: it carries what the
+/// offers carry and, while a code is open, its record's names, nothing more (§8.6).
+struct OffersOrCodes {
+    offers: Option<Arc<dyn Introductions>>,
+    codes: Arc<dyn PairingCodes>,
+}
+
+impl OffersOrCodes {
+    fn code_carries(&self, name: &Name) -> bool {
+        self.codes
+            .open_hints()
+            .iter()
+            .any(|hint| name.has_prefix(hint))
+    }
+}
+
+impl Introductions for OffersOrCodes {
+    fn open(&self) -> bool {
+        self.offers.as_ref().is_some_and(|o| o.open()) || !self.codes.open_hints().is_empty()
+    }
+
+    fn carries(&self, name: &Name) -> bool {
+        self.offers.as_ref().is_some_and(|o| o.carries(name)) || self.code_carries(name)
+    }
+
+    fn grant_carries(&self, folder: &Name, name: &Name) -> bool {
+        self.offers
+            .as_ref()
+            .is_some_and(|o| o.grant_carries(folder, name))
+    }
+
+    fn departure_carries(&self, record: &Name, name: &Name) -> bool {
+        self.offers
+            .as_ref()
+            .is_some_and(|o| o.departure_carries(record, name))
+    }
+
+    fn writer_namespaces(&self, folder: &Name) -> Vec<Name> {
+        self.offers
+            .as_ref()
+            .map(|o| o.writer_namespaces(folder))
+            .unwrap_or_default()
+    }
+
+    fn sync_group(&self, folder: &Name) -> Option<Name> {
+        self.offers.as_ref().and_then(|o| o.sync_group(folder))
+    }
+}
+
 /// What the introduction links of [`Enrollment::Introduction`] carry.
 #[derive(Clone)]
 pub(crate) struct Surface(pub(crate) Arc<dyn Introductions>);
@@ -140,6 +205,26 @@ impl Links {
     /// the device that makes offers.
     pub fn set_introductions(&self, surface: Arc<dyn Introductions>) {
         *self.introductions.lock() = Some(surface);
+    }
+
+    /// This device runs its namespace's CA and makes pairing codes: while one is open
+    /// ([`PairingCodes::open_hints`]) it takes introduction links from devices it does not know,
+    /// as while an offer is open, carrying the code's record (`<ns>/CA/32=hint/…`) besides what
+    /// open offers carry. Call it once, on the device that makes codes.
+    pub fn set_pairing_codes(&self, codes: Arc<dyn PairingCodes>) {
+        *self.pairing_codes.lock() = Some(codes);
+    }
+
+    /// What an introduction link a stranger dials in on carries now: the offers' surface, made
+    /// the union with the pairing codes' records when the host gives codes; `None` while
+    /// neither an offer nor a code is open.
+    pub(crate) fn introduction_surface(&self) -> Option<Arc<dyn Introductions>> {
+        let offers = self.introductions.lock().clone();
+        let surface: Arc<dyn Introductions> = match self.pairing_codes.lock().clone() {
+            Some(codes) => Arc::new(OffersOrCodes { offers, codes }),
+            None => offers?,
+        };
+        surface.open().then_some(surface)
     }
 
     /// The fingerprint of the key this device links with now: what a link
@@ -177,10 +262,7 @@ impl Links {
         {
             return None;
         }
-        let surface = self.introductions.lock().clone()?;
-        if !surface.open() {
-            return None;
-        }
+        let surface = self.introduction_surface()?;
         Some(Admitted {
             fingerprint,
             identities: Vec::new(),
@@ -937,5 +1019,75 @@ mod tests {
             .expect_err("offline");
         assert_eq!(failed.code, code::OFFLINE, "{failed:?}");
         assert!(joiner.links.report().links.is_empty());
+    }
+
+    /// A CA device's open pairing codes: the record prefixes it names.
+    struct Codes(Mutex<Vec<Name>>);
+
+    impl PairingCodes for Codes {
+        fn open_hints(&self) -> Vec<Name> {
+            self.0.lock().clone()
+        }
+    }
+
+    /// A code made on one network (pairing.md §5): with no offer open but a pairing code open,
+    /// the CA device takes a stranger's first contact on an introduction link that carries the
+    /// code's record under `<ns>/CA/32=hint` and no NDNCERT name; once no code is open a
+    /// stranger is refused as any other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_lan_code_via_intro_surface_union() {
+        let cancel = CancellationToken::new();
+        let laptop = party(11, true, false, &cancel);
+        let codes = Arc::new(Codes(Mutex::new(vec![n("/home/CA/32=hint")])));
+        laptop
+            .links
+            .set_pairing_codes(Arc::clone(&codes) as Arc<dyn PairingCodes>);
+        let surface = laptop
+            .links
+            .introduction_surface()
+            .expect("a code is open: the surface is open");
+        assert!(
+            surface.carries(&n("/home/CA/32=hint/t")),
+            "the code's record"
+        );
+        for refused in [
+            "/home/CA/NEW",
+            "/home/CA/INFO",
+            "/home/CA/32=intro/x",
+            "/intro/offer",
+        ] {
+            assert!(!surface.carries(&n(refused)), "{refused} is not carried");
+        }
+
+        let phone = party(12, false, false, &cancel);
+        let ca = n("/home/CA");
+        let routes: Vec<Name> = vec![n("/home/CA/32=intro"), n("/home/CA/32=hint")];
+        let proved = phone
+            .links
+            .dial_first(
+                ca.clone(),
+                laptop.addr.unwrap(),
+                Duration::from_secs(10),
+                routes.clone(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("the CA device takes the first contact: {e:?}"));
+        assert_eq!(proved, laptop.key);
+        phone.links.undial_by_key(proved, "done");
+        until("the first contact is gone", || {
+            phone.links.report().links.is_empty()
+        })
+        .await;
+
+        // The code is used: no offer and no code open, a stranger is refused.
+        codes.0.lock().clear();
+        assert!(laptop.links.introduction_surface().is_none());
+        let other = party(13, false, false, &cancel);
+        other
+            .links
+            .dial_first(ca, laptop.addr.unwrap(), Duration::from_secs(10), routes)
+            .await
+            .expect_err("no code is open: a stranger is refused");
+        assert!(other.links.report().links.is_empty());
     }
 }

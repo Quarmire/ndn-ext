@@ -1311,7 +1311,8 @@ impl Judge<'_> {
                         narrowing: None,
                         explain: format!(
                             "the introduction link of key {} carries only the Interests of the \
-                             introduction an open offer needs (the offer's record and the ask) \
+                             introduction an open offer needs (the offer's record and the ask), \
+                             or the record of an open pairing code, \
                              and their answers; it links fully once this device holds the \
                              namespace of the device it reaches",
                             admitted.fingerprint
