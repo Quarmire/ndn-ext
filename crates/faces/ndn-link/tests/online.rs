@@ -716,7 +716,7 @@ async fn dials_of_one_device_at_once_leave_one_link_and_not_none() {
         let dial = || {
             bob.links.dial_by_key(
                 ann.key,
-                ann.name.clone(),
+                Some(ann.name.clone()),
                 vec![ann.addr],
                 Duration::from_secs(10),
                 Vec::new(),

@@ -366,27 +366,32 @@ impl Links {
     /// introduction, its introduction prefixes — and not `device`'s names,
     /// so a code naming a device of a namespace this device already
     /// holds does not steer that namespace's Interests to whoever holds the
-    /// key.
+    /// key. `None`: nothing names the device, only its key (a pairing
+    /// record's CA device, dialled holding the namespace already, so it is
+    /// identified on this link by the certificates it shows).
     pub async fn dial_by_key(
         self: &Arc<Self>,
         key: KeyFingerprint,
-        device: Name,
+        device: Option<Name>,
         addrs: Vec<SocketAddr>,
         within: Duration,
         routes: Vec<Name>,
     ) -> Result<(), LinkDetail> {
+        let label = device
+            .as_ref()
+            .map_or_else(|| format!("the device of key {key}"), Name::to_string);
         let mut addrs = addrs;
         addrs.truncate(CANDIDATES_MAX);
         if addrs.is_empty() {
             return Err(LinkDetail::new(
                 code::DIAL_FAILED,
-                format!("no address to dial {device} at: the hint names none this device can use"),
+                format!("no address to dial {label} at: the hint names none this device can use"),
             ));
         }
         if self.my_fingerprint() == Some(key) {
             return Err(LinkDetail::new(
                 code::DIAL_FAILED,
-                format!("the key of {device} is this device's own: it dials itself by no hint"),
+                format!("the key of {label} is this device's own: it dials itself by no hint"),
             ));
         }
         // Already linked to that key (an earlier dial, or the device dialled
@@ -395,9 +400,9 @@ impl Links {
             return Ok(());
         }
         let id = self.peers.add(PeerSpec {
-            label: device.to_string(),
+            label,
             key: Some(key),
-            device: Some(device.clone()),
+            device,
             persistent: false,
             direct: false,
             unidentified_routes: Some(routes),

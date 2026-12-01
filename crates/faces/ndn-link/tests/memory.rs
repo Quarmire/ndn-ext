@@ -1066,7 +1066,7 @@ async fn forget_removes_the_record_and_ends_the_redial() {
     bob.links
         .dial_by_key(
             ann.key,
-            n(ANN),
+            Some(n(ANN)),
             vec![ann.addr.unwrap()],
             Duration::from_secs(10),
             Vec::new(),
@@ -1217,7 +1217,7 @@ async fn a_peer_with_no_address_waits_and_learns_one_when_the_peer_dials_in() {
     bob.links
         .dial_by_key(
             ann.key,
-            n(ANN),
+            Some(n(ANN)),
             vec![ann.addr.unwrap()],
             Duration::from_secs(10),
             Vec::new(),

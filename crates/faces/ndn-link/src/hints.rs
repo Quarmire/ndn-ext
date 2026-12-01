@@ -357,7 +357,7 @@ impl LinkHints {
             links
                 .dial_by_key(
                     KeyFingerprint(hint.key),
-                    inviter.clone(),
+                    Some(inviter.clone()),
                     addrs,
                     within,
                     introduction_prefixes(inviter).into(),

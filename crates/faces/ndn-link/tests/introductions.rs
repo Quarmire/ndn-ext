@@ -901,7 +901,7 @@ async fn a_hint_address_answered_by_another_key_is_no_link_and_the_next_candidat
         .links
         .dial_by_key(
             laptop.key,
-            n("/alice/member/laptop"),
+            Some(n("/alice/member/laptop")),
             vec![impostor.addr.unwrap(), dead, laptop.addr.unwrap()],
             Duration::from_secs(10),
             introduction_prefixes(&n("/alice/member/laptop")).into(),
@@ -940,7 +940,7 @@ async fn substituted_addresses_make_the_dial_fail_and_nothing_else() {
         .links
         .dial_by_key(
             laptop.key,
-            n("/alice/member/laptop"),
+            Some(n("/alice/member/laptop")),
             vec![impostor.addr.unwrap(), dead],
             Duration::from_secs(3),
             introduction_prefixes(&n("/alice/member/laptop")).into(),
@@ -1074,7 +1074,7 @@ async fn a_link_dialled_by_key_routes_only_what_it_was_dialled_for_and_is_taken_
         .links
         .dial_by_key(
             laptop.key,
-            device.clone(),
+            Some(device.clone()),
             vec![laptop.addr.unwrap()],
             Duration::from_secs(10),
             introduction_prefixes(&device).into(),
@@ -1376,7 +1376,7 @@ async fn an_introduction_link_is_taken_only_while_an_offer_is_open_and_carries_o
     let dial = || {
         phone.links.dial_by_key(
             laptop.key,
-            device.clone(),
+            Some(device.clone()),
             vec![laptop.addr.unwrap()],
             Duration::from_secs(5),
             introduction_prefixes(&device).into(),
@@ -2432,7 +2432,7 @@ async fn a_first_contact_sends_the_party_at_the_address_no_certificate_and_no_me
         .links
         .dial_by_key(
             parts.fingerprint,
-            device.clone(),
+            Some(device.clone()),
             vec![parts.addr.unwrap()],
             Duration::from_secs(10),
             introduction_prefixes(&device).into(),

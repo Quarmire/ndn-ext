@@ -1055,7 +1055,7 @@ pub async fn dials(from: &Embedded, ann: &Embedded) -> Result<(), LinkDetail> {
     from.links
         .dial_by_key(
             ann.key,
-            n(ANN),
+            Some(n(ANN)),
             vec![ann.addr.expect("ann listens")],
             Duration::from_secs(10),
             Vec::new(),

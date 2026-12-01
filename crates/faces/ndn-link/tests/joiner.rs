@@ -763,7 +763,7 @@ async fn an_introduction_link_gets_none_and_the_full_link_made_again_gets_them()
     links
         .dial_by_key(
             inviter,
-            n("/a/node/relay"),
+            Some(n("/a/node/relay")),
             vec![ann_addr.unwrap().parse().unwrap()],
             T,
             Vec::new(),

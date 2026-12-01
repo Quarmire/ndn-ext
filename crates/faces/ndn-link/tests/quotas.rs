@@ -355,7 +355,7 @@ async fn an_introduction_link_keeps_its_tight_quota() {
     bob.links
         .dial_by_key(
             ann.key,
-            device.clone(),
+            Some(device.clone()),
             vec![ann.addr.expect("ann listens")],
             Duration::from_secs(10),
             introduction_prefixes(&device).into(),

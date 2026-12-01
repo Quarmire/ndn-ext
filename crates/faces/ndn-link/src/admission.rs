@@ -312,13 +312,20 @@ impl Judge<'_> {
 
     /// The namespaces this relay admits enrollment links for: held ones
     /// whose link policy allows them and whose trust context names a CA
-    /// endpoint, where this device holds a certificate of a role the policy
-    /// lets relay. `Err`: why none, for the refusal
+    /// endpoint, where this device runs the namespace's CA (the enrollment
+    /// ends here: nothing is relayed) or holds a certificate of a role the
+    /// policy lets relay. `Err`: why none, for the refusal
     /// ([`NO_ENROLLMENT_LINK`](code::NO_ENROLLMENT_LINK), one cause per
     /// namespace).
     fn enrollment_namespaces(&self) -> Result<Vec<Name>, LinkDetail> {
         let mut namespaces = Vec::new();
         let mut why_not = Vec::new();
+        let runs_ca: Vec<Name> = self
+            .trust
+            .own_ca_keys()
+            .into_iter()
+            .map(|m| m.namespace)
+            .collect();
         for ctx in self.keyring().contexts() {
             let ns = ctx.namespace();
             if ns.is_empty() {
@@ -343,6 +350,10 @@ impl Judge<'_> {
                     )
                     .with("namespace", ns),
                 );
+                continue;
+            }
+            if runs_ca.contains(ns) {
+                namespaces.push(ns.clone());
                 continue;
             }
             match self.own_role_in(ns) {
@@ -2266,7 +2277,7 @@ mod tests {
 
     /// What a judge judges over.
     struct World {
-        trust: Bare,
+        trust: Box<dyn LinkTrust>,
         peers: Peers,
         serve: ServePolicy,
         quotas: QuotaState,
@@ -2278,9 +2289,9 @@ mod tests {
     }
 
     impl World {
-        fn new(trust: Bare, peers: Vec<PeerSpec>, serve: ServePolicy) -> Self {
+        fn new(trust: impl LinkTrust, peers: Vec<PeerSpec>, serve: ServePolicy) -> Self {
             Self {
-                trust,
+                trust: Box::new(trust),
                 peers: Peers::new(peers),
                 serve,
                 quotas: QuotaState::default(),
@@ -2294,7 +2305,7 @@ mod tests {
 
         fn judge(&self) -> Judge<'_> {
             Judge {
-                trust: &self.trust,
+                trust: self.trust.as_ref(),
                 relinked: &self.relinked,
                 peers: &self.peers,
                 serve: &self.serve,
@@ -3773,6 +3784,89 @@ mod tests {
             "{:?}",
             refusal.detail
         );
+    }
+
+    /// [`Bare`], running the CA of each namespace in `.1` ([`LinkTrust::own_ca_keys`]).
+    struct RunsCa(Bare, Vec<OwnMembership>);
+
+    impl LinkTrust for RunsCa {
+        fn keyring(&self) -> &Arc<Keyring> {
+            self.0.keyring()
+        }
+        fn own_chain(&self) -> Vec<Bytes> {
+            self.0.own_chain()
+        }
+        fn own_ca_keys(&self) -> Vec<OwnMembership> {
+            self.1.clone()
+        }
+        fn known_certificate(&self, name: &Name) -> Option<Certificate> {
+            self.0.known_certificate(name)
+        }
+        fn known_certificate_of_key(&self, fingerprint: &KeyFingerprint) -> Option<Certificate> {
+            self.0.known_certificate_of_key(fingerprint)
+        }
+    }
+
+    /// The device running a namespace's CA admits a stranger's enrollment link for that
+    /// namespace whatever its own role: the enrollment ends at its CA, nothing is relayed
+    /// (pairing.md §6.1 step 7, a pairing code made on one network). An admin device that runs
+    /// no CA is no relay of the namespace (the default policy lets node devices relay).
+    #[tokio::test]
+    async fn the_ca_device_admits_an_enrollment_link_for_its_namespace() {
+        let a = namespace("/a", 10).await;
+        let keyring = Arc::new(Keyring::new());
+        keyring.adopt(Arc::new(a.context())).unwrap();
+        let (_, chain) = a.device("admin", "laptop", 20).await;
+        let admin = World::new(
+            Bare(Arc::clone(&keyring), None, chain.clone()),
+            Vec::new(),
+            ServePolicy::Own,
+        );
+        let refusal = decide_identified(
+            &admin.judge(),
+            THEIRS,
+            Err(Unidentified::NoCertificate),
+            None,
+            None,
+        )
+        .err()
+        .unwrap();
+        let no_enrollment = refusal
+            .detail
+            .causes
+            .iter()
+            .find(|d| d.is(code::NO_ENROLLMENT_LINK))
+            .unwrap();
+        assert!(
+            no_enrollment
+                .causes
+                .iter()
+                .any(|d| d.is(code::ENROLLMENT_ROLE_MAY_NOT_RELAY)),
+            "{:?}",
+            refusal.detail
+        );
+        let ca = OwnMembership {
+            namespace: a.name.clone(),
+            chain: vec![a.ca_cert.clone(), a.root.clone()],
+            signer: Arc::new(Ed25519Signer::from_seed(&[11; 32], a.ca.key_name().clone())),
+        };
+        let runs_ca = World::new(
+            RunsCa(Bare(keyring, None, chain), vec![ca]),
+            Vec::new(),
+            ServePolicy::Own,
+        );
+        let admitted = decide_identified(
+            &runs_ca.judge(),
+            THEIRS,
+            Err(Unidentified::NoCertificate),
+            None,
+            None,
+        )
+        .unwrap();
+        match admitted.enrollment {
+            Some(Enrollment::Relay(namespaces, _)) => assert_eq!(namespaces, [n("/a")]),
+            other => panic!("expected an enrollment link for /a, got {other:?}"),
+        }
     }
 
     /// One TLV element (types and lengths in NDN's variable-size encoding).

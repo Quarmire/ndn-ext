@@ -767,7 +767,7 @@ async fn dials(from: &Embedded, to: &Embedded, device: &str) -> Result<(), LinkD
     from.links
         .dial_by_key(
             to.key,
-            n(device),
+            Some(n(device)),
             vec![to.addr],
             Duration::from_secs(10),
             Vec::new(),
