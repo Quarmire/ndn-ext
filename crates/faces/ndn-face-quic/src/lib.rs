@@ -112,7 +112,8 @@ pub use message::{
 pub use probe::{PROBE_LEN, ProbeWatch, decode_probe, encode_probe};
 pub use scope::{
     CONGESTION_NACKS, Carries, FAIR_CAPACITY, FAIR_FLOOR, FAIR_INTERVAL, FairMember, FairShare,
-    Flow, LinkScope, NameFilter, Narrowing, RateLimit, RatedInterests, ScopeCounts, SharedRate,
+    Flow, InterestsIn, LinkScope, NameFilter, Narrowing, RateLimit, RatedInterests, ScopeCounts,
+    SharedRate,
 };
 pub use side::{
     ChannelPolicy, DATAGRAM_SEND_BUFFER, QUEUE_CAP, QUEUE_FLOOR, STREAM_FRAME_MAX,

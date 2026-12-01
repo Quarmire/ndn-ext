@@ -297,6 +297,11 @@ pub(crate) struct Judge<'a> {
     /// carry besides the person's own ([`Introductions::grant_carries`]).
     /// `None`: this device has no data layer to name a folder's collections.
     pub(crate) introductions: Option<Arc<dyn Introductions>>,
+    /// The pairing codes this device's CAs have open
+    /// ([`Links::set_pairing_codes`](crate::Links::set_pairing_codes)): a CA
+    /// device whose role may not relay admits enrollment links of a
+    /// namespace only while one of its codes is open.
+    pub(crate) pairing_codes: Option<Arc<dyn crate::introduce::PairingCodes>>,
     /// The space groups the host says this device follows
     /// ([`Links::set_followed_groups`](crate::Links::set_followed_groups)),
     /// what a relay it uses is told.
@@ -364,9 +369,11 @@ impl Judge<'_> {
 
     /// The namespaces this relay admits enrollment links for: held ones
     /// whose link policy allows them and whose trust context names a CA
-    /// endpoint, where this device runs the namespace's CA (the enrollment
-    /// ends here: nothing is relayed) or holds a certificate of a role the
-    /// policy lets relay. `Err`: why none, for the refusal
+    /// endpoint, where this device holds a certificate of a role the policy
+    /// lets relay, or runs the namespace's CA and has a pairing code of it
+    /// open ([`PairingCodes::open_hints`](crate::introduce::PairingCodes)):
+    /// that enrollment then ends at its CA ([`Self::relays_enrollment`]).
+    /// `Err`: why none, for the refusal
     /// ([`NO_ENROLLMENT_LINK`](code::NO_ENROLLMENT_LINK), one cause per
     /// namespace).
     fn enrollment_namespaces(&self) -> Result<Vec<Name>, LinkDetail> {
@@ -404,12 +411,20 @@ impl Judge<'_> {
                 );
                 continue;
             }
-            if runs_ca.contains(ns) {
-                namespaces.push(ns.clone());
-                continue;
-            }
             match self.own_role_in(ns) {
                 Some(role) if policy.allows_relay(role.as_str()) => namespaces.push(ns.clone()),
+                _ if runs_ca.contains(ns) && self.has_open_code(ns) => namespaces.push(ns.clone()),
+                _ if runs_ca.contains(ns) => why_not.push(
+                    LinkDetail::new(
+                        code::ENROLLMENT_CA_NO_OPEN_CODE,
+                        format!(
+                            "this device runs {ns}'s CA but has no pairing code of it open, and \
+                             its role may not relay; make a pairing code on it, or enroll over a \
+                             relay of {ns}"
+                        ),
+                    )
+                    .with("namespace", ns),
+                ),
                 Some(role) => why_not.push(
                     LinkDetail::new(
                         code::ENROLLMENT_ROLE_MAY_NOT_RELAY,
@@ -447,6 +462,28 @@ impl Judge<'_> {
         let mut detail = LinkDetail::new(code::NO_ENROLLMENT_LINK, text);
         detail.causes = why_not;
         Err(detail)
+    }
+
+    /// Whether this device relays enrollments in `ns` (it holds a
+    /// certificate there of a role the held context's link policy lets
+    /// relay); else an enrollment link of `ns` it admitted ends at its CA.
+    fn relays_enrollment(&self, ns: &Name) -> bool {
+        let ctx = self
+            .keyring()
+            .contexts()
+            .into_iter()
+            .find(|c| c.namespace() == ns);
+        match (ctx, self.own_role_in(ns)) {
+            (Some(ctx), Some(role)) => ctx.link_policy().allows_relay(role.as_str()),
+            _ => false,
+        }
+    }
+
+    /// Whether a pairing code of `ns`'s CA is open on this device.
+    fn has_open_code(&self, ns: &Name) -> bool {
+        self.pairing_codes
+            .as_ref()
+            .is_some_and(|codes| codes.open_hints().iter().any(|hint| hint.has_prefix(ns)))
     }
 
     /// The introduction surface of this device while an offer is open
@@ -1104,9 +1141,10 @@ impl Judge<'_> {
                 answers_in: Some(Box::new(move |name: &Name| {
                     answered.iter().any(|r| name.has_prefix(r))
                 })),
-                interests_in: Some(Box::new(move |name: &Name| {
-                    allowed.iter().any(|d| name.has_prefix(d))
-                })),
+                interests_in: Some(ndn_face_quic::InterestsIn {
+                    names: Box::new(move |name: &Name| allowed.iter().any(|d| name.has_prefix(d))),
+                    by_hint: false,
+                }),
                 narrowing: None,
                 counts: None,
                 explain: format!(
@@ -1318,6 +1356,27 @@ impl Judge<'_> {
                 let keyring = Arc::clone(self.keyring());
                 let scoped = namespaces.clone();
                 let introduced = introductions.clone();
+                // A namespace this device does not relay enrollments in (it was
+                // admitted as its CA's device, with a code open): the peer's
+                // Interests reach only its CA, under the CA endpoints or hinted
+                // toward them (the issued certificate's fetch). Nothing of it
+                // goes on through this device's routes.
+                let (relayed, at_ca): (Vec<Name>, Vec<Name>) = namespaces
+                    .iter()
+                    .cloned()
+                    .partition(|ns| self.relays_enrollment(ns));
+                let interests_in = (!at_ca.is_empty()).then(|| {
+                    let keyring = Arc::clone(self.keyring());
+                    let introduced = introductions.clone();
+                    ndn_face_quic::InterestsIn {
+                        names: Box::new(move |name: &Name| {
+                            in_enrollment(&keyring, &relayed, name, true)
+                                || at_ca_endpoint(&keyring, &at_ca, name)
+                                || introduced.as_ref().is_some_and(|s| s.0.carries(name))
+                        }),
+                        by_hint: true,
+                    }
+                });
                 Admission {
                     verdict: LinkVerdict {
                         enrollment_link: Some(namespaces.clone()),
@@ -1336,13 +1395,14 @@ impl Judge<'_> {
                         answered: None,
                         shared: None,
                         answers_in: None,
-                        interests_in: None,
+                        interests_in,
                         counts: None,
                         narrowing: None,
                         explain: format!(
                             "the enrollment link of key {} carries only that device's enrollment in \
                              {} (Interests for its CA, trust context and certificates, and their \
-                             answers){}; it links fully once it enrolls",
+                             answers; of a namespace whose CA runs here, only Interests for that \
+                             CA){}; it links fully once it enrolls",
                             admitted.fingerprint,
                             list(namespaces),
                             if introductions.is_some() {
@@ -2118,6 +2178,19 @@ pub(crate) fn in_enrollment(
     })
 }
 
+/// Whether `name` is under a CA endpoint the held context of one of
+/// `namespaces` lists, while that context admits enrollment links: what an
+/// enrollment link of a namespace whose CA runs on this device carries of
+/// the peer's Interests (ndn-link.md §8.1), the CA being the endpoint's
+/// only producer here.
+pub(crate) fn at_ca_endpoint(keyring: &Keyring, namespaces: &[Name], name: &Name) -> bool {
+    keyring.contexts().into_iter().any(|ctx| {
+        namespaces.contains(ctx.namespace())
+            && ctx.admits_enrollment_links()
+            && ctx.ca_endpoints().iter().any(|ca| name.has_prefix(ca))
+    })
+}
+
 /// `…/KEY/<key-id>`, optionally followed by `<issuer>/<version>`, where
 /// `components` is the name under a namespace (or device) and `KEY` follows
 /// the identity part at once: nothing, `CA` or `<role>/<device>` before it
@@ -2337,6 +2410,7 @@ mod tests {
         grants: Grants,
         departures: Departures,
         introductions: Option<Arc<dyn Introductions>>,
+        pairing_codes: Option<Arc<dyn crate::introduce::PairingCodes>>,
         relinked: parking_lot::Mutex<std::collections::HashSet<PeerId>>,
         followed_groups: parking_lot::Mutex<Vec<Name>>,
     }
@@ -2351,6 +2425,7 @@ mod tests {
                 grants: Grants::default(),
                 departures: Departures::default(),
                 introductions: None,
+                pairing_codes: None,
                 relinked: Default::default(),
                 followed_groups: Default::default(),
             }
@@ -2366,6 +2441,7 @@ mod tests {
                 grants: &self.grants,
                 departures: &self.departures,
                 introductions: self.introductions.clone(),
+                pairing_codes: self.pairing_codes.clone(),
                 followed_groups: &self.followed_groups,
             }
         }
@@ -3860,10 +3936,56 @@ mod tests {
         }
     }
 
+    /// Pairing codes open on `/<ns>/CA/32=hint` for each of `namespaces`.
+    struct Codes(Vec<Name>);
+
+    impl crate::introduce::PairingCodes for Codes {
+        fn open_hints(&self) -> Vec<Name> {
+            self.0
+                .iter()
+                .map(|ns| n(&format!("{ns}/CA/32=hint")))
+                .collect()
+        }
+    }
+
+    /// The admin device `/a/admin/laptop` running A's CA, with pairing codes
+    /// open for `codes`.
+    async fn ca_device(codes: &[&str]) -> World {
+        let a = namespace("/a", 10).await;
+        let keyring = Arc::new(Keyring::new());
+        keyring.adopt(Arc::new(a.context())).unwrap();
+        let (_, chain) = a.device("admin", "laptop", 20).await;
+        let ca = OwnMembership {
+            namespace: a.name.clone(),
+            chain: vec![a.ca_cert.clone(), a.root.clone()],
+            signer: Arc::new(Ed25519Signer::from_seed(&[11; 32], a.ca.key_name().clone())),
+        };
+        let mut world = World::new(
+            RunsCa(Bare(keyring, None, chain), vec![ca]),
+            Vec::new(),
+            ServePolicy::Own,
+        );
+        world.pairing_codes = Some(Arc::new(Codes(codes.iter().map(|c| n(c)).collect())));
+        world
+    }
+
+    /// The causes of a refusal's `no-enrollment-link`.
+    fn no_enrollment_causes(refusal: &Refusal) -> Vec<LinkDetail> {
+        refusal
+            .detail
+            .causes
+            .iter()
+            .find(|d| d.is(code::NO_ENROLLMENT_LINK))
+            .unwrap_or_else(|| panic!("no no-enrollment-link: {:?}", refusal.detail))
+            .causes
+            .clone()
+    }
+
     /// The device running a namespace's CA admits a stranger's enrollment link for that
-    /// namespace whatever its own role: the enrollment ends at its CA, nothing is relayed
-    /// (pairing.md §6.1 step 7, a pairing code made on one network). An admin device that runs
-    /// no CA is no relay of the namespace (the default policy lets node devices relay).
+    /// namespace whatever its own role while a pairing code of it is open: the enrollment
+    /// ends at its CA (pairing.md §6.1 step 7, a pairing code made on one network). An admin
+    /// device that runs no CA is no relay of the namespace (the default policy lets node
+    /// devices relay).
     #[tokio::test]
     async fn the_ca_device_admits_an_enrollment_link_for_its_namespace() {
         let a = namespace("/a", 10).await;
@@ -3871,7 +3993,7 @@ mod tests {
         keyring.adopt(Arc::new(a.context())).unwrap();
         let (_, chain) = a.device("admin", "laptop", 20).await;
         let admin = World::new(
-            Bare(Arc::clone(&keyring), None, chain.clone()),
+            Bare(Arc::clone(&keyring), None, chain),
             Vec::new(),
             ServePolicy::Own,
         );
@@ -3884,30 +4006,14 @@ mod tests {
         )
         .err()
         .unwrap();
-        let no_enrollment = refusal
-            .detail
-            .causes
-            .iter()
-            .find(|d| d.is(code::NO_ENROLLMENT_LINK))
-            .unwrap();
         assert!(
-            no_enrollment
-                .causes
+            no_enrollment_causes(&refusal)
                 .iter()
                 .any(|d| d.is(code::ENROLLMENT_ROLE_MAY_NOT_RELAY)),
             "{:?}",
             refusal.detail
         );
-        let ca = OwnMembership {
-            namespace: a.name.clone(),
-            chain: vec![a.ca_cert.clone(), a.root.clone()],
-            signer: Arc::new(Ed25519Signer::from_seed(&[11; 32], a.ca.key_name().clone())),
-        };
-        let runs_ca = World::new(
-            RunsCa(Bare(keyring, None, chain), vec![ca]),
-            Vec::new(),
-            ServePolicy::Own,
-        );
+        let runs_ca = ca_device(&["/a"]).await;
         let admitted = decide_identified(
             &runs_ca.judge(),
             THEIRS,
@@ -3920,6 +4026,80 @@ mod tests {
             Some(Enrollment::Relay(namespaces, _)) => assert_eq!(namespaces, [n("/a")]),
             other => panic!("expected an enrollment link for /a, got {other:?}"),
         }
+    }
+
+    /// Finding 7: a CA device whose role may not relay takes no stranger's
+    /// enrollment link while no pairing code of the namespace is open (one of
+    /// another namespace does not count), and says why and what to do.
+    #[tokio::test]
+    async fn a_ca_device_without_open_codes_refuses_enrollment_links() {
+        for codes in [&[][..], &["/b"][..]] {
+            let world = ca_device(codes).await;
+            let refusal = decide_identified(
+                &world.judge(),
+                THEIRS,
+                Err(Unidentified::NoCertificate),
+                None,
+                None,
+            )
+            .err()
+            .unwrap_or_else(|| panic!("admitted with codes {codes:?}"));
+            let causes = no_enrollment_causes(&refusal);
+            let cause = causes
+                .iter()
+                .find(|d| d.is(code::ENROLLMENT_CA_NO_OPEN_CODE))
+                .unwrap_or_else(|| panic!("{:?}", refusal.detail));
+            assert_eq!(cause.param("namespace"), Some("/a"));
+            assert!(cause.text.contains("make a pairing code"), "{}", cause.text);
+        }
+    }
+
+    /// Finding 7: the enrollment link a CA device whose role may not relay
+    /// admits carries the peer's Interests only to its CA: names under the CA
+    /// endpoint, or hinted toward it (the issued certificate's fetch); no
+    /// trust context, key or certificate name of the namespace goes on through
+    /// this device's routes. A relay of the namespace still carries them.
+    #[tokio::test]
+    async fn a_ca_device_enrollment_link_reaches_only_its_ca() {
+        let world = ca_device(&["/a"]).await;
+        let judge = world.judge();
+        let admitted =
+            decide_identified(&judge, THEIRS, Err(Unidentified::NoCertificate), None, None)
+                .unwrap();
+        let scope = judge.scoped_admission(&admitted).scope.unwrap();
+        let within = scope
+            .interests_in
+            .as_ref()
+            .expect("a CA device's enrollment link bounds the peer's Interests");
+        assert!(
+            within.by_hint,
+            "the issued certificate's hinted fetch is carried"
+        );
+        let trust_context = rdr_prefix(&n("/a")).append("x");
+        for (name, carried) in [
+            (n("/a/CA/NEW"), true),
+            (n("/a/CA/CHALLENGE/abc"), true),
+            (n("/a/CA/32=hint/tok"), true),
+            (trust_context.clone(), false),
+            (n("/a/KEY/root"), false),
+            (n("/a/member/phone/KEY/k1/NDNCERT/v=1"), false),
+            (n("/a/admin/laptop/KEY/k"), false),
+        ] {
+            assert_eq!((within.names)(&name), carried, "{name}");
+        }
+        // A node device of A relays enrollments: its link carries them all.
+        let a = namespace("/a", 10).await;
+        let keyring = Arc::new(Keyring::new());
+        keyring.adopt(Arc::new(a.context())).unwrap();
+        let (_, chain) = a.device("node", "relay", 21).await;
+        let relay = World::new(Bare(keyring, None, chain), Vec::new(), ServePolicy::Own);
+        let judge = relay.judge();
+        let admitted =
+            decide_identified(&judge, THEIRS, Err(Unidentified::NoCertificate), None, None)
+                .unwrap();
+        let scope = judge.scoped_admission(&admitted).scope.unwrap();
+        assert!(scope.interests_in.is_none());
+        assert!((scope.names)(&trust_context));
     }
 
     /// One TLV element (types and lengths in NDN's variable-size encoding).
@@ -4835,7 +5015,10 @@ mod tests {
             .admission_for(&admitted)
             .scope
             .expect("an unidentified dialled link is scoped");
-        let interests = scope.interests_in.expect("the peer's Interests are judged");
+        let interests = scope
+            .interests_in
+            .expect("the peer's Interests are judged")
+            .names;
         let answers = scope.answers_in.expect("the peer's answers are judged");
         let held = n("/a/member/laptop/32=held/x");
         let own_name = n("/b/member/phone/32=seal/x");

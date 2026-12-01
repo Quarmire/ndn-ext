@@ -749,6 +749,7 @@ impl Links {
             grants: &self.grants,
             departures: &self.departures,
             introductions: self.introductions.lock().clone(),
+            pairing_codes: self.pairing_codes.lock().clone(),
             followed_groups: &self.followed_groups,
         }
     }

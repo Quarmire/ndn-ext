@@ -598,13 +598,44 @@ pub struct LinkScope {
     /// besides being within `names`: a link whose names are wide (the names
     /// this side's own Interests go out under) may let the peer ask for some
     /// of them only. What this side sends is judged by `names` alone.
-    pub interests_in: Option<NameFilter>,
+    pub interests_in: Option<InterestsIn>,
     /// When set, the scope narrows in place while [`Narrowing::when`] holds
     /// (asked at every packet), with no reconnect.
     pub narrowing: Option<Narrowing>,
     /// Where this link counts what it drops for rate and Nacks, with the
     /// host's other links.
     pub counts: Option<Arc<ScopeCounts>>,
+}
+
+/// Which Interests the peer sends a scope carries ([`LinkScope::interests_in`]).
+pub struct InterestsIn {
+    /// An Interest of a name within it is carried.
+    pub names: NameFilter,
+    /// An Interest of a name outside `names` is also carried when it carries a
+    /// ForwardingHint and every delegation of it is within `names`: an Interest
+    /// steered toward those names, whatever it asks for (an NDNCERT client's
+    /// fetch of its issued certificate, hinted toward the CA endpoint). Only an
+    /// Interest whose frame carries it whole is judged by its hint.
+    pub by_hint: bool,
+}
+
+impl InterestsIn {
+    /// Whether the Interest of `name` (whole as `wire`, when the frame
+    /// carries it whole) is carried.
+    fn carries(&self, name: &Name, wire: Option<&Bytes>) -> bool {
+        if (self.names)(name) {
+            return true;
+        }
+        if !self.by_hint {
+            return false;
+        }
+        let Some(interest) = wire.and_then(|w| ndn_packet::Interest::decode(w.clone()).ok()) else {
+            return false;
+        };
+        interest
+            .forwarding_hint()
+            .is_some_and(|hint| !hint.is_empty() && hint.iter().all(|d| (self.names)(d)))
+    }
 }
 
 /// What the scopes of a host's links dropped for rate and answered with a
@@ -869,11 +900,12 @@ impl ScopeState {
                 );
             }
         }
+        let interests_in = self.scope.interests_in.as_ref();
         self.judge(
             packet,
             self.carries(|n| n.receives, self.scope.receives),
             &self.inbound,
-            self.scope.interests_in.as_deref(),
+            interests_in,
             self.scope.answers_in.as_deref(),
         )
     }
@@ -1019,7 +1051,7 @@ impl ScopeState {
         packet: Option<Packet>,
         carries: Carries,
         fragmented: &Mutex<Fragmented>,
-        interests: Option<&(dyn Fn(&Name) -> bool + Send + Sync)>,
+        interests: Option<&InterestsIn>,
         answers: Option<&(dyn Fn(&Name) -> bool + Send + Sync)>,
     ) -> Judged {
         let Some(packet) = packet else {
@@ -1052,7 +1084,7 @@ impl ScopeState {
                     Carries::Everything => true,
                 };
                 let named = if kind == Kind::Interest {
-                    interests.is_none_or(|named| named(&name))
+                    interests.is_none_or(|within| within.carries(&name, whole.as_ref()))
                 } else {
                     answers.is_none_or(|named| named(&name))
                 };
@@ -1347,7 +1379,10 @@ mod tests {
             shared: None,
             explain: "test".into(),
             answers_in: Some(Box::new(move |n: &Name| n.has_prefix(&asked_in))),
-            interests_in: Some(Box::new(move |n: &Name| n.has_prefix(&own_in))),
+            interests_in: Some(InterestsIn {
+                names: Box::new(move |n: &Name| n.has_prefix(&own_in)),
+                by_hint: false,
+            }),
             narrowing: None,
             counts: None,
         });
@@ -1378,6 +1413,61 @@ mod tests {
             s.sending(&lp(&interest("/alice/member/laptop/32=held/x"))),
             Judged::Pass,
             "what this side sends is not held to interests_in"
+        );
+    }
+
+    /// An `interests_in` that admits by hint carries an Interest of a name
+    /// outside it when every ForwardingHint delegation is within it (and the
+    /// name within `names`); a hint naming anything else, or none, does not.
+    #[test]
+    fn interests_in_by_hint_carries_an_interest_steered_within_it() {
+        let ca: Name = "/home/CA".parse().unwrap();
+        let ca_in = ca.clone();
+        let s = ScopeState::new(LinkScope {
+            receives: Carries::Interests,
+            sends: Carries::Answers,
+            names: Box::new(|n: &Name| n.has_prefix(&"/home".parse::<Name>().unwrap())),
+            rate: RateLimit {
+                burst: 100,
+                per_sec: 100,
+            },
+            bandwidth: None,
+            rated: Vec::new(),
+            interests: None,
+            answered: None,
+            shared: None,
+            explain: "test".into(),
+            answers_in: None,
+            interests_in: Some(InterestsIn {
+                names: Box::new(move |n: &Name| n.has_prefix(&ca_in)),
+                by_hint: true,
+            }),
+            narrowing: None,
+            counts: None,
+        });
+        let lp = |p: &Bytes| ndn_packet::lp::encode_lp_packet(p);
+        let hinted = |hint: &str| {
+            InterestBuilder::new("/home/member/phone/KEY/k/NA/v=1".parse::<Name>().unwrap())
+                .forwarding_hint(vec![hint.parse::<Name>().unwrap()])
+                .build()
+        };
+        assert_eq!(s.received(&lp(&interest("/home/CA/NEW"))), Judged::Pass);
+        assert_eq!(
+            s.received(&lp(&hinted("/home/CA"))),
+            Judged::Pass,
+            "a fetch hinted toward the CA endpoint is carried"
+        );
+        let elsewhere = hinted("/home/node/relay");
+        assert_eq!(
+            s.received(&lp(&elsewhere)),
+            Judged::Drop(Some((NackReason::NoRoute, elsewhere))),
+            "a hint naming another device is not"
+        );
+        let bare = interest("/home/member/phone/KEY/k/NA/v=1");
+        assert_eq!(
+            s.received(&lp(&bare)),
+            Judged::Drop(Some((NackReason::NoRoute, bare))),
+            "nor is the same name without a hint"
         );
     }
 
