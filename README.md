@@ -5,7 +5,9 @@ everything non-standard or optional, grouped by domain:
 
 - `crates/faces/` — non-standard faces: serial, SHM (`ndn-face-shm`; `ndn-ring-host`
   runs its same-host channel rings for `ndn-heap` nodes, Linux only: elsewhere an offered ring
-  falls back to the route), Bluetooth, AF_XDP, QUIC
+  falls back to the route; for attached apps (R9) it makes an app's ring in delegated mode, with
+  no engine, binds it at the holder's forwarder and makes the relay rings the holder's local
+  readers read), Bluetooth, AF_XDP, QUIC
   (`ndn-face-quic`, with link admission in `ndn-link`), WebSocket, WebRTC,
   WebTransport, monitor-mode Wi-Fi, BLE-adv, Wi-Fi Aware, LoRa, …
   (named-radio docs index:

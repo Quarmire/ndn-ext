@@ -40,6 +40,9 @@ async-trait = { workspace = true }
 tracing-subscriber = { workspace = true }
 # benches/ring_vs_plane.rs: the monotonic clock every process of the machine agrees on.
 libc = { workspace = true }
+# tests/attach_rings.rs: the real holder dispatcher (`attach`) and, to be a key holder that seals a
+# frame the app did not list (the framing attack), `adversary` (never a product's feature).
+ndn-heap = { workspace = true, features = ["attach", "adversary"] }
 
 [lints]
 workspace = true
