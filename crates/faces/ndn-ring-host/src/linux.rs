@@ -1,5 +1,5 @@
 //! The Linux half of the host: offering a ring (bound at the host's forwarder when it has one) and
-//! attaching one over the control socket.
+//! attaching one over the control socket, and what the delegated seams of `crate::delegated` share.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -37,7 +37,7 @@ pub const INGRESS_BASE: u64 = 1 << 63;
 /// Descriptors kept free for everything else the process opens.
 const FD_MARGIN: u64 = 64;
 /// How long a refused attach waits before the one retry of an owner that did not answer.
-const RETRY_PAUSE: Duration = Duration::from_millis(100);
+pub(crate) const RETRY_PAUSE: Duration = Duration::from_millis(100);
 
 /// What a host keeps beyond its configuration.
 pub(crate) struct State {
@@ -78,7 +78,7 @@ pub(crate) fn log_safe(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(255).collect()
 }
 
-fn random() -> Result<Zeroizing<[u8; 32]>, RingRefused> {
+pub(crate) fn random() -> Result<Zeroizing<[u8; 32]>, RingRefused> {
     let mut bytes = Zeroizing::new([0u8; 32]);
     getrandom::getrandom(&mut bytes[..]).map_err(|e| {
         RingRefused::Unavailable(format!(
@@ -125,7 +125,7 @@ fn fds_refusal(used: u64, limit: u64, cost: u64) -> Option<RingRefused> {
 }
 
 /// Why the host did not offer a ring.
-fn offer_refused(error: RingError) -> RingRefused {
+pub(crate) fn offer_refused(error: RingError) -> RingRefused {
     match error {
         RingError::BudgetSpent { used, limit, asked } => RingRefused::Unavailable(format!(
             "the host's ring budget is spent: close channels or raise RingHostConfig::budget \
@@ -136,7 +136,7 @@ fn offer_refused(error: RingError) -> RingRefused {
 }
 
 /// Why the host did not attach a ring, in the heap's words.
-fn attach_refused(error: RingError) -> RingRefused {
+pub(crate) fn attach_refused(error: RingError) -> RingRefused {
     match error {
         RingError::NotHere(_) => RingRefused::NotHere,
         RingError::Refused => RingRefused::Refused,
@@ -145,6 +145,9 @@ fn attach_refused(error: RingError) -> RingRefused {
             tracing::debug!("a ring's owner declined the attach: {}", log_safe(&why));
             RingRefused::Declined(why)
         }
+        // The owner's decline of a second forwarder, a kind of its own in the face: in the host's
+        // words it is the same, and the text says so.
+        RingError::RelaySlotTaken => RingRefused::Declined(RingError::RelaySlotTaken.to_string()),
         // An owner that is found and does not answer (twice) is not serving: the sender's process
         // is stuck or gone, and the receiver is an ordinary one of the route.
         RingError::NotServing { ms, last } => {
@@ -161,7 +164,10 @@ fn attach_refused(error: RingError) -> RingRefused {
 
 /// `attempt`, and once more after `pause` if the owner did not answer it: a briefly stalled owner
 /// is not a sender that is elsewhere.
-async fn with_one_retry<T, F, Fut>(pause: Duration, mut attempt: F) -> Result<T, RingError>
+pub(crate) async fn with_one_retry<T, F, Fut>(
+    pause: Duration,
+    mut attempt: F,
+) -> Result<T, RingError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, RingError>>,
@@ -176,7 +182,7 @@ where
 }
 
 /// `side` refused to bind the ring.
-fn binding_refused(refusal: ndn_engine::side::SideRefusal) -> RingRefused {
+pub(crate) fn binding_refused(refusal: ndn_engine::side::SideRefusal) -> RingRefused {
     RingRefused::Unavailable(format!(
         "this host's forwarder refused the ring's binding: {refusal}"
     ))
@@ -190,11 +196,7 @@ pub(crate) async fn offer(
     route: u64,
     frame_max: usize,
 ) -> Result<RingOffered, RingRefused> {
-    if host.state().closed.load(Ordering::Acquire) {
-        return Err(RingRefused::Unavailable(
-            "this ring host was closed and offers no ring any more: make a new RingHost".to_owned(),
-        ));
-    }
+    ensure_open(host)?;
     // A ring nobody carries onward strands every receiver that is not on it: refuse, so that the
     // channel stays on the node's fixed carrier, unless the host is told it is local-only.
     if host.binding().is_none() && !host.config().local_only {
@@ -207,18 +209,15 @@ pub(crate) async fn offer(
     }
     // The writer's end, and, with the host's forwarder reading the ring as its relay, that
     // reader's end here and its place on the writer's side.
-    let cost = FDS_PER_RING_WRITER as u64
-        + if host.binding().is_some() {
-            (FDS_PER_RING_PLACE + FDS_PER_RING_READER) as u64
-        } else {
-            0
-        };
-    if let Some(limit) = host.config().fd_limit.or_else(fd_soft_limit)
-        && let Some(used) = fds_in_use()
-        && let Some(refusal) = fds_refusal(used, limit, cost)
-    {
-        return Err(refusal);
-    }
+    check_descriptors(
+        host,
+        FDS_PER_RING_WRITER as u64
+            + if host.binding().is_some() {
+                (FDS_PER_RING_PLACE + FDS_PER_RING_READER) as u64
+            } else {
+                0
+            },
+    )?;
     let frame_max = frame_limit(frame_max);
     let name_tlv = ring.encode_to_tlv();
     // A binding the table would refuse is refused before anything is made.
@@ -282,17 +281,38 @@ pub(crate) async fn offer(
     })
 }
 
-/// Attach to `ring` iff it is served on this host.
-pub(crate) async fn attach(
-    host: &RingHost,
-    ring: &Name,
-    secret: [u8; 32],
-) -> Result<RingAttached, RingRefused> {
-    let secret = Zeroizing::new(secret);
-    // Is it served here? One look at the ring directory, and no connect at all if not: a ring of
-    // another host has no socket in this one's directory. A directory this process cannot use
-    // (unset, relative, a symlink, the wrong mode) is the same answer: the sender may be remote,
-    // and then its route works; the reason is logged once.
+/// The host takes no more rings once it was closed.
+pub(crate) fn ensure_open(host: &RingHost) -> Result<(), RingRefused> {
+    if host.state().closed.load(Ordering::Acquire) {
+        return Err(RingRefused::Unavailable(
+            "this ring host was closed and offers no ring any more: make a new RingHost".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse what would leave fewer than [`FD_MARGIN`] descriptors free after the `cost` of a ring's
+/// end in this process: `used + cost + 64 > limit`, `limit` being the host's `fd_limit` or the
+/// process's soft limit.
+pub(crate) fn check_descriptors(host: &RingHost, cost: u64) -> Result<(), RingRefused> {
+    if let Some(limit) = host.config().fd_limit.or_else(fd_soft_limit)
+        && let Some(used) = fds_in_use()
+        && let Some(refusal) = fds_refusal(used, limit, cost)
+    {
+        return Err(refusal);
+    }
+    Ok(())
+}
+
+/// Whether `ring` is served on this host and somebody listens at its socket: `NotHere` if not.
+///
+/// One look at the ring directory, and no connect at all if not: a ring of another host has no
+/// socket in this one's directory. A directory this process cannot use (unset, relative, a
+/// symlink, the wrong mode) is the same answer: the sender may be remote, and then its route works;
+/// the reason is logged once. A socket is there: one connect says whether anybody listens at it (a
+/// crashed owner leaves its file behind, and the attach's own retry loop, for an owner that is not
+/// accepting yet, would spend two seconds on it before it said the same).
+pub(crate) async fn reachable(host: &RingHost, ring: &Name) -> Result<(), RingRefused> {
     match served_here(ring) {
         Ok(true) => {}
         Ok(false) => return Err(RingRefused::NotHere),
@@ -301,12 +321,20 @@ pub(crate) async fn attach(
             return Err(RingRefused::NotHere);
         }
     }
-    // A socket is there. One connect says whether anybody listens at it: a crashed owner leaves
-    // its file behind, and the attach's own retry loop (for an owner that is not accepting yet)
-    // would spend two seconds on it before it said the same.
     if !listening(ring).await {
         return Err(RingRefused::NotHere);
     }
+    Ok(())
+}
+
+/// Attach to `ring` iff it is served on this host.
+pub(crate) async fn attach(
+    host: &RingHost,
+    ring: &Name,
+    secret: [u8; 32],
+) -> Result<RingAttached, RingRefused> {
+    let secret = Zeroizing::new(secret);
+    reachable(host, ring).await?;
     let ingress = host.state().next_ingress.fetch_add(1, Ordering::Relaxed);
     let face = with_one_retry(RETRY_PAUSE, || {
         RingFace::attach(FaceId(ingress), ring, &secret[..])

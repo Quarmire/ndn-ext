@@ -1271,3 +1271,75 @@ async fn an_owners_words_with_control_characters_reach_the_user_verbatim() {
     owner.join().unwrap();
     assert_eq!(refused, Some(RingRefused::Declined(words)));
 }
+
+/// The holder tells a ring's author (`RECEIVER_ADDED`) and its reader (`READ_OPENED`) over two
+/// links, so the reader can attach before the author hears of it: the welcome's gate is a
+/// **state** (SHAPES-RING §9, "the frame goes if an audience reader is attached"), and a reader
+/// that is there already is the receiver the welcome is for, not one to wait a second for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_that_attached_before_its_welcome_was_queued_holds_nothing_up() {
+    let host = host();
+    let (name, id, offered) = offer(&host, "early").await;
+    let reader = host
+        .attach_ring(&name, offered.secret)
+        .await
+        .unwrap()
+        .reader;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let carrier = &offered.carrier;
+    carrier.receiver_added(id);
+    let (hello, binds) = (stream(id, 80, 1), stream(id, 80, 2));
+    let start = Instant::now();
+    carrier.send_stream(hello.clone()).await.unwrap();
+    carrier.send_stream(binds.clone()).await.unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(300),
+        "the welcome waited {:?} for a reader that was attached",
+        start.elapsed()
+    );
+    assert_eq!(host.ring(&name).unwrap().unrouted(), 0);
+    assert_eq!(next(&*reader, true, 5).await, RingItem::Frame(hello));
+    assert_eq!(next(&*reader, true, 5).await, RingItem::Frame(binds));
+}
+
+/// An attach is the receiver of the welcome that follows it closely, and no other: one that was
+/// there for longer (the holder's witness, a reader whose welcome went long ago) pays for nothing,
+/// and the welcome waits for the receiver it is for, which starts at its registration point.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attach_from_long_before_does_not_pay_for_a_welcome() {
+    let host = host();
+    let (name, id, offered) = offer(&host, "stale").await;
+    let first = host
+        .attach_ring(&name, offered.secret)
+        .await
+        .unwrap()
+        .reader;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let carrier = Arc::clone(&offered.carrier);
+    carrier.receiver_added(id);
+    let welcome = stream(id, 80, 7);
+    let sent = {
+        let (carrier, welcome) = (Arc::clone(&carrier), welcome.clone());
+        tokio::spawn(async move { carrier.send_stream(welcome).await.unwrap() })
+    };
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        stats_of(&host, &name).stream_published,
+        0,
+        "a reader attached 700 ms before is not the receiver this welcome is for"
+    );
+    let second = host
+        .attach_ring(&name, offered.secret)
+        .await
+        .unwrap()
+        .reader;
+    tokio::time::timeout(Duration::from_secs(3), sent)
+        .await
+        .expect("the second reader's attach opened the gate")
+        .unwrap();
+    assert_eq!(
+        next(&*second, true, 5).await,
+        RingItem::Frame(welcome.clone())
+    );
+    assert_eq!(next(&*first, true, 5).await, RingItem::Frame(welcome));
+}

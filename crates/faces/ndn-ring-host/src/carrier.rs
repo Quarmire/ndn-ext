@@ -60,6 +60,9 @@ pub const ENGINE_DRAIN: Duration = Duration::from_secs(1);
 /// The least a ring's datagram frame is (a channel frame has a 36-octet header).
 const DATAGRAM_FRAME_MIN: usize = 36;
 
+/// How often the carrier looks at its ring's attaches to stamp them for the gate.
+const GATE_LOOK: Duration = Duration::from_millis(10);
+
 /// The closures waiting for room, and whether the task that calls them runs.
 #[derive(Default)]
 struct Ready {
@@ -74,6 +77,34 @@ pub(crate) struct EngineRing {
     pub(crate) route: SideId,
 }
 
+impl EngineRing {
+    /// Let go of the ring at the forwarder: the frames still in the ring (the `END` of a closing
+    /// channel and the checkpoint that lists it) are the forwarder's to carry to its sinks, and its
+    /// reader face leaves by itself when it has read the end of stream. The binding and the face
+    /// are removed after that, or after [`ENGINE_DRAIN`] if the reader did not finish.
+    pub(crate) fn release(&self) {
+        let (engine, face, route) = (self.engine.clone(), self.face, self.route);
+        let faces = engine.faces();
+        let teardown = move || {
+            engine.side().unbind_ring(route).ok();
+            engine.remove_face(face);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                let present = move || faces.get(face).is_some();
+                runtime.spawn(async move {
+                    let start = Instant::now();
+                    while present() && start.elapsed() < ENGINE_DRAIN {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    teardown();
+                });
+            }
+            Err(_) => teardown(),
+        }
+    }
+}
+
 /// What a carrier counted.
 #[derive(Default)]
 struct Counters {
@@ -85,7 +116,9 @@ struct Counters {
 /// A ring's carrier. See the [module](self).
 pub struct RingCarrier {
     name: Name,
-    route: u64,
+    /// The channel's id: the route the ring is bound under, or, for a ring an attached app made,
+    /// the id the holder issued (0 until the first welcome names it).
+    route: AtomicU64,
     frame_max: usize,
     /// The writer end; `None` once the ring ended. Taken out by [`end`](Self::end) and by drop.
     face: RwLock<Option<Arc<RingFace>>>,
@@ -113,9 +146,9 @@ impl RingCarrier {
         engine: Option<EngineRing>,
     ) -> Arc<RingCarrier> {
         let view = face.relay_view();
-        Arc::new_cyclic(|this| RingCarrier {
+        let carrier = Arc::new_cyclic(|this| RingCarrier {
             name,
-            route,
+            route: AtomicU64::new(route),
             frame_max,
             face: RwLock::new(Some(Arc::new(face))),
             view,
@@ -127,7 +160,41 @@ impl RingCarrier {
             ended: CancellationToken::new(),
             counters: Counters::default(),
             this: this.clone(),
-        })
+        });
+        carrier.watch();
+        carrier
+    }
+
+    /// Look at the ring's attaches every [`GATE_LOOK`] until it ends, so that the gate knows when
+    /// a reader came: a reader that attached before the welcome it is for was queued (the holder
+    /// tells author and reader over two links) is the receiver of that welcome, and one that
+    /// attached long before is not (`crate::gate`). The first look is now, so that a reader that
+    /// attaches before the task's first one is counted. The task holds the carrier only while it
+    /// looks.
+    fn watch(&self) {
+        if let Some(face) = self.face() {
+            self.gate().observe(self.words(&face), Instant::now());
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (this, ended) = (self.this.clone(), self.ended.clone());
+        runtime.spawn(async move {
+            loop {
+                tokio::select! {
+                    () = ended.cancelled() => return,
+                    () = tokio::time::sleep(GATE_LOOK) => {}
+                }
+                let Some(carrier) = this.upgrade() else {
+                    return;
+                };
+                let Some(face) = carrier.face() else {
+                    return;
+                };
+                let words = carrier.words(&face);
+                carrier.gate().observe(words, Instant::now());
+            }
+        });
     }
 
     fn face(&self) -> Option<Arc<RingFace>> {
@@ -142,9 +209,10 @@ impl RingCarrier {
         &self.name
     }
 
-    /// The route id the ring is bound under at the host's forwarder (the channel's id).
+    /// The route id the ring is bound under at the host's forwarder (the channel's id; for a
+    /// delegated ring, the id the holder issued, once a welcome has named it).
     pub fn route(&self) -> u64 {
-        self.route
+        self.route.load(Ordering::Relaxed)
     }
 
     /// What the writer end counted (frames published, `write(2)` calls to wake readers, readers
@@ -215,25 +283,7 @@ impl RingCarrier {
         if let Some(engine) = &self.engine
             && was_live
         {
-            let (engine, face, route) = (engine.engine.clone(), engine.face, engine.route);
-            let faces = engine.faces();
-            let teardown = move || {
-                engine.side().unbind_ring(route).ok();
-                engine.remove_face(face);
-            };
-            match tokio::runtime::Handle::try_current() {
-                Ok(runtime) => {
-                    let present = move || faces.get(face).is_some();
-                    runtime.spawn(async move {
-                        let start = Instant::now();
-                        while present() && start.elapsed() < ENGINE_DRAIN {
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                        teardown();
-                    });
-                }
-                Err(_) => teardown(),
-            }
+            engine.release();
         }
         self.ready
             .lock()
@@ -259,7 +309,7 @@ impl RingCarrier {
     /// Whether a stream frame may be written: the welcome gate. Waits at most [`ROUTE_WAIT`] for the
     /// receiver just judged in.
     async fn route_up(&self, face: &RingFace) -> bool {
-        if self.gate().open(self.words(face)) {
+        if self.gate().open(self.words(face), Instant::now()) {
             return true;
         }
         if self.gate().dropping() {
@@ -270,13 +320,13 @@ impl RingCarrier {
         while Instant::now() < deadline {
             // The words are in shared memory: nothing tells the writer that one moved, so it looks.
             tokio::time::sleep(pause).await;
-            if self.gate().open(self.words(face)) {
+            if self.gate().open(self.words(face), Instant::now()) {
                 return true;
             }
             pause = (pause * 2).min(Duration::from_millis(10));
         }
         let mut gate = self.gate();
-        if gate.open(self.words(face)) {
+        if gate.open(self.words(face), Instant::now()) {
             return true;
         }
         // The receiver did not come. The receivers that are in are owed their frames, as those of
@@ -436,10 +486,12 @@ impl Carrier for RingCarrier {
         });
     }
 
-    fn receiver_added(&self, _channel: u64) {
+    fn receiver_added(&self, channel: u64) {
+        // A ring an attached app made knows its channel from here: the holder issued the id.
+        self.route.store(channel, Ordering::Relaxed);
         if let Some(face) = self.face() {
             let now = self.words(&face);
-            self.gate().receiver_added(now);
+            self.gate().receiver_added(now, Instant::now());
         }
     }
 

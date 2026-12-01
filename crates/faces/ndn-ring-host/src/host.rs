@@ -1,7 +1,10 @@
 //! [`RingHost`]: the [`CarrierHost`] over `ndn-face-shm`'s ring pair.
 
 use ndn_foundation_types::Name;
-use ndn_heap::{CarrierFuture, CarrierHost, RingAttached, RingOffered, RingRefused};
+use ndn_heap::{
+    CarrierFuture, CarrierHost, DelegatedOffered, RelayBound, RelayRingOffered, RingAttached,
+    RingOffered, RingRefused,
+};
 
 use crate::config::{EngineBinding, RingHostConfig};
 
@@ -95,6 +98,44 @@ impl CarrierHost for RingHost {
         let ring = ring.clone();
         Box::pin(async move { crate::linux::attach(self, &ring, secret).await })
     }
+
+    fn attach_relay(
+        &self,
+        ring: &Name,
+        secret: [u8; 32],
+        relay_secret: [u8; 32],
+        route: u64,
+    ) -> CarrierFuture<'_, Result<RelayBound, RingRefused>> {
+        let ring = ring.clone();
+        Box::pin(async move {
+            crate::delegated::attach_relay(self, &ring, secret, relay_secret, route).await
+        })
+    }
+
+    fn offer_delegated(
+        &self,
+        ring: &Name,
+        frame_max: usize,
+    ) -> CarrierFuture<'_, Result<DelegatedOffered, RingRefused>> {
+        let ring = ring.clone();
+        Box::pin(async move { crate::delegated::offer_delegated(self, &ring, frame_max).await })
+    }
+
+    fn offer_relay_ring(
+        &self,
+        ring: &Name,
+        route: u64,
+        frame_max: usize,
+    ) -> CarrierFuture<'_, Result<RelayRingOffered, RingRefused>> {
+        let ring = ring.clone();
+        Box::pin(
+            async move { crate::delegated::offer_relay_ring(self, &ring, route, frame_max).await },
+        )
+    }
+
+    fn bar_route(&self, route: u64) -> CarrierFuture<'_, Result<(), RingRefused>> {
+        Box::pin(async move { crate::delegated::bar_route(self, route).await })
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -116,6 +157,37 @@ impl CarrierHost for RingHost {
         // A Linux sender's ring offered to this node: there is no ring here to attach, so fall
         // back to the route (the heap then makes this node an ordinary route receiver).
         Box::pin(async { Err(RingRefused::NotHere) })
+    }
+
+    fn attach_relay(
+        &self,
+        _ring: &Name,
+        _secret: [u8; 32],
+        _relay_secret: [u8; 32],
+        _route: u64,
+    ) -> CarrierFuture<'_, Result<RelayBound, RingRefused>> {
+        Box::pin(async { Err(RingRefused::Unavailable(NOT_LINUX.to_owned())) })
+    }
+
+    fn offer_delegated(
+        &self,
+        _ring: &Name,
+        _frame_max: usize,
+    ) -> CarrierFuture<'_, Result<DelegatedOffered, RingRefused>> {
+        Box::pin(async { Err(RingRefused::Unavailable(NOT_LINUX.to_owned())) })
+    }
+
+    fn offer_relay_ring(
+        &self,
+        _ring: &Name,
+        _route: u64,
+        _frame_max: usize,
+    ) -> CarrierFuture<'_, Result<RelayRingOffered, RingRefused>> {
+        Box::pin(async { Err(RingRefused::Unavailable(NOT_LINUX.to_owned())) })
+    }
+
+    fn bar_route(&self, _route: u64) -> CarrierFuture<'_, Result<(), RingRefused>> {
+        Box::pin(async { Err(RingRefused::Unavailable(NOT_LINUX.to_owned())) })
     }
 }
 

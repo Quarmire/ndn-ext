@@ -57,6 +57,8 @@
 
 mod config;
 #[cfg(target_os = "linux")]
+mod delegated;
+#[cfg(target_os = "linux")]
 mod gate;
 mod host;
 #[cfg(target_os = "linux")]
@@ -72,6 +74,8 @@ pub use host::RingHost;
 
 #[cfg(target_os = "linux")]
 pub use carrier::{DATAGRAM_FRAME_MAX, ENGINE_DRAIN, ROUTE_WAIT, RingCarrier, SINK_LIMIT_FLOOR};
+#[cfg(target_os = "linux")]
+pub use delegated::RING_ATTACH_BOUND;
 #[cfg(target_os = "linux")]
 pub use linux::INGRESS_BASE;
 
