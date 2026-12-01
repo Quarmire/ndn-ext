@@ -79,6 +79,11 @@ pub(crate) fn routes_for(
         _ => default_routes(peer.as_deref(), &admitted.identities, dials),
     };
     let mut routes: Vec<Route> = own.into_iter().map(at(base)).collect();
+    // The CA endpoints the peer proved it holds the key of (`Admitted::ca`,
+    // set only for a full link of a held device of their namespace).
+    let endpoints: Vec<Name> = admitted.ca.iter().map(|c| c.endpoint.clone()).collect();
+    let more = unrouted(&endpoints, &routes, base);
+    routes.extend(more);
     if let Some(index) = admitted.peer {
         for reached in peers.reached_through(index) {
             routes.extend(
@@ -288,6 +293,7 @@ pub(crate) fn identity_route(id: &Identity, dialled_peer: bool) -> Name {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admission::CaHolding;
     use crate::peer::PeerId;
     use ndn_face_quic::KeyFingerprint;
 
@@ -318,6 +324,7 @@ mod tests {
             quotas: Vec::new(),
             grant: None,
             follows: Vec::new(),
+            ca: Vec::new(),
         }
     }
 
@@ -400,32 +407,36 @@ mod tests {
         );
     }
 
-    /// SHAPES-R2R3 §2.5 assumed a relay holding the CA device's full link
-    /// routes the CA endpoint `/<ns>/CA` toward it. It does not: an admin or
-    /// member device that links in is routed by its device name (and its
-    /// namespace's sync group) alone, so an Interest for `/<ns>/CA/…` that a
-    /// phone sends on an enrollment link at the relay (which installs no
-    /// routes) reaches the CA only over a route the relay is given otherwise
-    /// (a `[[route]]`, or the peer entry's `routes`).
+    /// A full link whose peer proved it holds the key of a CA endpoint of a
+    /// held namespace (`Admitted::ca`) routes that endpoint toward it, so an
+    /// Interest for `/<ns>/CA/…` a phone sends on an enrollment link at the
+    /// relay (which installs no routes) reaches the CA (SHAPES-R2R3 §2.5).
+    /// Without the proof the device is routed by its device name alone, and
+    /// an enrollment link never routes it.
     #[test]
-    fn pair_over_relay_routes_no_ca_endpoint_over_the_ca_devices_link() {
+    fn pair_over_relay_routes_ca_endpoint() {
         let peers = Peers::new(Vec::new());
-        for (device, role) in [
-            ("/home/admin/laptop", Role::Admin),
-            ("/home/member/laptop", Role::Member),
-        ] {
-            let laptop = admitted(None, Some(id(device, role)), None);
-            assert_eq!(
-                routes_for(&peers, &laptop, false, None),
-                [route(device, 0), route("/home/32=sync", 0)]
-            );
-        }
-        // A peer entry's `routes` is what routes the CA endpoint there.
-        let mut entry = spec("/home/admin/laptop", None);
-        entry.routes = Some(vec![n("/home/admin/laptop"), n("/home/CA")]);
-        let peers = Peers::new(vec![entry]);
-        let laptop = admitted(Some(0), Some(id("/home/admin/laptop", Role::Admin)), None);
-        assert!(routes_for(&peers, &laptop, false, None).contains(&route("/home/CA", 0)));
+        let ca = CaHolding {
+            endpoint: n("/home/CA"),
+            certificates: vec![n("/home/CA/KEY/ca/NA/v=1")],
+        };
+        let mut laptop = admitted(None, Some(id("/home/admin/laptop", Role::Admin)), None);
+        assert_eq!(
+            routes_for(&peers, &laptop, false, None),
+            [route("/home/admin/laptop", 0), route("/home/32=sync", 0)]
+        );
+        laptop.ca = vec![ca.clone()];
+        assert_eq!(
+            routes_for(&peers, &laptop, false, None),
+            [
+                route("/home/admin/laptop", 0),
+                route("/home/CA", 0),
+                route("/home/32=sync", 0)
+            ]
+        );
+        let mut enrolling = admitted(None, None, Some(Enrollment::Relay(vec![n("/home")], None)));
+        enrolling.ca = vec![ca];
+        assert!(routes_for(&peers, &enrolling, false, None).is_empty());
     }
 
     /// The group of each namespace the peer was admitted in goes over the

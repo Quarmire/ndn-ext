@@ -1067,6 +1067,7 @@ impl Links {
             peer: admitted.peer,
             identities: admitted.identities.clone(),
             grant: admitted.grant.clone(),
+            ca: admitted.ca.clone(),
             shown,
             told,
             enrolling: enrolling.clone(),

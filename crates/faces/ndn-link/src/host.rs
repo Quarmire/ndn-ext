@@ -58,6 +58,17 @@ pub trait LinkTrust: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The CA endpoint keys this device holds (it runs the CA of a
+    /// namespace): for each, `namespace`, the CA's certificate
+    /// `<ns>/CA/KEY/…` then its issuers (wire-encoded Data), and the CA key
+    /// as `signer`. Each is shown on every link hello as a membership bound
+    /// to that link, so a device holding the namespace routes the CA
+    /// endpoint toward this one over the link (ndn-link.md §10 "CA routes").
+    /// A device that runs no CA has none.
+    fn own_ca_keys(&self) -> Vec<OwnMembership> {
+        Vec::new()
+    }
+
     /// A certificate this device already has — one it serves, or one it
     /// validated and cached — by name (a key name picks the newest valid
     /// one). Never fetched: a peer's chain is validated before its link is

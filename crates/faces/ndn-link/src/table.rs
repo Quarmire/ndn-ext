@@ -18,7 +18,7 @@ use ndn_packet::Name;
 use ndn_security::{SignedTrustContext, sync_group};
 use ndn_transport::{Face, FaceId};
 
-use crate::admission::{Identity, RENEW};
+use crate::admission::{CaHolding, Identity, RENEW};
 use crate::grants::Grant;
 use crate::host::Route;
 use crate::joined::JoinedSet;
@@ -138,6 +138,9 @@ struct LiveLink {
     peer: Option<PeerId>,
     /// The identities it was admitted by, the deciding one first.
     identities: Vec<Identity>,
+    /// The CA endpoints it routes toward the peer, by the CA key the peer
+    /// proved: a revocation of their certificates makes the link again.
+    ca: Vec<CaHolding>,
     /// The grant that admitted it, when no policy did: its end closes the
     /// link.
     grant: Option<Grant>,
@@ -181,6 +184,9 @@ pub(crate) struct Registration {
     pub(crate) path: LinkPath,
     /// The grant that admitted the link, when no policy did.
     pub(crate) grant: Option<Grant>,
+    /// The CA endpoints the link routes toward the peer, by the CA key it
+    /// proved ([`CaHolding`]).
+    pub(crate) ca: Vec<CaHolding>,
 }
 
 /// A live link as [`LinkTable::views`] reports it.
@@ -298,6 +304,7 @@ impl LinkTable {
                 LiveLink {
                     peer: link.peer,
                     identities: link.identities,
+                    ca: link.ca,
                     grant: link.grant,
                     shown: link.shown,
                     told: link.told,
@@ -331,6 +338,7 @@ impl LinkTable {
         if !link.identities.is_empty() {
             existing.identities = link.identities;
             existing.grant = link.grant;
+            existing.ca = link.ca;
         }
         if kind == PathKind::Link {
             existing.enrolling = link.enrolling;
@@ -797,7 +805,7 @@ impl LinkTable {
     /// membership still admits stays, losing the routes of that identity
     /// (returned, for the caller to take from the forwarder).
     pub(crate) fn close_revoked(&self, ctx: &Arc<SignedTrustContext>) -> Vec<Dropped> {
-        self.drop_identities(
+        let dropped = self.drop_identities(
             CloseReason::Revoked,
             |id| {
                 if !id.device.has_prefix(ctx.namespace()) {
@@ -815,7 +823,48 @@ impl LinkTable {
                     })
             },
             None,
-        )
+        );
+        self.relink_revoked_ca(ctx);
+        dropped
+    }
+
+    /// `ctx`, newly adopted, revokes the certificate (or an issuer of it) of
+    /// a CA key a link's peer proved: close every path of that link, which
+    /// takes the CA endpoint's route with its faces, and mark its peer to be
+    /// dialled again ([`CloseReason::Enrolled`], transient), so the device
+    /// links again and is routed only what it still proves.
+    fn relink_revoked_ca(&self, ctx: &SignedTrustContext) {
+        let mut closing = Vec::new();
+        {
+            let live = self.live.lock();
+            for link in live.values() {
+                let Some(revoked) = link
+                    .ca
+                    .iter()
+                    .filter(|c| c.endpoint.has_prefix(ctx.namespace()))
+                    .flat_map(|c| c.certificates.iter())
+                    .find(|c| ctx.is_revoked(c))
+                else {
+                    continue;
+                };
+                let text = format!(
+                    "the CA certificate {revoked} is revoked in {} (trust context v{}); the link \
+                     is made again without its CA route",
+                    ctx.namespace(),
+                    ctx.version()
+                );
+                for p in &link.paths {
+                    closing.push((p.path.handle.clone(), p.path.face, link.peer, text.clone()));
+                }
+            }
+        }
+        self.relink
+            .lock()
+            .extend(closing.iter().filter_map(|(_, _, peer, _)| *peer));
+        for (handle, face, _, text) in closing {
+            tracing::warn!(target: "face.quic", face = face.0, "{text}");
+            handle.close(CloseReason::Enrolled, &text);
+        }
     }
 
     /// The certificate of an identity of a live link lapsed (the clock passed

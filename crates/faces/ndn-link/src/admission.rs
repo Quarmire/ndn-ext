@@ -105,6 +105,22 @@ pub(crate) enum Identified {
 pub(crate) struct Proven {
     pub(crate) identities: Vec<Identity>,
     pub(crate) why: Unidentified,
+    /// The CA endpoints whose key a membership of the hello proved.
+    pub(crate) ca: Vec<CaHolding>,
+}
+
+/// A CA endpoint `<ns>/CA` of a held namespace whose key the peer proved it
+/// holds (ndn-link.md §10 "CA routes"): a membership whose certificate is
+/// that endpoint's (`<endpoint>/KEY/…`), bound to this connection by its
+/// key, currently valid, chaining to the held context's anchor and not
+/// revoked by it, nor any issuer of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CaHolding {
+    /// The endpoint, as the held context names it.
+    pub(crate) endpoint: Name,
+    /// The CA certificate's name, then its issuers' (a revocation of any
+    /// ends the route).
+    pub(crate) certificates: Vec<Name>,
 }
 
 /// Why a peer's certificate identifies nobody.
@@ -188,6 +204,10 @@ pub(crate) struct Admitted {
     /// link ([`routes_for`](crate::routes)). Only a claim: it buys that route
     /// on a full link and nothing else.
     pub(crate) follows: Vec<Name>,
+    /// The CA endpoints of held namespaces whose key the peer proved it
+    /// holds on this link ([`CaHolding`]): routed toward it on a full link
+    /// of an identified device of that namespace, and on no other link.
+    pub(crate) ca: Vec<CaHolding>,
 }
 
 impl Admitted {
@@ -430,6 +450,7 @@ impl Judge<'_> {
             }
         }
         let link_key = key.fingerprint();
+        let mut ca: Vec<CaHolding> = Vec::new();
         for membership in hello.memberships.iter().take(MEMBERSHIPS_MAX) {
             let (leaf_wire, issuers) = membership
                 .certificates
@@ -460,6 +481,25 @@ impl Judge<'_> {
                     .with("error", &e),
                 )
             })?;
+            if let Some(endpoint) = self.ca_endpoint_of(&leaf) {
+                match self.prove_ca(&leaf_data, &leaf, issuers, endpoint).await {
+                    Ok(holding)
+                        if !ca
+                            .iter()
+                            .any(|c: &CaHolding| c.endpoint == holding.endpoint) =>
+                    {
+                        ca.push(holding)
+                    }
+                    Ok(_) => {}
+                    Err(why) => tracing::debug!(
+                        target: "face.quic",
+                        key = %link_key,
+                        "a CA certificate {} routes no CA endpoint here: {why}",
+                        leaf.name
+                    ),
+                }
+                continue;
+            }
             match self.identify_chain(&leaf_data, &leaf, issuers).await {
                 Ok(Identified::Device(id)) => {
                     if !identities.iter().any(|i| i.namespace == id.namespace) {
@@ -488,7 +528,74 @@ impl Judge<'_> {
         {
             return Err(refusal);
         }
-        Ok(Proven { identities, why })
+        Ok(Proven {
+            identities,
+            why,
+            ca,
+        })
+    }
+
+    /// The CA endpoint of a held namespace whose key `leaf` certifies (its
+    /// key name is `<endpoint>/KEY/<key-id>` for an endpoint the held
+    /// context names), if it is one.
+    fn ca_endpoint_of(&self, leaf: &Certificate) -> Option<Name> {
+        let ctx = self.keyring().context_for(&leaf.name);
+        if ctx.namespace().is_empty() {
+            return None;
+        }
+        let identity = key_identity(&leaf.key_name())?;
+        ctx.ca_endpoints()
+            .iter()
+            .find(|ca| **ca == identity)
+            .cloned()
+    }
+
+    /// Whether the CA certificate `leaf` of `endpoint` (its Data
+    /// `leaf_data`, sent with `issuers`; its key proved by the membership's
+    /// binding) proves the peer holds that endpoint's key: valid now,
+    /// neither it nor an issuer revoked, chaining to the held context's
+    /// anchor under its schema. Why not, when it does not.
+    async fn prove_ca(
+        &self,
+        leaf_data: &Data,
+        leaf: &Certificate,
+        issuers: &[Bytes],
+        endpoint: Name,
+    ) -> Result<CaHolding, String> {
+        let ctx = self.keyring().context_for(&leaf.name);
+        let mut chain: Vec<Certificate> = Vec::new();
+        for wire in issuers.iter().take(MAX_CHAIN) {
+            chain.push(
+                decode_with_data(wire)
+                    .map_err(|e| format!("an issuer does not decode: {e}"))?
+                    .1,
+            );
+        }
+        if let Some(revoked) = std::iter::once(leaf)
+            .chain(chain.iter())
+            .find(|c| ctx.is_revoked(&c.name))
+        {
+            return Err(format!(
+                "{} is revoked in {}",
+                revoked.name,
+                ctx.namespace()
+            ));
+        }
+        if !leaf.is_valid_now() {
+            return Err(format!("{} is not valid now", leaf.name));
+        }
+        match self.validate(leaf_data, &chain).await {
+            ValidationResult::Valid(safe) if safe.is_authenticated() => {}
+            ValidationResult::Valid(_) => return Err("it is not authenticated".into()),
+            ValidationResult::Invalid(e) => return Err(format!("it does not validate: {e}")),
+            ValidationResult::Pending => return Err("its issuer chain is not known".into()),
+        }
+        let mut certificates = vec![(*leaf.name).clone()];
+        certificates.extend(chain.iter().map(|c| (*c.name).clone()));
+        Ok(CaHolding {
+            endpoint,
+            certificates,
+        })
     }
 
     /// What the certificate `leaf` (its Data `leaf_data`), with the issuers
@@ -867,6 +974,7 @@ impl Judge<'_> {
             .map(|id| &id.device)
             .collect();
         let peer = dialed.or_else(|| self.peers.find_any(fingerprint, &devices));
+        let ca = proven.ca;
         let identities = if proven.identities.is_empty() {
             Err(proven.why)
         } else {
@@ -874,6 +982,19 @@ impl Judge<'_> {
         };
         decide_identified(self, fingerprint, identities, peer, dialed).map(|mut admitted| {
             admitted.follows.clone_from(&hello.follows);
+            // A CA endpoint is routed only over a full link a policy admitted
+            // a held device of its namespace by (never an enrollment,
+            // introduction, departure or grant link).
+            if admitted.enrollment.is_none() && admitted.grant.is_none() {
+                admitted.ca =
+                    ca.into_iter()
+                        .filter(|c| {
+                            admitted.identities.iter().any(|id| {
+                                id.served.is_none() && c.endpoint.has_prefix(&id.namespace)
+                            })
+                        })
+                        .collect();
+            }
             admitted
         })
     }
@@ -1326,6 +1447,7 @@ fn decide_identified(
         quotas,
         grant: None,
         follows: Vec::new(),
+        ca: Vec::new(),
     };
 
     if let Some(p) = &config {
@@ -1681,6 +1803,7 @@ fn serve(
                         quotas: Vec::new(),
                         grant: None,
                         follows: Vec::new(),
+                        ca: Vec::new(),
                     });
                 }
                 GrantOutcome::No(Some(detail)) => {
@@ -1732,6 +1855,7 @@ fn serve(
         quotas: Vec::new(),
         grant,
         follows: Vec::new(),
+        ca: Vec::new(),
     };
     for (i, (id, quota)) in served.into_iter().enumerate() {
         admitted.identities.push(id);
@@ -1780,9 +1904,10 @@ pub(crate) fn with_root(keyring: &Keyring, mut chain: Vec<Bytes>) -> Vec<Bytes> 
 /// This device's memberships as a hello or a punch message shows them:
 /// one per namespace it is a member of with a key other than `link` (its
 /// link key), its chain ending in the namespace's root, bound to `link` on
-/// `channel`; only the one of `namespace` when given. At most
-/// [`MEMBERSHIPS_MAX`]. A membership whose key cannot sign is left out, and
-/// said so.
+/// `channel`; only the one of `namespace` when given. A link hello
+/// (`namespace` is `None`) then shows each CA key this device holds
+/// ([`LinkTrust::own_ca_keys`]) the same way. At most [`MEMBERSHIPS_MAX`]
+/// in all. A membership whose key cannot sign is left out, and said so.
 pub(crate) async fn own_memberships(
     trust: &dyn LinkTrust,
     link: &LinkKey,
@@ -1820,6 +1945,33 @@ pub(crate) async fn own_memberships(
                 "this device's membership of {} is not shown on its links: {e}",
                 m.namespace
             ),
+        }
+    }
+    // A link hello (no punch: `namespace` is `None`) also shows each CA key
+    // this device holds, bound the same way, within the same bound
+    // (ndn-link.md §10 "CA routes").
+    if namespace.is_none() {
+        for m in trust.own_ca_keys() {
+            if out.len() >= MEMBERSHIPS_MAX {
+                tracing::warn!(
+                    target: "face.quic",
+                    namespace = %m.namespace,
+                    "the CA key of {} is not shown on this link: the hello holds {MEMBERSHIPS_MAX} \
+                     memberships already",
+                    m.namespace
+                );
+                break;
+            }
+            let chain = with_root(trust.keyring(), m.chain.clone());
+            match Membership::sign(m.signer.as_ref(), &fingerprint, channel, chain).await {
+                Ok(membership) => out.push(membership),
+                Err(e) => tracing::warn!(
+                    target: "face.quic",
+                    namespace = %m.namespace,
+                    "the CA key of {} is not shown on this device's links: {e}",
+                    m.namespace
+                ),
+            }
         }
     }
     out
@@ -2304,6 +2456,125 @@ mod tests {
         World::new(Bare(Arc::new(keyring), None, chain), Vec::new(), serve)
     }
 
+    /// A CA-endpoint membership of `key`'s link: `chain` (the CA's
+    /// certificate first) bound by `signer` on `channel`.
+    async fn ca_membership(
+        signer: &Ed25519Signer,
+        key: &PeerKey,
+        channel: &ChannelBinding,
+        chain: Vec<Bytes>,
+    ) -> Membership {
+        Membership::sign(signer, &key.fingerprint(), channel, chain)
+            .await
+            .unwrap()
+    }
+
+    fn ca_endpoints(admitted: &Admitted) -> Vec<Name> {
+        admitted.ca.iter().map(|c| c.endpoint.clone()).collect()
+    }
+
+    /// A device of the namespace that shows, bound to this link, the key of
+    /// a CA endpoint its context names (certified under its anchor, valid,
+    /// unrevoked) is routed that endpoint; one bound to another connection,
+    /// or by another key than the certificate's, is refused as for any
+    /// membership.
+    #[tokio::test]
+    async fn a_full_link_proving_the_ca_key_routes_the_ca_endpoint() {
+        let a = namespace("/a", 10).await;
+        let world = relay(&a, &[], ServePolicy::Own).await;
+        let judge = world.judge();
+        let (key, chain) = a.device("admin", "laptop", 12).await;
+        let ca_chain = vec![a.ca_cert.clone(), a.root.clone()];
+        let mut shown = hello(chain.clone());
+        shown.memberships = vec![ca_membership(&a.ca, &key, &CH, ca_chain.clone()).await];
+        let admitted = judge.decide(&key, &shown, &CH, None).await.unwrap();
+        assert_eq!(ca_endpoints(&admitted), [n("/a/CA")]);
+        assert!(
+            crate::routes::routes_for(&Peers::new(Vec::new()), &admitted, false, None)
+                .iter()
+                .any(|r| r.prefix == n("/a/CA") && r.cost == 0)
+        );
+        // Without it: the device name alone.
+        let plain = judge
+            .decide(&key, &hello(chain.clone()), &CH, None)
+            .await
+            .unwrap();
+        assert!(plain.ca.is_empty());
+        // Bound to another connection.
+        shown.memberships = vec![ca_membership(&a.ca, &key, &[1; 32], ca_chain.clone()).await];
+        let refusal = judge.decide(&key, &shown, &CH, None).await.err().unwrap();
+        assert_eq!(refusal.reason, CloseReason::MembershipNotBound);
+        // Signed by a key the CA certificate does not certify.
+        let wrong = Ed25519Signer::from_seed(&[99; 32], a.ca.key_name().clone());
+        shown.memberships = vec![ca_membership(&wrong, &key, &CH, ca_chain).await];
+        let refusal = judge.decide(&key, &shown, &CH, None).await.err().unwrap();
+        assert_eq!(refusal.reason, CloseReason::MembershipNotBound);
+    }
+
+    /// No route without the whole proof: a CA certificate the context
+    /// revokes, one under another root than the context's anchor, or a CA
+    /// key of an endpoint the context does not name routes nothing, and the
+    /// device's link stays admitted by its own certificate.
+    #[tokio::test]
+    async fn a_ca_key_not_proven_under_the_held_context_routes_nothing() {
+        let a = namespace("/a", 10).await;
+        let (_, relay_chain) = a.device("node", "relay", 90).await;
+        let (key, chain) = a.device("admin", "laptop", 12).await;
+        let root = Ed25519Signer::from_seed(&[10; 32], n("/a/KEY/root"));
+        let judged = |ctx: SignedTrustContext| {
+            World::new(
+                Bare(Arc::new(keyring_with(ctx)), None, relay_chain.clone()),
+                Vec::new(),
+                ServePolicy::Own,
+            )
+        };
+        let cert_name = |wire: &Bytes| {
+            Certificate::decode(&Data::decode(wire.clone()).unwrap())
+                .unwrap()
+                .name
+        };
+
+        // Revoked: a second CA key, certified by the root, then revoked.
+        let ca2 = Ed25519Signer::from_seed(&[44; 32], n("/a/CA/KEY/ca2"));
+        let ca2_cert = certificate(ca2.key_name(), ca2.public_key_bytes(), &root, "NA").await;
+        let world = judged(a.context().with_revocation((*cert_name(&ca2_cert)).clone()));
+        let mut shown = hello(chain.clone());
+        shown.memberships =
+            vec![ca_membership(&ca2, &key, &CH, vec![ca2_cert.clone(), a.root.clone()]).await];
+        let admitted = world.judge().decide(&key, &shown, &CH, None).await.unwrap();
+        assert!(admitted.ca.is_empty(), "a revoked CA certificate");
+        // Not revoked, it is proven.
+        let world = judged(a.context());
+        let admitted = world.judge().decide(&key, &shown, &CH, None).await.unwrap();
+        assert_eq!(ca_endpoints(&admitted), [n("/a/CA")]);
+
+        // Another root's certificate of a key named under the CA endpoint.
+        let other = Ed25519Signer::from_seed(&[77; 32], n("/a/KEY/root"));
+        let other_root =
+            certificate(other.key_name(), other.public_key_bytes(), &other, "self").await;
+        let evil = Ed25519Signer::from_seed(&[78; 32], n("/a/CA/KEY/evil"));
+        let evil_cert = certificate(evil.key_name(), evil.public_key_bytes(), &other, "NA").await;
+        shown.memberships =
+            vec![ca_membership(&evil, &key, &CH, vec![evil_cert, other_root]).await];
+        let admitted = world.judge().decide(&key, &shown, &CH, None).await.unwrap();
+        assert!(admitted.ca.is_empty(), "a CA certificate of another root");
+
+        // A context that names no CA endpoint.
+        let bare = SignedTrustContext::hierarchical(n("/a"))
+            .with_schema_blobs(ndn_cert::namespace_schema(&n("/a")).unwrap().blobs())
+            .unwrap()
+            .schema_authoritative()
+            .with_version(1);
+        assert!(
+            bare.add_anchor(Certificate::decode(&Data::decode(a.root.clone()).unwrap()).unwrap())
+        );
+        let world = judged(bare);
+        shown.memberships =
+            vec![ca_membership(&a.ca, &key, &CH, vec![a.ca_cert.clone(), a.root.clone()]).await];
+        let admitted = world.judge().decide(&key, &shown, &CH, None).await.unwrap();
+        assert!(admitted.ca.is_empty(), "no CA endpoint in the context");
+    }
+
     /// Under the default policy a relay serves the devices of its own
     /// namespace only: one of a namespace it holds but holds no certificate
     /// in, or of one it does not hold, is refused as not served, saying
@@ -2638,6 +2909,7 @@ mod tests {
             quotas: Vec::new(),
             grant: None,
             follows: Vec::new(),
+            ca: Vec::new(),
         };
         assert!(!judge.admission_for(&unidentified).channel.carry);
     }

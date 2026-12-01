@@ -170,6 +170,8 @@ struct Trust {
     keyring: Arc<Keyring>,
     chain: Vec<Bytes>,
     memberships: Vec<OwnMembership>,
+    /// The CA keys it holds ([`LinkTrust::own_ca_keys`]).
+    ca: Vec<OwnMembership>,
 }
 
 impl Trust {
@@ -182,7 +184,19 @@ impl Trust {
             keyring: Arc::new(keyring),
             chain,
             memberships,
+            ca: Vec::new(),
         }
+    }
+
+    /// The same, holding the CA key `signer` of `namespace`, certified by
+    /// `cert`: it runs that namespace's CA.
+    fn running_ca(mut self, namespace: &Namespace, signer: Ed25519Signer, cert: Bytes) -> Self {
+        self.ca.push(OwnMembership {
+            namespace: namespace.name.clone(),
+            chain: vec![cert],
+            signer: Arc::new(signer),
+        });
+        self
     }
 }
 
@@ -195,6 +209,9 @@ impl LinkTrust for Trust {
     }
     fn own_memberships(&self) -> Vec<OwnMembership> {
         self.memberships.clone()
+    }
+    fn own_ca_keys(&self) -> Vec<OwnMembership> {
+        self.ca.clone()
     }
     fn known_certificate(&self, _: &Name) -> Option<Certificate> {
         None
@@ -719,6 +736,76 @@ async fn revoking_one_membership_keeps_the_link_by_another_and_the_last_closes_i
         .await;
     at_phone
         .settles("the device's side closes", |r| r.live.lock().is_empty())
+        .await;
+    cancel.cancel();
+}
+
+/// SHAPES-R2R3 §2.5: the device running A's CA links to A's relay showing
+/// the CA key bound to the link, and the relay routes the CA endpoint
+/// `/a/CA` toward it beside its device name, so a phone's Interest on an
+/// enrollment link at the relay reaches the CA. A device without the CA key
+/// gets no such route. When A's context revokes that CA certificate, the
+/// relay takes the route, and the other device's link stays.
+#[tokio::test]
+async fn pair_over_relay_routes_ca_endpoint_to_the_device_holding_the_ca_key() {
+    let cancel = CancellationToken::new();
+    let a = namespace("/a", 10).await;
+    let root = Ed25519Signer::from_seed(&[10; 32], n("/a/KEY/root"));
+    let ca = Ed25519Signer::from_seed(&[44; 32], n("/a/CA/KEY/ca2"));
+    let ca_cert = certificate(ca.key_name(), ca.public_key_bytes(), &root, "NA").await;
+    let ca_name = Certificate::decode(&Data::decode(ca_cert.clone()).unwrap())
+        .unwrap()
+        .name
+        .to_string();
+    let relay_key = a.device("node", "relay", 91).await;
+    let trust = Trust::new(&[&a], relay_key.chain.clone(), Vec::new());
+    let keyring = Arc::clone(&trust.keyring);
+    let (_relay, at_relay, addr) = start(relay_key.link_key(), trust, Vec::new(), true, &cancel);
+    let laptop = a.device("admin", "laptop", 14).await;
+    let (_laptop, _at_laptop, _) = start(
+        laptop.link_key(),
+        Trust::new(&[&a], laptop.chain.clone(), Vec::new()).running_ca(&a, ca, ca_cert),
+        vec![relay_peer("/a/node/relay", addr.clone())],
+        false,
+        &cancel,
+    );
+    at_relay
+        .settles("the relay routes the CA endpoint to the laptop", |r| {
+            r.sorted_routes() == sorted(&["/a/admin/laptop", "/a/CA", "/a/32=sync"])
+        })
+        .await;
+
+    // A device of A without the CA key: its name and the group only.
+    let desk = a.device("member", "desk", 15).await;
+    let (_desk, _at_desk, _) = start(
+        desk.link_key(),
+        Trust::new(&[&a], desk.chain.clone(), Vec::new()),
+        vec![relay_peer("/a/node/relay", addr)],
+        false,
+        &cancel,
+    );
+    at_relay
+        .settles("the relay routes the desk by its name", |r| {
+            r.routed().contains(&n("/a/member/desk"))
+        })
+        .await;
+    assert_eq!(
+        at_relay
+            .routed()
+            .iter()
+            .filter(|p| **p == n("/a/CA"))
+            .count(),
+        1,
+        "only the CA's device is routed the CA endpoint"
+    );
+
+    keyring
+        .adopt_update(a.context_revoking(2, Some(&ca_name)))
+        .unwrap();
+    at_relay
+        .settles("the CA route goes with the revoked CA certificate", |r| {
+            !r.routed().contains(&n("/a/CA")) && r.routed().contains(&n("/a/member/desk"))
+        })
         .await;
     cancel.cancel();
 }
