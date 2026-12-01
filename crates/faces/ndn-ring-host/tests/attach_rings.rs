@@ -1917,8 +1917,8 @@ async fn an_attached_reader_of_a_remote_sender_reads_the_relay_ring_pair_with_bo
     );
     assert_eq!(stats().relay_rings, 2);
     assert!(
-        rig.h.dispatcher.stats().evidence_raised == 0,
-        "no alert was raised"
+        rig.h.dispatcher.stats().evidence_reported == 0,
+        "no reader reported evidence"
     );
 }
 
