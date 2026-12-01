@@ -42,11 +42,12 @@ use ndn_heap::attach::limits::{DelegateLimits, DispatcherLimits, Rate};
 use ndn_heap::attach::link::{AttachLink, CloseWhy, ClosedFuture, Peer, RecvFuture, SendFuture};
 use ndn_heap::attach::node::{AttachedConfig, AttachedNode};
 use ndn_heap::attach::test_kit::pair_with;
+use ndn_heap::attach::wire::{ChanOpen, ChanState, CkptSign, Record, Secret};
 use ndn_heap::host::NodeHandle;
 use ndn_heap::{
-    CHECKPOINT_DEFAULT, Carrier, ChannelInfo, ChannelMode, Config, EmitOptions, GetNotice,
-    GetOptions, Got, Heap, HeapError, HeldHeap, Items, Kind, Name, Node, Readers, Select, Share,
-    Transport, Trust, Window,
+    CHECKPOINT_DEFAULT, Carrier, CarrierHost, ChannelInfo, ChannelMode, Config, EmitOptions,
+    EvidenceKind, GetNotice, GetOptions, Got, Heap, HeapError, HeldHeap, Items, Kind,
+    MembersChange, Name, Node, Readers, Select, Share, Transport, Trust, Window,
 };
 use ndn_ring_host::{EngineBinding, RingCarrier, RingHost, RingHostConfig};
 use ndn_security::{
@@ -483,7 +484,7 @@ impl Rig {
         let bob = Site::node(&s, &dev_bob).await;
         let share = Share {
             readers: Readers::Persons(PEOPLE.iter().map(|p| name(p)).collect()),
-            writers: vec![name(PEOPLE[0])],
+            writers: PEOPLE.iter().map(|p| name(p)).collect(),
         };
         let heap = bob.node.create(&space(), share).await.unwrap();
         let h = Rig::holder(&s, bob, heap);
@@ -1155,8 +1156,8 @@ struct Framing {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_framing_attack_in_default_mode_is_a_mismatch_and_a_bar_and_the_witness_mode_has_none()
-{
+async fn a_frame_sealed_at_the_apps_own_next_sequence_is_conflict_and_mismatch_evidence_and_the_witness_signs_nothing()
+ {
     use ndn_heap::EvidenceKind;
     // Default mode: a mismatch, evidence, and the link barred at R.
     let mut f = framing(false).await;
@@ -1245,5 +1246,917 @@ async fn the_framing_attack_in_default_mode_is_a_mismatch_and_a_bar_and_the_witn
         f.rig.h.dispatcher.stats().ckpt_signed,
         f.signed,
         f.rig.h.dispatcher.stats().ckpt_refused
+    );
+}
+
+// ---- a hostile app: a test driver over the real ring and the real holder ----
+
+/// An attached app that is not the stock one: it makes its ring with its host, opens a channel
+/// with `CHAN_OPEN`, answers the holder's asks and writes whatever it likes into its ring, frames
+/// sealed under the channel's key (R, a key holder, seals them: `adversary_*`) and checkpoints it
+/// has the holder sign. What the stock app will not do (skip a sequence: seal a frame its list
+/// omits) it does.
+struct Hostile {
+    link: Arc<dyn AttachLink>,
+    carrier: Arc<dyn Carrier>,
+    id: u64,
+    key_epoch: u32,
+    answers: tokio::sync::mpsc::UnboundedReceiver<Record>,
+    _host: Arc<RingHost>,
+}
+
+async fn hostile(rig: &Rig, witness: bool) -> Hostile {
+    rig.h
+        .auth
+        .set("hostile", &[(space(), Right::Write)], witness);
+    let (holder_end, app_end) = pair_with(peer_of("hostile"), peer_of("the-holder"));
+    let dispatcher = Arc::clone(&rig.h.dispatcher);
+    let held: Arc<dyn AttachLink> = Arc::new(holder_end);
+    tokio::spawn(async move { dispatcher.run(held).await });
+    let link: Arc<dyn AttachLink> = Arc::new(app_end);
+    let host = Arc::new(RingHost::new(RingHostConfig::default(), None));
+    let (ring, _) = common::ring_name("hostile");
+    let offered = host
+        .offer_delegated(&ring, 1_200)
+        .await
+        .expect("the hostile app's ring");
+    send(
+        &link,
+        Record::ChanOpen(ChanOpen {
+            req: 1,
+            space: space(),
+            mode: ChannelMode::Reliable,
+            ring_name: ring,
+            ring_secret: Secret(offered.secret),
+            relay_secret: Secret(offered.relay_secret),
+            frame_max: 1_200,
+        }),
+    )
+    .await;
+    let opened = loop {
+        if let Record::ChanOpened(opened) = recv(&link).await {
+            break opened;
+        }
+    };
+    // The pump: the holder asks for the channel's state when a receiver asks, and tells of each
+    // receiver (the carrier's welcome gate); signatures come back to the test.
+    let (tx, answers) = tokio::sync::mpsc::unbounded_channel();
+    let (pump, carrier, id) = (Arc::clone(&link), Arc::clone(&offered.carrier), opened.id);
+    tokio::spawn(async move {
+        loop {
+            match recv(&pump).await {
+                Record::ChanStateAsk(ask) => {
+                    send(
+                        &pump,
+                        Record::ChanState(ChanState {
+                            req: ask.req,
+                            id: ask.id,
+                            seq: 1,
+                            table: vec![],
+                            window: None,
+                        }),
+                    )
+                    .await;
+                }
+                Record::ReceiverAdded(_) => carrier.receiver_added(id),
+                record @ (Record::CkptSigned(_) | Record::CkptRefused(_)) => {
+                    let _ = tx.send(record);
+                }
+                _ => {}
+            }
+        }
+    });
+    Hostile {
+        link,
+        carrier: offered.carrier,
+        id: opened.id,
+        key_epoch: opened.key_epoch,
+        answers,
+        _host: host,
+    }
+}
+
+async fn send(link: &Arc<dyn AttachLink>, record: Record) {
+    link.send(record.encode().expect("a record the test builds"))
+        .await
+        .expect("the link is up");
+}
+
+async fn recv(link: &Arc<dyn AttachLink>) -> Record {
+    loop {
+        let received = link.recv().await.expect("the link is up");
+        if let Some(opened) = ndn_heap::attach::wire::open(received).expect("the holder's codec") {
+            return opened.record;
+        }
+    }
+}
+
+/// What the holder answered the hostile app's request to sign.
+enum Asked {
+    Signed,
+    Refused(String),
+}
+
+struct Skipped {
+    rig: Rig,
+    _h: Hostile,
+    items: Items,
+    asked: Asked,
+    /// Checkpoints the holder had signed before the request.
+    signed_before: u64,
+}
+
+/// The framing attack by an app that skips a sequence: it writes frames at sequences 1, 2 and 3
+/// (all sealed under the channel's key), lists only 1 and 3 in the checkpoint it has the holder
+/// sign, and writes that checkpoint. No two frames share a sequence: no `Conflict` to blur it.
+async fn skipping(witness: bool) -> Skipped {
+    let rig = Rig::new().await;
+    let mut h = hostile(&rig, witness).await;
+    let items = live(&rig.r_heap, Trust::Verified);
+    let info = rig.ask(ChannelMode::Reliable).await;
+    assert_eq!(info.channel, h.id);
+    rig.routed(&info).await;
+    let r = rig.r.node.handle();
+    let frame = |seq: u64, text: &[u8]| {
+        r.adversary_data_frame(
+            info.channel,
+            seq,
+            10 + seq,
+            &name(&format!("/m/{seq}")),
+            text,
+        )
+        .expect("a frame sealed under the channel's key")
+    };
+    let (f1, f2, f3) = (frame(1, b"m1"), frame(2, b"mskipped"), frame(3, b"m3"));
+    for f in [&f1, &f2, &f3] {
+        h.carrier
+            .send_stream(f.clone())
+            .await
+            .expect("the app writes it to its ring");
+    }
+    let listed = [f1.clone(), f3.clone()];
+    let (message, list) = r
+        .adversary_checkpoint_request(info.channel, 1, 4, &listed)
+        .expect("the request");
+    let signed_before = rig.h.dispatcher.stats().ckpt_signed;
+    send(
+        &h.link,
+        Record::CkptSign(CkptSign {
+            req: 2,
+            id: h.id,
+            key_epoch: h.key_epoch,
+            message,
+            octets: (f1.len() + f3.len()) as u64,
+            list: witness.then_some(list),
+        }),
+    )
+    .await;
+    let answer = tokio::time::timeout(WAIT, h.answers.recv())
+        .await
+        .expect("the holder answers the request")
+        .expect("the pump runs");
+    let asked = match answer {
+        Record::CkptSigned(signed) => {
+            let cp = r
+                .adversary_checkpoint_frame_signed(info.channel, 4, 1, 4, &listed, signed.signature)
+                .expect("the checkpoint frame");
+            h.carrier
+                .send_stream(cp)
+                .await
+                .expect("the app writes its checkpoint");
+            Asked::Signed
+        }
+        Record::CkptRefused(refused) => Asked::Refused(format!("{:?}", refused.reason)),
+        other => panic!("{other:?}"),
+    };
+    Skipped {
+        rig,
+        _h: h,
+        items,
+        asked,
+        signed_before,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_framing_attack_in_default_mode_is_a_mismatch_and_a_bar_and_the_witness_mode_has_none()
+{
+    // Default mode: the holder signs the app's list; the frame it omits is a forgery to R.
+    let mut f = skipping(false).await;
+    assert!(
+        matches!(f.asked, Asked::Signed),
+        "the holder signs a list it cannot check"
+    );
+    assert!(f.rig.h.dispatcher.stats().ckpt_signed > f.signed_before);
+    let r = f.rig.r.node.handle();
+    until("a mismatch is evidence at R", 30, || {
+        r.channel_evidence()
+            .iter()
+            .any(|e| e.kind == EvidenceKind::Mismatch)
+    })
+    .await;
+    let evidence = r.channel_evidence();
+    let kinds: Vec<_> = evidence.iter().map(|e| e.kind).collect();
+    assert!(
+        !kinds.contains(&EvidenceKind::Conflict),
+        "no two frames share a sequence: {kinds:?}"
+    );
+    until("R bars the face the frames came over", 30, || {
+        !f.rig.t.engine.side().quarantined().is_empty()
+    })
+    .await;
+    let bars = f.rig.t.engine.side().quarantined();
+    assert_eq!(
+        bars.iter().map(|(face, _)| *face).collect::<Vec<_>>(),
+        vec![f.rig.link_at_t],
+        "the link to the holder, shared with the holder's other apps: {bars:?}"
+    );
+    let mut texts = Vec::new();
+    while let Ok(Some(Ok(got))) =
+        tokio::time::timeout(Duration::from_millis(500), f.items.next()).await
+    {
+        texts.push(text(&got));
+    }
+    assert!(
+        !texts.iter().any(|t| t == "mskipped"),
+        "the frame the signature does not list is not delivered as the sender's: {texts:?}"
+    );
+    eprintln!(
+        "skipping, default mode: evidence {kinds:?} ingress {:?}, bars {bars:?}, items {texts:?}",
+        evidence[0].ingress
+    );
+
+    // Witness mode: the holder read the frame the list omits and refuses to sign the list.
+    let mut f = skipping(true).await;
+    let Asked::Refused(reason) = &f.asked else {
+        panic!("the witness signed a list that omits a frame it read");
+    };
+    assert_eq!(reason, "ListDiffers");
+    assert_eq!(
+        f.rig.h.dispatcher.stats().ckpt_signed,
+        f.signed_before,
+        "nothing was signed for the range"
+    );
+    let r = f.rig.r.node.handle();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let kinds: Vec<_> = r.channel_evidence().iter().map(|e| e.kind).collect();
+    assert!(kinds.is_empty(), "no evidence anywhere: {kinds:?}");
+    assert!(
+        f.rig.t.engine.side().quarantined().is_empty(),
+        "no face is barred at R"
+    );
+    let mut texts = Vec::new();
+    while let Ok(Some(Ok(got))) =
+        tokio::time::timeout(Duration::from_millis(500), f.items.next()).await
+    {
+        texts.push(text(&got));
+    }
+    assert!(
+        texts.is_empty(),
+        "a Verified reader is given nothing of a range no checkpoint covers: {texts:?}"
+    );
+    eprintln!(
+        "skipping, witness mode: holder answered {reason}, evidence {kinds:?}, bars none, items {texts:?}"
+    );
+}
+
+// ---- siblings, rekeys, demotion, death ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sibling_reads_the_origin_ring_pair_and_a_removed_member_stops_at_the_rekey() {
+    let rig = Rig::new().await;
+    let a = rig.app("app-a", false).await;
+    let b = rig.app("app-b", false).await;
+    let mut sibling = live(&b.heap, Trust::Verified);
+    let mut remote = live(&rig.r_heap, Trust::Prompt);
+    a.heap
+        .emit(
+            &name("/open"),
+            Bytes::from_static(b"open"),
+            EmitOptions::reliable(),
+        )
+        .await
+        .unwrap();
+    let ring = a.ring();
+    until("the sibling attached the ring", 20, || ring.attaches() >= 1).await;
+    let info = rig.ask(ChannelMode::Reliable).await;
+    rig.routed(&info).await;
+    emit_run(&a, ChannelMode::Reliable, 0, 4).await;
+    let before = messages("sibling", &mut sibling, 4).await;
+    assert!(before.iter().all(|(_, slot, ok)| *slot == 1 && *ok));
+    assert_eq!(messages("R", &mut remote, 4).await.len(), 4);
+
+    // The owner removes R from the space: every channel of the device is re-keyed, the app is
+    // told (`REKEY`), the sibling is told (`READ_REKEY`); R is not given the new key.
+    let rekeys = rig.h.dispatcher.stats().read_rekeys_sent;
+    rig.h
+        .heap
+        .change(MembersChange {
+            remove: vec![name("/erin")],
+            ..MembersChange::default()
+        })
+        .await
+        .expect("the owner removes a member");
+    until("the sibling is given the new key", 30, || {
+        rig.h.dispatcher.stats().read_rekeys_sent > rekeys
+    })
+    .await;
+    emit_run(&a, ChannelMode::Reliable, 4, 8).await;
+    let after = messages("sibling after the rekey", &mut sibling, 4).await;
+    let want: Vec<String> = (4..8).map(|i| format!("m{i}")).collect();
+    assert_eq!(
+        after.iter().map(|(t, ..)| t.clone()).collect::<Vec<_>>(),
+        want,
+        "the sibling reads on under the new key"
+    );
+    assert!(after.iter().all(|(_, _, ok)| *ok));
+    // R reads nothing of the new key (5 s: the grace its old key is still taken for).
+    let start = Instant::now();
+    let mut late = Vec::new();
+    while start.elapsed() < Duration::from_secs(7) {
+        if let Ok(Some(Ok(got))) =
+            tokio::time::timeout(Duration::from_millis(300), remote.next()).await
+            && text(&got).starts_with('m')
+        {
+            late.push((text(&got), start.elapsed()));
+        }
+    }
+    assert!(
+        late.iter().all(|(_, at)| *at < Duration::from_secs(6)),
+        "the removed member read past the grace of the old key: {late:?}"
+    );
+    eprintln!("removed member: items read after the rekey {late:?}");
+    let _ = want;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_sibling_is_demoted_and_the_writers_reliable_channel_resumes() {
+    let rig = Rig::new().await;
+    let a = rig.app("app-a", false).await;
+    let b = rig.app("app-b", false).await;
+    // The sibling reads Reliable with back pressure and then stops taking its items.
+    let mut slow = live(&b.heap, Trust::Prompt);
+    let mut remote = live(&rig.r_heap, Trust::Prompt);
+    a.heap
+        .emit(
+            &name("/open"),
+            Bytes::from_static(b"open"),
+            EmitOptions::reliable(),
+        )
+        .await
+        .unwrap();
+    let ring = a.ring();
+    until("the sibling attached the ring", 20, || ring.attaches() >= 1).await;
+    let info = rig.ask(ChannelMode::Reliable).await;
+    rig.routed(&info).await;
+    const N: usize = 800;
+    let got = Arc::new(AtomicUsize::new(0));
+    let counter = {
+        let got = Arc::clone(&got);
+        tokio::spawn(async move {
+            while let Some(Ok(item)) = remote.next().await {
+                if text(&item).starts_with('m') {
+                    got.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        })
+    };
+    let value = |i: usize| {
+        let mut v = format!("m{i}:").into_bytes();
+        v.resize(16 * 1024, b'.');
+        Bytes::from(v)
+    };
+    let (start, mut longest) = (Instant::now(), Duration::ZERO);
+    for i in 0..N {
+        let one = Instant::now();
+        a.heap
+            .emit(&name(&format!("/m/{i}")), value(i), EmitOptions::reliable())
+            .await
+            .unwrap();
+        longest = longest.max(one.elapsed());
+    }
+    let took = start.elapsed();
+    assert!(
+        ring.stats().readers_demoted >= 1,
+        "the writer demoted the reader that stopped: {:?}",
+        ring.stats()
+    );
+    assert!(
+        longest >= Duration::from_millis(1_000) && longest < Duration::from_millis(3_500),
+        "the writer waited one hold (2 s) for the reader that held it, no more: {longest:?}"
+    );
+    until("R got every message", 60, || {
+        got.load(Ordering::Relaxed) >= N
+    })
+    .await;
+    // The sibling, polled at last, is told what it lost.
+    let mut lagged = None;
+    let polled = Instant::now();
+    while lagged.is_none() && polled.elapsed() < WAIT {
+        if let Ok(Some(Err(GetNotice::Lagged { missed }))) =
+            tokio::time::timeout(Duration::from_secs(5), slow.next()).await
+        {
+            lagged = Some(missed);
+        }
+    }
+    assert!(lagged.is_some_and(|n| n > 0), "the sibling is told Lagged");
+    eprintln!(
+        "slow sibling: {N} x 16 KiB in {took:?}, longest wait {longest:?}, demoted {}, lagged {lagged:?}",
+        ring.stats().readers_demoted
+    );
+    counter.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_app_that_dies_ends_its_channel_without_an_end_and_local_readers_are_told() {
+    let rig = Rig::new().await;
+    let a = rig.app("app-a", false).await;
+    let b = rig.app("app-b", false).await;
+    let mut sibling = live(&b.heap, Trust::Prompt);
+    let mut remote = live(&rig.r_heap, Trust::Verified);
+    a.heap
+        .emit(
+            &name("/open"),
+            Bytes::from_static(b"open"),
+            EmitOptions::reliable(),
+        )
+        .await
+        .unwrap();
+    let ring = a.ring();
+    until("the sibling attached the ring", 20, || ring.attaches() >= 1).await;
+    let info = rig.ask(ChannelMode::Reliable).await;
+    rig.routed(&info).await;
+    emit_run(&a, ChannelMode::Reliable, 0, 3).await;
+    assert_eq!(messages("sibling", &mut sibling, 3).await.len(), 3);
+    assert_eq!(messages("R", &mut remote, 3).await.len(), 3);
+    let ring_name = ring.name().clone();
+    let ends = rig.h.dispatcher.stats().read_end_sent;
+    // (the test's own handle on the ring would keep it open: the app's is the last that goes)
+    drop(ring);
+
+    a.die();
+    // The sibling is told (the ring's end of stream, `READ_END`); the holder's side lets go.
+    let told = loop {
+        if let Err(n @ (GetNotice::AuthorEnded { .. } | GetNotice::LiveEnded(_))) =
+            next_or_notice(&mut sibling).await
+        {
+            break n;
+        }
+    };
+    until("the app's ring and its binding are gone", 10, || {
+        !served_here(&ring_name).unwrap() && rig.s.engine.side().stats().rings == 0
+    })
+    .await;
+    assert!(rig.h.dispatcher.stats().read_end_sent > ends);
+    assert_eq!(
+        rig.h.dispatcher.stats().channels,
+        0,
+        "the channel is closed at the holder"
+    );
+    // R is told nothing: no END was written (nobody could cover it), its route lapses at its
+    // renewal.
+    let mut seen = Vec::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(4) {
+        if let Ok(Some(item)) =
+            tokio::time::timeout(Duration::from_millis(300), remote.next()).await
+        {
+            seen.push(format!("{item:?}"));
+        }
+    }
+    assert!(seen.is_empty(), "R heard of no end: {seen:?}");
+    eprintln!("app died: sibling told {told:?}, R heard {seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_holder_that_dies_ends_the_apps_channels_in_a_second_and_the_new_holder_issues_new_ones()
+{
+    let mut rig = Rig::new().await;
+    let a = rig.app("app-a", false).await;
+    let mut remote = live(&rig.r_heap, Trust::Verified);
+    a.heap
+        .emit(
+            &name("/open"),
+            Bytes::from_static(b"open"),
+            EmitOptions::reliable(),
+        )
+        .await
+        .unwrap();
+    let first = rig.ask(ChannelMode::Reliable).await;
+    rig.routed(&first).await;
+    emit_run(&a, ChannelMode::Reliable, 0, 3).await;
+    assert_eq!(messages("R", &mut remote, 3).await.len(), 3);
+    let ring_name = a.ring().name().clone();
+
+    // The holder dies: its end of the link closes. The app's channels end within a second.
+    let start = Instant::now();
+    a.holder_end.close(CloseWhy::Normal);
+    until("the app's ring is closed", 5, || {
+        !served_here(&ring_name).unwrap()
+    })
+    .await;
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "the app's channel ended in {:?}",
+        start.elapsed()
+    );
+    rig.h.party.node.shutdown();
+    rig.h.party.stop.cancel();
+
+    // A new holder of the same device (same keys and store), a new link, a new channel.
+    let party = Site::node(&rig.s, &rig.bob).await;
+    let heap = party
+        .node
+        .open(&space())
+        .await
+        .expect("the new holder holds the space");
+    rig.h = Rig::holder(&rig.s, party, heap);
+    rig.h.auth.set("app-a", &[(space(), Right::Write)], false);
+    let (holder_end, app_end) = pair_with(peer_of("app-a"), peer_of("the-holder"));
+    let dispatcher = Arc::clone(&rig.h.dispatcher);
+    let link: Arc<dyn AttachLink> = Arc::new(holder_end);
+    tokio::spawn(async move { dispatcher.run(link).await });
+    a.node
+        .rebind(Arc::new(app_end))
+        .await
+        .expect("the app reattaches to the new holder");
+    a.heap
+        .emit(
+            &name("/open2"),
+            Bytes::from_static(b"open"),
+            EmitOptions::reliable(),
+        )
+        .await
+        .expect("a new channel at the new holder");
+    let second = rig.ask(ChannelMode::Reliable).await;
+    assert_ne!(second.channel, first.channel, "a new channel: new id");
+    assert_eq!(second.slot, 1, "in slot 1, a replacement at R");
+    rig.routed(&second).await;
+    emit_run(&a, ChannelMode::Reliable, 10, 13).await;
+
+    let mut got = Vec::new();
+    let mut notices = Vec::new();
+    let start = Instant::now();
+    while got.len() < 3 && start.elapsed() < WAIT {
+        match tokio::time::timeout(Duration::from_millis(500), remote.next()).await {
+            Ok(Some(Ok(item))) if text(&item).starts_with('m') => got.push(text(&item)),
+            Ok(Some(Err(notice))) => notices.push(notice),
+            _ => {}
+        }
+    }
+    assert_eq!(got, ["m10", "m11", "m12"], "R reads the new channel");
+    assert!(
+        !notices
+            .iter()
+            .any(|n| matches!(n, GetNotice::AuthorEnded { .. })),
+        "slot 1 was replaced, not ended: {notices:?}"
+    );
+    eprintln!("holder died: replaced slot 1, R's notices {notices:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attached_reader_of_a_remote_sender_reads_the_relay_ring_pair_with_both_classes() {
+    let rig = Rig::new().await;
+    let b = rig.app("app-b", false).await;
+    let mut items = live(&b.heap, Trust::Verified);
+    // R is the SENDER, in two modes (two channels, a relay ring each at the holder).
+    for mode in [ChannelMode::Latest, ChannelMode::Reliable] {
+        // R holds the owner's first members entry a moment after it joins: emit once it does.
+        let start = Instant::now();
+        loop {
+            match rig
+                .r_heap
+                .emit(&name("/open"), Bytes::from_static(b"open"), options(mode))
+                .await
+            {
+                Ok(()) => break,
+                Err(_) if start.elapsed() < WAIT => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(e) => panic!("R opens its channel: {e}"),
+            }
+        }
+    }
+    let stats = || rig.h.dispatcher.stats();
+    until("the holder made a relay ring for each channel", 40, || {
+        stats().relay_rings >= 2
+    })
+    .await;
+    let side = rig.s.engine.side();
+    until("each is a pinned sink of its route", 20, || {
+        side.list()
+            .iter()
+            .filter(|r| r.sinks.iter().any(|s| s.pinned))
+            .count()
+            >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    const N: usize = 6;
+    for i in 0..N {
+        for (mode, tag) in [(ChannelMode::Latest, "l"), (ChannelMode::Reliable, "r")] {
+            rig.r_heap
+                .emit(
+                    &name(&format!("/m/{tag}{i}")),
+                    Bytes::from(format!("m{tag}{i}")),
+                    options(mode),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let got = messages("app-b", &mut items, 2 * N).await;
+    let texts: BTreeSet<String> = got.iter().map(|(t, ..)| t.clone()).collect();
+    let want: BTreeSet<String> = (0..N)
+        .flat_map(|i| [format!("ml{i}"), format!("mr{i}")])
+        .collect();
+    assert_eq!(
+        texts, want,
+        "both lanes: the datagram channel and the stream channel"
+    );
+    assert!(
+        got.iter().all(|(_, slot, ok)| *slot == 0 && *ok),
+        "verified at the app against the holder's verdict key, R's own slot 0: {got:?}"
+    );
+    assert_eq!(stats().relay_rings, 2);
+    assert!(
+        rig.h.dispatcher.stats().evidence_raised == 0,
+        "no alert was raised"
+    );
+}
+
+// ---- the gates of SHAPES-RING §3.7, with the AEAD in them ----
+
+/// `n` sealed frames of `payload` octets (real AEAD under the channel's key, sequences from 1):
+/// R, a key holder, seals them (`adversary_data_frame`).
+fn sealed(r: &NodeHandle, channel: u64, n: usize, payload: usize) -> Vec<Bytes> {
+    (0..n as u64)
+        .map(|i| {
+            r.adversary_data_frame(channel, 1 + i, 1, &name("/g"), &vec![7u8; payload])
+                .expect("a sealed frame")
+        })
+        .collect()
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    sorted[((sorted.len() - 1) as f64 * p) as usize]
+}
+
+/// Paced at 20 µs, one reader: one-way p50 and p99 in µs, the lane's.
+async fn paced(host: &Arc<RingHost>, tag: &str, frames: &[Bytes], stream: bool) -> (f64, f64) {
+    let (ring, id) = common::ring_name(tag);
+    let offered = host.offer_ring(&ring, id, 9_000).await.expect("a ring");
+    let reader = host
+        .attach_ring(&ring, offered.secret)
+        .await
+        .expect("a reader")
+        .reader;
+    let n = 20_000usize;
+    let reading = tokio::spawn(async move {
+        let mut at = Vec::with_capacity(n);
+        while at.len() < n {
+            let item = if stream {
+                reader.recv_stream().await
+            } else {
+                reader.recv_datagram().await
+            };
+            match item {
+                ndn_heap::RingItem::Frame(_) => at.push(Instant::now()),
+                ndn_heap::RingItem::Gap { missed, .. } => {
+                    // A lapped frame has no arrival: counted as lost, the index moves on.
+                    at.extend(std::iter::repeat_n(Instant::now(), missed as usize));
+                }
+                ndn_heap::RingItem::End { .. } => break,
+            }
+        }
+        at
+    });
+    let mut sent = Vec::with_capacity(n);
+    let start = Instant::now();
+    for i in 0..n {
+        let due = start + Duration::from_micros(20 * i as u64);
+        while Instant::now() < due {
+            std::hint::spin_loop();
+        }
+        sent.push(Instant::now());
+        let frame = frames[i % frames.len()].clone();
+        if stream {
+            offered.carrier.send_stream(frame).await.expect("sent");
+        } else {
+            offered.carrier.try_send_datagram(frame).expect("sent");
+        }
+    }
+    let at = tokio::time::timeout(Duration::from_secs(20), reading)
+        .await
+        .expect("the reader finished")
+        .unwrap();
+    let mut lat: Vec<f64> = at
+        .iter()
+        .zip(&sent)
+        .map(|(r, s)| r.saturating_duration_since(*s).as_secs_f64() * 1e6)
+        .collect();
+    lat.sort_by(f64::total_cmp);
+    (percentile(&lat, 0.5), percentile(&lat, 0.99))
+}
+
+/// Back to back for 2 s with `readers` readers: (writer frames/s, per-reader received + lapped
+/// sums, published, `write(2)`s per published frame).
+async fn flat_out(
+    host: &Arc<RingHost>,
+    tag: &str,
+    frames: &[Bytes],
+    stream: bool,
+    readers: usize,
+) -> (f64, Vec<(u64, u64)>, u64, f64) {
+    let (ring, id) = common::ring_name(tag);
+    let offered = host.offer_ring(&ring, id, 9_000).await.expect("a ring");
+    let mut tasks = Vec::new();
+    for _ in 0..readers {
+        let reader = host
+            .attach_ring(&ring, offered.secret)
+            .await
+            .expect("a reader")
+            .reader;
+        tasks.push(tokio::spawn(async move {
+            let (mut got, mut lapped) = (0u64, 0u64);
+            loop {
+                let item = if stream {
+                    reader.recv_stream().await
+                } else {
+                    reader.recv_datagram().await
+                };
+                match item {
+                    ndn_heap::RingItem::Frame(_) => got += 1,
+                    ndn_heap::RingItem::Gap { missed, .. } => lapped += missed,
+                    ndn_heap::RingItem::End { .. } => return (got, lapped),
+                }
+            }
+        }));
+    }
+    let counted = host.ring(&ring).expect("the ring");
+    let start = Instant::now();
+    let mut i = 0usize;
+    while start.elapsed() < Duration::from_secs(2) {
+        let frame = frames[i % frames.len()].clone();
+        i += 1;
+        if stream {
+            offered.carrier.send_stream(frame).await.expect("sent");
+        } else {
+            let _ = offered.carrier.try_send_datagram(frame);
+            if i.is_multiple_of(256) {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+    let took = start.elapsed().as_secs_f64();
+    let stats = counted.stats();
+    let published = if stream {
+        stats.stream_published
+    } else {
+        stats.published
+    };
+    // The end of stream follows the last frame: each reader reads to its end.
+    drop(counted);
+    drop(offered);
+    let mut per = Vec::new();
+    for t in tasks {
+        per.push(
+            tokio::time::timeout(Duration::from_secs(20), t)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    (
+        published as f64 / took,
+        per,
+        published,
+        stats.wakes as f64 / published.max(1) as f64,
+    )
+}
+
+#[ignore = "release-mode measurement: cargo test --release -p ndn-ring-host --test attach_rings -- --ignored the_gates --nocapture"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_gates_of_3_7_hold_with_sealed_frames() {
+    let rig = Rig::new().await;
+    let (a1, a2) = (
+        rig.app("g-latest", false).await,
+        rig.app("g-reliable", false).await,
+    );
+    for (app, mode) in [(&a1, ChannelMode::Latest), (&a2, ChannelMode::Reliable)] {
+        app.heap
+            .emit(&name("/open"), Bytes::from_static(b"open"), options(mode))
+            .await
+            .unwrap();
+    }
+    let (d_info, s_info) = (
+        rig.ask(ChannelMode::Latest).await,
+        rig.ask(ChannelMode::Reliable).await,
+    );
+    let r = rig.r.node.handle();
+    let host = Arc::new(RingHost::new(
+        RingHostConfig {
+            local_only: true,
+            ..RingHostConfig::default()
+        },
+        None,
+    ));
+    let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    eprintln!(
+        "GATES machine: {} CPUs, load average at start: {}",
+        std::thread::available_parallelism().map_or(0, |n| n.get()),
+        load.trim()
+    );
+    for payload in [64usize, 1_000] {
+        let d = sealed(&r, d_info.channel, 4_096, payload);
+        let s = sealed(&r, s_info.channel, 4_096, payload);
+        eprintln!(
+            "GATES sealed frame sizes: payload {payload} B -> D frame {} octets, S frame {} octets",
+            d[0].len(),
+            s[0].len()
+        );
+        let (p50, p99) = paced(&host, &format!("gd{payload}"), &d, false).await;
+        eprintln!("GATES D one reader paced 20 us, {payload} B: p50 {p50:.2} us, p99 {p99:.2} us");
+        let (p50s, p99s) = paced(&host, &format!("gs{payload}"), &s, true).await;
+        eprintln!(
+            "GATES S one reader paced 20 us, {payload} B: p50 {p50s:.2} us, p99 {p99s:.2} us"
+        );
+        for readers in [1usize, 4] {
+            let (rate, per, published, wakes) =
+                flat_out(&host, &format!("gf{payload}-{readers}"), &d, false, readers).await;
+            let accounted: Vec<_> = per.iter().map(|(g, l)| g + l).collect();
+            eprintln!(
+                "GATES D back to back, {readers} reader(s), {payload} B: writer {:.2} M frames/s, \
+                 published {published}, per reader received+lapped {accounted:?} (lapped {:?}), \
+                 write(2) per frame {wakes:.5}",
+                rate / 1e6,
+                per.iter().map(|(_, l)| *l).collect::<Vec<_>>()
+            );
+            let (rate, per, published, wakes) =
+                flat_out(&host, &format!("gg{payload}-{readers}"), &s, true, readers).await;
+            eprintln!(
+                "GATES S back to back, {readers} reader(s), {payload} B: writer {:.2} M frames/s \
+                 (delivered {:.2} M/s), per reader received {:?}, write(2) per frame {wakes:.5}",
+                rate / 1e6,
+                rate * readers as f64 / 1e6,
+                per.iter().map(|(g, _)| *g).collect::<Vec<_>>()
+            );
+            let _ = published;
+        }
+    }
+
+    // S, a reader stopped: how long the writer waits for it, and the rate after.
+    let s = sealed(&r, s_info.channel, 4_096, 1_000);
+    let (ring, id) = common::ring_name("gdemote");
+    let offered = host.offer_ring(&ring, id, 9_000).await.expect("a ring");
+    let stopped = host
+        .attach_ring(&ring, offered.secret)
+        .await
+        .unwrap()
+        .reader;
+    let flowing = host
+        .attach_ring(&ring, offered.secret)
+        .await
+        .unwrap()
+        .reader;
+    let counting = tokio::spawn(async move {
+        let mut got = 0u64;
+        while let ndn_heap::RingItem::Frame(_) = flowing.recv_stream().await {
+            got += 1;
+        }
+        got
+    });
+    let (mut stall, mut frames_after, mut after_since) = (None, 0u64, None);
+    let start = Instant::now();
+    let mut i = 0usize;
+    while start.elapsed() < Duration::from_secs(8) {
+        let one = Instant::now();
+        offered
+            .carrier
+            .send_stream(s[i % s.len()].clone())
+            .await
+            .expect("sent");
+        i += 1;
+        if stall.is_none() && one.elapsed() > Duration::from_millis(500) {
+            stall = Some(one.elapsed());
+            after_since = Some(Instant::now());
+        } else if let Some(since) = after_since {
+            frames_after += 1;
+            if since.elapsed() > Duration::from_secs(1) {
+                break;
+            }
+        }
+    }
+    let rate_after = after_since.map_or(0.0, |s| frames_after as f64 / s.elapsed().as_secs_f64());
+    eprintln!(
+        "GATES S reader stopped: the writer waited {stall:?} (target 2 s +- 0.5 s), then {:.2} M frames/s",
+        rate_after / 1e6
+    );
+    drop(stopped);
+    drop(offered);
+    let _ = counting.await;
+    assert!(
+        stall.is_some_and(|s| s > Duration::from_millis(1_500) && s < Duration::from_millis(2_500)),
+        "the stopped reader is demoted at 2 s +- 0.5 s: {stall:?}"
     );
 }
