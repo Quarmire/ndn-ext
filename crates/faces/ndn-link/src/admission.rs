@@ -2068,6 +2068,28 @@ mod tests {
         assert!(in_enrollment(&off, &ns, &n("/home/CA/NEW"), false));
     }
 
+    /// SHAPES-R2R3 §2.5 step 3/4/7: a relay's enrollment link carries a
+    /// pairing code's hint record `/<ns>/CA/32=hint/<T>` (it is under the CA
+    /// endpoint) as well as NDNCERT, and nothing else of the namespace's
+    /// `32=hint` family.
+    #[test]
+    fn a_relay_enrollment_link_carries_the_pairing_hint_under_the_ca_endpoint() {
+        let keyring = keyring_with(
+            SignedTrustContext::hierarchical(n("/home"))
+                .with_version(1)
+                .with_ca_endpoint(n("/home/CA")),
+        );
+        let ns = [n("/home")];
+        for (name, carried) in [
+            (n("/home/CA/32=hint/tok"), true),
+            (n("/home/CA/INFO"), true),
+            (n("/home/CA/NEW"), true),
+            (n("/home/admin/laptop/32=hint/tok"), false),
+        ] {
+            assert_eq!(in_enrollment(&keyring, &ns, &name, true), carried, "{name}");
+        }
+    }
+
     /// Trust data: a keyring, this device's own chain, and at most one
     /// certificate of a peer's key it knows.
     struct Bare(Arc<Keyring>, Option<Certificate>, Vec<Bytes>);

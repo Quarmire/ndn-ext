@@ -400,6 +400,34 @@ mod tests {
         );
     }
 
+    /// SHAPES-R2R3 §2.5 assumed a relay holding the CA device's full link
+    /// routes the CA endpoint `/<ns>/CA` toward it. It does not: an admin or
+    /// member device that links in is routed by its device name (and its
+    /// namespace's sync group) alone, so an Interest for `/<ns>/CA/…` that a
+    /// phone sends on an enrollment link at the relay (which installs no
+    /// routes) reaches the CA only over a route the relay is given otherwise
+    /// (a `[[route]]`, or the peer entry's `routes`).
+    #[test]
+    fn pair_over_relay_routes_no_ca_endpoint_over_the_ca_devices_link() {
+        let peers = Peers::new(Vec::new());
+        for (device, role) in [
+            ("/home/admin/laptop", Role::Admin),
+            ("/home/member/laptop", Role::Member),
+        ] {
+            let laptop = admitted(None, Some(id(device, role)), None);
+            assert_eq!(
+                routes_for(&peers, &laptop, false, None),
+                [route(device, 0), route("/home/32=sync", 0)]
+            );
+        }
+        // A peer entry's `routes` is what routes the CA endpoint there.
+        let mut entry = spec("/home/admin/laptop", None);
+        entry.routes = Some(vec![n("/home/admin/laptop"), n("/home/CA")]);
+        let peers = Peers::new(vec![entry]);
+        let laptop = admitted(Some(0), Some(id("/home/admin/laptop", Role::Admin)), None);
+        assert!(routes_for(&peers, &laptop, false, None).contains(&route("/home/CA", 0)));
+    }
+
     /// The group of each namespace the peer was admitted in goes over the
     /// link once, whatever its name's length: a held one's, and a served
     /// one's (a namespace this device carries without holding it).
