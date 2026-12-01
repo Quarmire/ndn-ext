@@ -419,6 +419,7 @@ mod tests {
         let ca = CaHolding {
             endpoint: n("/home/CA"),
             certificates: vec![n("/home/CA/KEY/ca/NA/v=1")],
+            lapses: None,
         };
         let mut laptop = admitted(None, Some(id("/home/admin/laptop", Role::Admin)), None);
         assert_eq!(

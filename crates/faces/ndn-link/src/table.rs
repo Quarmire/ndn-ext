@@ -805,7 +805,7 @@ impl LinkTable {
     /// membership still admits stays, losing the routes of that identity
     /// (returned, for the caller to take from the forwarder).
     pub(crate) fn close_revoked(&self, ctx: &Arc<SignedTrustContext>) -> Vec<Dropped> {
-        let dropped = self.drop_identities(
+        self.drop_identities(
             CloseReason::Revoked,
             |id| {
                 if !id.device.has_prefix(ctx.namespace()) {
@@ -823,48 +823,43 @@ impl LinkTable {
                     })
             },
             None,
-        );
-        self.relink_revoked_ca(ctx);
-        dropped
+        )
     }
 
-    /// `ctx`, newly adopted, revokes the certificate (or an issuer of it) of
-    /// a CA key a link's peer proved: close every path of that link, which
-    /// takes the CA endpoint's route with its faces, and mark its peer to be
-    /// dialled again ([`CloseReason::Enrolled`], transient), so the device
-    /// links again and is routed only what it still proves.
-    fn relink_revoked_ca(&self, ctx: &SignedTrustContext) {
-        let mut closing = Vec::new();
-        {
-            let live = self.live.lock();
-            for link in live.values() {
-                let Some(revoked) = link
-                    .ca
-                    .iter()
-                    .filter(|c| c.endpoint.has_prefix(ctx.namespace()))
-                    .flat_map(|c| c.certificates.iter())
-                    .find(|c| ctx.is_revoked(c))
-                else {
-                    continue;
-                };
-                let text = format!(
-                    "the CA certificate {revoked} is revoked in {} (trust context v{}); the link \
-                     is made again without its CA route",
-                    ctx.namespace(),
-                    ctx.version()
-                );
-                for p in &link.paths {
-                    closing.push((p.path.handle.clone(), p.path.face, link.peer, text.clone()));
+    /// Take from each link the CA endpoints `ended` gives a reason for
+    /// ([`CaHolding::lapse`], [`CaHolding::ended_by`]): the link stays, its
+    /// paths losing the endpoint's route. Returns the routes each face
+    /// loses, for the caller to take from the forwarder.
+    pub(crate) fn end_ca_routes(
+        &self,
+        ended: impl Fn(&CaHolding) -> Option<String>,
+    ) -> Vec<(FaceId, Vec<Name>)> {
+        let mut gone: Vec<(FaceId, Vec<Name>)> = Vec::new();
+        let mut live = self.live.lock();
+        for link in live.values_mut() {
+            let mut endpoints = Vec::new();
+            link.ca.retain(|holding| match ended(holding) {
+                Some(text) => {
+                    for p in &link.paths {
+                        tracing::warn!(target: "face.quic", face = p.path.face.0, "{text}");
+                    }
+                    endpoints.push(holding.endpoint.clone());
+                    false
+                }
+                None => true,
+            });
+            if endpoints.is_empty() {
+                continue;
+            }
+            for p in &mut link.paths {
+                let before = p.path.routes.len();
+                p.path.routes.retain(|r| !endpoints.contains(&r.prefix));
+                if p.path.routes.len() != before {
+                    gone.push((p.path.face, endpoints.clone()));
                 }
             }
         }
-        self.relink
-            .lock()
-            .extend(closing.iter().filter_map(|(_, _, peer, _)| *peer));
-        for (handle, face, _, text) in closing {
-            tracing::warn!(target: "face.quic", face = face.0, "{text}");
-            handle.close(CloseReason::Enrolled, &text);
-        }
+        gone
     }
 
     /// The certificate of an identity of a live link lapsed (the clock passed
@@ -876,13 +871,17 @@ impl LinkTable {
         self.drop_identities(CloseReason::Unrecognized, |id| id.lapse(now), Some(RENEW))
     }
 
-    /// When the first certificate of an identity of a live link lapses.
+    /// When the first certificate of an identity, or of a CA holding, of a
+    /// live link lapses.
     pub(crate) fn next_lapse(&self) -> Option<SystemTime> {
         self.live
             .lock()
             .values()
-            .flat_map(|link| link.identities.iter())
-            .filter_map(|id| id.lapses.as_ref().map(|(_, at)| *at))
+            .flat_map(|link| {
+                let ids = link.identities.iter().filter_map(|id| id.lapses.as_ref());
+                ids.chain(link.ca.iter().filter_map(|c| c.lapses.as_ref()))
+            })
+            .map(|(_, at)| *at)
             .min()
     }
 

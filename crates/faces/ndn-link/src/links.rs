@@ -247,11 +247,13 @@ impl Links {
             }
         });
         // A new version may advertise other relays or pair other roles. The
-        // keyring may adopt on any thread: the work goes to this runtime.
+        // keyring may adopt on any thread: the work goes to this runtime. The
+        // CA routes are judged again against it at once.
         let weak = Arc::downgrade(&links);
         let runtime = tokio::runtime::Handle::current();
-        links.trust.keyring().on_adoption(move |_| {
+        links.trust.keyring().on_adoption(move |ctx| {
             if let Some(links) = weak.upgrade() {
+                links.ca_routes_ended(links.table.end_ca_routes(|c| c.ended_by(ctx)));
                 runtime.spawn(async move {
                     links.sync_namespace_relays();
                     links.followed_changed();
@@ -495,13 +497,24 @@ impl Links {
         }
     }
 
+    /// The CA endpoint routes links lost (a CA certificate lapsed, or an
+    /// adopted version names the endpoint no longer or revokes the CA
+    /// certificate): taken from the forwarder; the links stay.
+    fn ca_routes_ended(&self, gone: Vec<(FaceId, Vec<Name>)>) {
+        for (face, prefixes) in &gone {
+            self.faces.remove_routes(*face, prefixes);
+        }
+    }
+
     /// Starts the one task that ends the links of lapsed certificates: the
     /// certificate that admitted a link was valid at its hello, and a link that
     /// stands for longer than that keeps an identity it no longer has, so the
-    /// task sleeps until the first NotAfter of the identities of the live links (a
-    /// minute at most at a time, the wall clock read again at each wake:
-    /// [`SLEEP_MAX`](crate::grants)) and wakes when a link is admitted. A link
-    /// closed says which certificate lapsed and what to do ([`Identity::lapse`]).
+    /// task sleeps until the first NotAfter of the identities and CA holdings of
+    /// the live links (a minute at most at a time, the wall clock read again at
+    /// each wake: [`SLEEP_MAX`](crate::grants)) and wakes when a link is admitted.
+    /// A link closed says which certificate lapsed and what to do
+    /// ([`Identity::lapse`]); a lapsed CA certificate takes only its endpoint's
+    /// route ([`CaHolding::lapse`](crate::admission::CaHolding::lapse)).
     pub(crate) fn spawn_certificate_expiry(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         let cancel = self.cancel_token().clone();
@@ -529,7 +542,9 @@ impl Links {
                     () = sleep => {}
                 }
                 let Some(links) = weak.upgrade() else { return };
-                links.dropped(links.table.close_lapsed(SystemTime::now()));
+                let now = SystemTime::now();
+                links.dropped(links.table.close_lapsed(now));
+                links.ca_routes_ended(links.table.end_ca_routes(|c| c.lapse(now)));
             }
         });
     }

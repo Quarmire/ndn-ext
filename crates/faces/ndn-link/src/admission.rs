@@ -113,7 +113,9 @@ pub(crate) struct Proven {
 /// holds (ndn-link.md §10 "CA routes"): a membership whose certificate is
 /// that endpoint's (`<endpoint>/KEY/…`), bound to this connection by its
 /// key, currently valid, chaining to the held context's anchor and not
-/// revoked by it, nor any issuer of it.
+/// revoked by it, nor any issuer of it. The route lasts while that holds:
+/// it ends at the first lapse of the chain, and when an adopted version no
+/// longer names the endpoint or revokes a certificate of the chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CaHolding {
     /// The endpoint, as the held context names it.
@@ -121,6 +123,56 @@ pub(crate) struct CaHolding {
     /// The CA certificate's name, then its issuers' (a revocation of any
     /// ends the route).
     pub(crate) certificates: Vec<Name>,
+    /// The certificate of the chain that lapses first, and its NotAfter:
+    /// the route ends then.
+    pub(crate) lapses: Option<(Name, SystemTime)>,
+}
+
+impl CaHolding {
+    /// Why this holding no longer routes its endpoint at `now`, when a
+    /// certificate of its chain lapsed.
+    pub(crate) fn lapse(&self, now: SystemTime) -> Option<String> {
+        let (certificate, at) = self.lapses.as_ref()?;
+        (now > *at).then(|| {
+            format!(
+                "the CA certificate chain's {certificate} lapsed at {} (its NotAfter), so the \
+                 link routes {} no longer; the CA's device links again with a renewed CA \
+                 certificate to be routed it",
+                crate::grants::utc(*at),
+                self.endpoint
+            )
+        })
+    }
+
+    /// Why this holding no longer routes its endpoint under `ctx`, newly
+    /// adopted for the endpoint's namespace: it names the endpoint no
+    /// longer, or revokes a certificate of the chain.
+    pub(crate) fn ended_by(&self, ctx: &SignedTrustContext) -> Option<String> {
+        if !self.endpoint.has_prefix(ctx.namespace()) {
+            return None;
+        }
+        if !ctx.ca_endpoints().contains(&self.endpoint) {
+            return Some(format!(
+                "{} (trust context v{}) names {} as a CA endpoint no longer, so the link routes \
+                 it no longer",
+                ctx.namespace(),
+                ctx.version(),
+                self.endpoint
+            ));
+        }
+        self.certificates
+            .iter()
+            .find(|c| ctx.is_revoked(c))
+            .map(|revoked| {
+                format!(
+                    "the CA certificate {revoked} is revoked in {} (trust context v{}), so the \
+                     link routes {} no longer",
+                    ctx.namespace(),
+                    ctx.version(),
+                    self.endpoint
+                )
+            })
+    }
 }
 
 /// Why a peer's certificate identifies nobody.
@@ -606,6 +658,7 @@ impl Judge<'_> {
         Ok(CaHolding {
             endpoint,
             certificates,
+            lapses: first_lapse(leaf, &chain),
         })
     }
 

@@ -50,17 +50,23 @@ async fn certificate(
     issuer: &Ed25519Signer,
     issuer_id: &str,
 ) -> Bytes {
-    let hour = 3_600_000_000_000;
+    certificate_until(key, public_key, issuer, issuer_id, now_ns() + 24 * HOUR).await
+}
+
+const HOUR: u64 = 3_600_000_000_000;
+
+/// The same, valid from an hour ago until `not_after` (ns since the epoch).
+async fn certificate_until(
+    key: &Name,
+    public_key: [u8; 32],
+    issuer: &Ed25519Signer,
+    issuer_id: &str,
+    not_after: u64,
+) -> Bytes {
     let name = ndn_security::cert_name::new_cert_name(key, issuer_id);
-    encode_cert_data(
-        &name,
-        &public_key,
-        issuer,
-        now_ns() - hour,
-        now_ns() + 24 * hour,
-    )
-    .await
-    .unwrap()
+    encode_cert_data(&name, &public_key, issuer, now_ns() - HOUR, not_after)
+        .await
+        .unwrap()
 }
 
 /// A namespace as `ndn-cert` makes one: a root key with its self-signed
@@ -125,13 +131,26 @@ impl Namespace {
 
     /// Its trust context at `version`, revoking `revoked` when given.
     fn context_revoking(&self, version: u64, revoked: Option<&str>) -> Arc<SignedTrustContext> {
+        self.context_with(version, revoked, true)
+    }
+
+    /// Its trust context at `version`, revoking `revoked` when given, naming
+    /// its CA endpoint `<ns>/CA` when `ca`.
+    fn context_with(
+        &self,
+        version: u64,
+        revoked: Option<&str>,
+        ca: bool,
+    ) -> Arc<SignedTrustContext> {
         let schema = ndn_cert::namespace_schema(&self.name).unwrap();
         let mut ctx = SignedTrustContext::hierarchical(self.name.clone())
             .with_schema_blobs(schema.blobs())
             .unwrap()
             .schema_authoritative()
-            .with_ca_endpoint(self.name.clone().append("CA"))
             .with_version(version);
+        if ca {
+            ctx = ctx.with_ca_endpoint(self.name.clone().append("CA"));
+        }
         if let Some(name) = revoked {
             ctx = ctx.with_revocation(n(name));
         }
@@ -805,6 +824,75 @@ async fn pair_over_relay_routes_ca_endpoint_to_the_device_holding_the_ca_key() {
     at_relay
         .settles("the CA route goes with the revoked CA certificate", |r| {
             !r.routed().contains(&n("/a/CA")) && r.routed().contains(&n("/a/member/desk"))
+        })
+        .await;
+    cancel.cancel();
+}
+
+/// The relay of A and the laptop running A's CA, linked, the relay routing
+/// `/a/CA` to the laptop: its CA certificate (of the key `/a/CA/KEY/ca2`)
+/// is valid until `not_after`. Returns the relay's keyring
+/// and forwarder, and the devices' links (kept up while held).
+async fn ca_routed_at_relay(
+    a: &Namespace,
+    not_after: u64,
+    cancel: &CancellationToken,
+) -> (Arc<Keyring>, Arc<Recorder>, Vec<Arc<Links>>) {
+    let root = Ed25519Signer::from_seed(&[10; 32], n("/a/KEY/root"));
+    let ca = Ed25519Signer::from_seed(&[44; 32], n("/a/CA/KEY/ca2"));
+    let ca_cert =
+        certificate_until(ca.key_name(), ca.public_key_bytes(), &root, "NA", not_after).await;
+    let relay_key = a.device("node", "relay", 91).await;
+    let trust = Trust::new(&[a], relay_key.chain.clone(), Vec::new());
+    let keyring = Arc::clone(&trust.keyring);
+    let (relay, at_relay, addr) = start(relay_key.link_key(), trust, Vec::new(), true, cancel);
+    let laptop = a.device("admin", "laptop", 14).await;
+    let (laptop, _, _) = start(
+        laptop.link_key(),
+        Trust::new(&[a], laptop.chain.clone(), Vec::new()).running_ca(a, ca, ca_cert),
+        vec![relay_peer("/a/node/relay", addr)],
+        false,
+        cancel,
+    );
+    at_relay
+        .settles("the relay routes the CA endpoint to the laptop", |r| {
+            r.sorted_routes() == sorted(&["/a/admin/laptop", "/a/CA", "/a/32=sync"])
+        })
+        .await;
+    (keyring, at_relay, vec![relay, laptop])
+}
+
+/// Finding 6: the CA route is judged from the CA certificate's signed
+/// validity, not only at hello: once its NotAfter passes, the relay takes
+/// `/a/CA` from the link, which stays for the laptop's own certificate.
+#[tokio::test]
+async fn a_ca_route_ends_when_the_ca_certificate_lapses() {
+    let cancel = CancellationToken::new();
+    let a = namespace("/a", 10).await;
+    let lapses = now_ns() + 2_000_000_000;
+    let (_keyring, at_relay, _links) = ca_routed_at_relay(&a, lapses, &cancel).await;
+    at_relay
+        .settles("the CA route goes when the CA certificate lapses", |r| {
+            r.sorted_routes() == sorted(&["/a/admin/laptop", "/a/32=sync"])
+        })
+        .await;
+    cancel.cancel();
+}
+
+/// Finding 6: a newer context that no longer names `/a/CA` as a CA endpoint
+/// ends the route: the holding is judged again against each adopted
+/// version.
+#[tokio::test]
+async fn a_context_dropping_the_ca_endpoint_removes_the_route() {
+    let cancel = CancellationToken::new();
+    let a = namespace("/a", 10).await;
+    let (keyring, at_relay, _links) = ca_routed_at_relay(&a, now_ns() + HOUR, &cancel).await;
+    keyring
+        .adopt_update(a.context_with(2, None, false))
+        .unwrap();
+    at_relay
+        .settles("the CA route goes with the CA endpoint", |r| {
+            !r.routed().contains(&n("/a/CA")) && r.routed().contains(&n("/a/admin/laptop"))
         })
         .await;
     cancel.cancel();
