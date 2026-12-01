@@ -763,6 +763,43 @@ async fn an_attached_app_emits_and_a_remote_device_gets_verified_items_through_t
     emits_and_a_remote_device_gets_verified_items(ChannelMode::Window).await;
 }
 
+/// The holder's witness attaches to the app's ring while it opens the channel, and the first
+/// remote receiver asks at once: the witness is not the receiver the welcome waits for. The
+/// welcome (HELLO, the binds) goes out when R's own route is up, and R reads every message,
+/// verified, from the first. (The witness used to be credited as that receiver: the welcome was
+/// written at once, before R's route was up, and the forwarder dropped it.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_witnessed_apps_first_remote_receiver_is_welcomed_though_the_witness_attached_just_before()
+ {
+    let rig = Rig::new().await;
+    let a = rig.app("app-w", true).await;
+    let mut verified = live(&rig.r_heap, Trust::Verified);
+    a.heap
+        .emit(
+            &name("/open"),
+            Bytes::from_static(b"open"),
+            options(ChannelMode::Reliable),
+        )
+        .await
+        .expect("the first emission opens the channel");
+    // R asks at once: inside the welcome gate's 250 ms credit window of the witness's attach.
+    let info = rig.ask(ChannelMode::Reliable).await;
+    assert!(info.delegated);
+    rig.routed(&info).await;
+    const N: usize = 8;
+    emit_run(&a, ChannelMode::Reliable, 0, N).await;
+    let at_r = messages("R verified", &mut verified, N).await;
+    assert!(
+        at_r.iter().all(|(_, slot, ok)| *slot == 1 && *ok),
+        "every message verified from the first: {at_r:?}"
+    );
+    assert_eq!(
+        a.ring().attaches(),
+        0,
+        "the holder's witness is the only reader of the ring and is no attach"
+    );
+}
+
 /// What a node's receiver counted, by name (node-wide).
 fn counter(handle: &NodeHandle, which: &str) -> u64 {
     handle

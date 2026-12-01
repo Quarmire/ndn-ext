@@ -108,7 +108,8 @@ pub use spsc::{
     BroadcastReader, BroadcastWriter, RING_HOLD_FRESH, RING_HOLD_MAX, RING_LOSSY_BASE,
     RING_LOSSY_MAX, RING_MAX_READERS, RING_READMIT_WITHIN, RING_RELAY_HOLD_MAX, RING_WATCHDOG,
     RingAccess, RingFds, RingRole, RingTiming, STREAM_FRAME_MAX, STREAM_SLOT_SIZE, STREAM_SLOTS,
-    StreamGap, StreamItem, StreamRefusal, connect_broadcast_handoff, serve_broadcast_handoff,
+    StreamGap, StreamItem, StreamRefusal, connect_broadcast_handoff, connect_broadcast_handoff_as,
+    serve_broadcast_handoff,
 };
 
 /// The channel ring as a face ([`ring_carrier`]).

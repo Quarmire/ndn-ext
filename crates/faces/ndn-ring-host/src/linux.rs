@@ -72,10 +72,12 @@ impl State {
     }
 }
 
-/// `text` as a log line may carry it: no control characters, at most 255 characters. Owner-supplied
-/// text (a ring's refusal) is shown to the user verbatim and logged only through this.
+/// `text` as a log line may carry it: the heap's one cleaner of a peer's words
+/// ([`ndn_heap::peer_words`]: escape sequences, controls and bidirectional marks removed, one line)
+/// cut to 255 characters. Owner-supplied text (a ring's refusal) is cleaned the same way where the
+/// heap shows it to a person (`RingRefused`'s `Display`), and logged only through this.
 pub(crate) fn log_safe(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).take(255).collect()
+    ndn_heap::peer_words(text).chars().take(255).collect()
 }
 
 pub(crate) fn random() -> Result<Zeroizing<[u8; 32]>, RingRefused> {
@@ -140,7 +142,8 @@ pub(crate) fn attach_refused(error: RingError) -> RingRefused {
     match error {
         RingError::NotHere(_) => RingRefused::NotHere,
         RingError::Refused => RingRefused::Refused,
-        // The owner's reason, verbatim to the user; the log has it cleaned.
+        // The owner's reason: the heap cleans it where it shows it to a person
+        // (`RingRefused`'s `Display`), and the log has it through `log_safe`.
         RingError::Declined(why) => {
             tracing::debug!("a ring's owner declined the attach: {}", log_safe(&why));
             RingRefused::Declined(why)
@@ -333,11 +336,39 @@ pub(crate) async fn attach(
     ring: &Name,
     secret: [u8; 32],
 ) -> Result<RingAttached, RingRefused> {
+    attach_as(host, ring, secret, false).await
+}
+
+/// [`attach`] as the holder's **witness** of an attached app's ring: the owner gives it a reader's
+/// place and does not count it as an attach, so the ring's welcome gate does not take it for a
+/// receiver that came (`ndn_face_shm::RingRole::Witness`).
+pub(crate) async fn attach_witness(
+    host: &RingHost,
+    ring: &Name,
+    secret: [u8; 32],
+) -> Result<RingAttached, RingRefused> {
+    attach_as(host, ring, secret, true).await
+}
+
+async fn attach_as(
+    host: &RingHost,
+    ring: &Name,
+    secret: [u8; 32],
+    witness: bool,
+) -> Result<RingAttached, RingRefused> {
     let secret = Zeroizing::new(secret);
     reachable(host, ring).await?;
     let ingress = host.state().next_ingress.fetch_add(1, Ordering::Relaxed);
     let face = with_one_retry(RETRY_PAUSE, || {
-        RingFace::attach(FaceId(ingress), ring, &secret[..])
+        let id = FaceId(ingress);
+        let secret = &secret;
+        async move {
+            if witness {
+                RingFace::attach_witness(id, ring, &secret[..]).await
+            } else {
+                RingFace::attach(id, ring, &secret[..]).await
+            }
+        }
     })
     .await
     .map_err(attach_refused)?;
@@ -385,10 +416,23 @@ mod tests {
     /// F8: what goes into a log line has no control characters and is at most 255 characters.
     #[test]
     fn owner_text_is_cleaned_for_the_log() {
-        assert_eq!(log_safe("a\u{1b}[31mb\nc\u{7}d"), "a[31mbcd");
+        assert_eq!(log_safe("a\u{1b}[31mb\nc\u{7}d"), "ab cd");
         let long = "x".repeat(1_000);
         assert_eq!(log_safe(&long).len(), 255);
         assert_eq!(log_safe("plain words"), "plain words");
+    }
+
+    /// The owner of a ring is another program: what it says it declined with reaches a person
+    /// through the heap's words of `RingRefused`, clean of escapes and controls.
+    #[test]
+    fn an_owners_decline_reaches_a_person_clean() {
+        let refused = attach_refused(RingError::Declined(
+            "no\u{1b}[31m thanks\u{1b}]0;title\u{7}\u{202e}!\nreader slots".into(),
+        ));
+        let words = refused.to_string();
+        assert!(!words.chars().any(char::is_control), "{words:?}");
+        assert!(!words.contains('\u{202e}'), "{words:?}");
+        assert!(words.contains("no thanks!"), "{words:?}");
     }
 
     /// F10: refused when the descriptors in use, the ring's and the margin pass the limit.

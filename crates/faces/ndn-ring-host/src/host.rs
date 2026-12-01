@@ -99,6 +99,15 @@ impl CarrierHost for RingHost {
         Box::pin(async move { crate::linux::attach(self, &ring, secret).await })
     }
 
+    fn attach_witness(
+        &self,
+        ring: &Name,
+        secret: [u8; 32],
+    ) -> CarrierFuture<'_, Result<RingAttached, RingRefused>> {
+        let ring = ring.clone();
+        Box::pin(async move { crate::linux::attach_witness(self, &ring, secret).await })
+    }
+
     fn attach_relay(
         &self,
         ring: &Name,

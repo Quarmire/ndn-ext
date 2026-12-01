@@ -138,6 +138,33 @@ fn the_owners_own_user_is_served_with_no_list() {
     assert_eq!(w.consumer_count(), 1);
 }
 
+/// The holder's witness attaches over the handshake as an audience reader the owner does not count
+/// as an attach: the writer's welcome gate reads the count as "a receiver came".
+#[test]
+fn a_witness_is_given_a_place_and_is_not_counted_as_an_attach() {
+    let w = ring();
+    let s = drive(
+        &w,
+        &RingAccess::default(),
+        me(),
+        RingRole::Witness.code(),
+        None,
+    );
+    assert_eq!(s.wrote.first(), Some(&GO_ON));
+    assert!(s.outcome.is_ok());
+    assert_eq!(w.consumer_count(), 1, "it has a reader's place");
+    assert_eq!(w.attaches(), 0, "and is no receiver that came");
+    let audience = drive(
+        &w,
+        &RingAccess::default(),
+        me(),
+        RingRole::Audience.code(),
+        None,
+    );
+    assert!(audience.outcome.is_ok());
+    assert_eq!(w.attaches(), 1, "an audience reader is counted");
+}
+
 #[test]
 fn a_role_the_owner_does_not_know_is_refused_before_a_place_is_made() {
     let w = ring();

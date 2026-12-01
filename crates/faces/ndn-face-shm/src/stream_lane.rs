@@ -135,6 +135,12 @@ pub enum RingRole {
     /// The relay slot, the forwarder that carries the ring's frames to links: it may declare a wait
     /// on its own sinks, which the writer does not count as a stall while it is fresh.
     Relay,
+    /// The holder's own reader of an attached app's ring (SHAPES-RING §6.5, witness mode): an
+    /// audience reader in every way but one, it is **not counted as an attach**. The writer's
+    /// welcome gate reads that count as "a receiver came" (§4.3), and the holder's witness is
+    /// no receiver: counting it paid a welcome that was written before its receiver's route
+    /// was up.
+    Witness,
 }
 
 impl RingRole {
@@ -142,12 +148,14 @@ impl RingRole {
         match self {
             RingRole::Audience => 0,
             RingRole::Relay => 1,
+            RingRole::Witness => 2,
         }
     }
     pub(super) fn from_code(c: u8) -> Option<Self> {
         match c {
             0 => Some(RingRole::Audience),
             1 => Some(RingRole::Relay),
+            2 => Some(RingRole::Witness),
             _ => None,
         }
     }

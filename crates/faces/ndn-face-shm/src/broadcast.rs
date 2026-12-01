@@ -409,7 +409,7 @@ impl BroadcastWriter {
     ) -> Result<RingFds, ShmError> {
         let mut st = self.state();
         st.consumers.retain(|c| !pipe_reader_gone(&c.pipe));
-        if role == RingRole::Audience
+        if role != RingRole::Relay
             && self.relay_reserved.load(Ordering::Relaxed)
             && st.consumers.len() + 1 >= self.max_consumers as usize
             && st.consumers.iter().all(|c| c.role != RingRole::Relay)
@@ -470,6 +470,7 @@ impl BroadcastWriter {
             RingRole::Relay => {
                 self.relay_slots.fetch_add(1, Ordering::AcqRel);
             }
+            RingRole::Witness => {}
         }
         st.safe_until = 0;
         st.consumers.push(Consumer {
@@ -1724,10 +1725,24 @@ pub fn connect_broadcast_handoff(
     token: &ShmToken,
     relay: Option<&ShmToken>,
 ) -> Result<RingFds, ShmError> {
+    connect_broadcast_handoff_as(path, token, relay, false)
+}
+
+/// [`connect_broadcast_handoff`], asking for the [`RingRole::Witness`] role when `witness` is set
+/// (an audience reader that the writer does not count as an attach). `witness` and `relay` are
+/// not asked together: the relay role is asked when `relay` is given.
+pub fn connect_broadcast_handoff_as(
+    path: &std::path::Path,
+    token: &ShmToken,
+    relay: Option<&ShmToken>,
+    witness: bool,
+) -> Result<RingFds, ShmError> {
     use std::io::{Read, Write};
     let (mut s, end) = client_session(path, token, "broadcast handoff")?;
     let asked = if relay.is_some() {
         RingRole::Relay
+    } else if witness {
+        RingRole::Witness
     } else {
         RingRole::Audience
     };

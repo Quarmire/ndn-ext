@@ -323,6 +323,66 @@ async fn a_delegated_rings_welcome_names_the_channel_and_waits_for_the_reader_in
     }
 }
 
+/// The holder attaches to an app's ring as its **witness** at `CHAN_OPEN`, a moment before the
+/// first remote receiver's ask is answered: the witness is no receiver, so the welcome the ask
+/// queues waits for its own receiver, as it would with no witness. (A plain attach is credited as
+/// the receiver that came, and the same welcome goes at once: the control case.) The first remote
+/// receiver's welcome used to be written before its route was up, and dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_holders_witness_is_no_receiver_that_came_and_does_not_open_the_welcome_gate() {
+    let app = app_host();
+    let holder_host = app_host();
+    for (witness, tagname) in [(true, "deleg-witness"), (false, "deleg-plain-attach")] {
+        let (name, id) = ring_name(tagname);
+        let offered = app.offer_delegated(&name, 9_000).await.unwrap();
+        let carrier = &offered.carrier;
+        let first = if witness {
+            holder_host.attach_witness(&name, offered.secret).await
+        } else {
+            holder_host.attach_ring(&name, offered.secret).await
+        }
+        .expect("the holder attaches")
+        .reader;
+        assert_eq!(
+            app.ring(&name).unwrap().attaches(),
+            u64::from(!witness),
+            "a witness is not counted as an attach, a plain reader is"
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        carrier.receiver_added(id);
+        let welcome = stream(id, 80, 5);
+        let sent = {
+            let (carrier, welcome) = (Arc::clone(carrier), welcome.clone());
+            tokio::spawn(async move { carrier.send_stream(welcome).await.unwrap() })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            sent.is_finished(),
+            !witness,
+            "witness {witness}: the welcome {} for its receiver",
+            if witness {
+                "waits"
+            } else {
+                "went without waiting"
+            }
+        );
+        if witness {
+            // The receiver the welcome is for attaches: the gate opens.
+            let receiver = holder_host
+                .attach_ring(&name, offered.secret)
+                .await
+                .unwrap()
+                .reader;
+            tokio::time::timeout(Duration::from_secs(3), sent)
+                .await
+                .expect("its receiver opened the gate")
+                .unwrap();
+            assert_eq!(next(&*receiver, true, 5).await, RingItem::Frame(welcome));
+        }
+        drop(first);
+    }
+}
+
 // ---- attach_relay ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

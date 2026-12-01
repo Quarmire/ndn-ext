@@ -86,10 +86,12 @@ use ndn_transport::{
 
 use crate::ShmError;
 use crate::ring_dir::{RingDir, RingDirError};
+#[cfg(test)]
+use crate::spsc::connect_broadcast_handoff;
 use crate::spsc::{
     BroadcastReader, BroadcastWriter, RELAY_SLOT_TAKEN, RING_WATCHDOG, RingAccess, RingRole,
-    RingTiming, STREAM_FRAME_MAX, ShmToken, StreamItem, StreamRefusal, connect_broadcast_handoff,
-    serve_broadcast_handoff,
+    RingTiming, STREAM_FRAME_MAX, ShmToken, StreamItem, StreamRefusal,
+    connect_broadcast_handoff_as, serve_broadcast_handoff,
 };
 
 /// Slots in a ring: a reader that falls this many frames behind is lapped.
@@ -646,7 +648,14 @@ impl RingFace {
     /// silent socket — and an owner with no place for the reader, or that serves another user only
     /// ([`Declined`](RingError::Declined), with its reason).
     pub async fn attach(id: FaceId, ring: &Name, secret: &[u8]) -> Result<Self, RingError> {
-        Self::attach_as(id, ring, secret, None).await
+        Self::attach_as(id, ring, secret, None, false).await
+    }
+
+    /// [`attach`](Self::attach) as the **holder's witness** of an attached app's ring (SHAPES-RING
+    /// §6.5): an audience reader the writer does not count as an attach
+    /// ([`RingRole::Witness`]), so the welcome gate does not take it for a receiver that came.
+    pub async fn attach_witness(id: FaceId, ring: &Name, secret: &[u8]) -> Result<Self, RingError> {
+        Self::attach_as(id, ring, secret, None, true).await
     }
 
     /// [`attach`](Self::attach) as the ring's **relay**: the forwarder that carries the ring to
@@ -665,6 +674,7 @@ impl RingFace {
             ring,
             secret,
             Some(Zeroizing::new(relay_capability_token(ring, relay_secret))),
+            false,
         )
         .await
     }
@@ -674,6 +684,7 @@ impl RingFace {
         ring: &Name,
         secret: &[u8],
         relay: Option<Zeroizing<ShmToken>>,
+        witness: bool,
     ) -> Result<Self, RingError> {
         let sock = socket_name(ring);
         let dir = match RingDir::open(false)? {
@@ -695,7 +706,7 @@ impl RingFace {
         let fds = loop {
             let (p, cap, rel) = (path.clone(), capability.clone(), relay.clone());
             let attempt = tokio::task::spawn_blocking(move || {
-                connect_broadcast_handoff(&p, &cap, rel.as_deref())
+                connect_broadcast_handoff_as(&p, &cap, rel.as_deref(), witness)
             })
             .await
             .map_err(|e| RingError::Io(std::io::Error::other(format!("join: {e}"))))?;
