@@ -5,6 +5,7 @@ exclude = [
 ]
 members = [
     "crates/dashboard/ndn-dashboard-core",
+    "crates/security/ndn-keychain",
     "crates/dashboard/ndn-viz",
     "crates/ratelimit/ndn-ratelimit",
     "crates/compute/ndn-sealed-box",
@@ -50,6 +51,7 @@ members = [
 ]
 default-members = [
     "crates/dashboard/ndn-dashboard-core",
+    "crates/security/ndn-keychain",
     "crates/ratelimit/ndn-ratelimit",
     "crates/compute/ndn-sealed-box",
     "crates/service/ndn-service-core",
@@ -177,6 +179,7 @@ ndnsf-rs      = { path = "crates/service/ndnsf-rs" }
 ndn-lease     = { path = "crates/service/ndn-lease" }
 ndn-stream-session = { path = "crates/streams/ndn-stream-session" }
 ndn-ratelimit = { path = "crates/ratelimit/ndn-ratelimit" }
+ndn-keychain  = { path = "crates/security/ndn-keychain" }
 ndn-radio-cognition = { path = "../ndn-radio/crates/faces/ndn-radio-cognition" }
 ndn-nan-core  = { path = "crates/faces/ndn-nan-core", default-features = false }
 
