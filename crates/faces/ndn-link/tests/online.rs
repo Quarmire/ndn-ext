@@ -902,7 +902,7 @@ async fn the_kept_port_is_bound_again_when_it_is_free() {
         SocketAddr::new(ann.addr.ip(), kept),
         "the socket listens on the kept port again, on the same address"
     );
-    ann.links.shutdown().await;
+    ann.links.shutdown().await.unwrap();
     assert!(
         shelf.port_writes.lock().is_empty(),
         "the kept port is the one in use: nothing to write: {:?}",
@@ -927,7 +927,7 @@ async fn another_port_is_used_and_kept_when_the_kept_one_is_taken() {
         first,
         "the port kept is not free: the device keeps listening where it does"
     );
-    ann.links.shutdown().await;
+    ann.links.shutdown().await.unwrap();
     assert_eq!(*shelf.port.lock(), Some(first), "and keeps that one");
     drop(taker);
 }
@@ -939,7 +939,7 @@ async fn the_port_in_use_is_kept_when_none_was() {
     let ann = dev(&home, "ann", 1, "127.0.0.1:0", Vec::new()).await;
     let shelf = Shelf::with(Vec::new());
     ann.links.remember(shelf.clone(), on_this_machine());
-    ann.links.shutdown().await;
+    ann.links.shutdown().await.unwrap();
     assert_eq!(*shelf.port.lock(), Some(ann.addr.port()));
 }
 
@@ -959,7 +959,7 @@ async fn no_port_is_kept_when_the_addresses_are_not() {
             ..on_this_machine()
         },
     );
-    ann.links.shutdown().await;
+    ann.links.shutdown().await.unwrap();
     assert_eq!(
         ann.endpoint.local_addr().unwrap().port(),
         first,
@@ -994,7 +994,7 @@ async fn a_kept_port_below_1024_or_zero_is_not_a_bind_target() {
             first,
             "port {kept} was bound"
         );
-        ann.links.shutdown().await;
+        ann.links.shutdown().await.unwrap();
         assert_eq!(*shelf.port.lock(), Some(first), "kept {kept}, now {first}");
     }
 }

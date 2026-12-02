@@ -186,10 +186,13 @@ impl Links {
     /// advertise, punch direct paths to the peers reached through a relay
     /// and to members met at one, take the punches of others, hold
     /// Interests for on-demand links and sleeping devices, and close links
-    /// a newly adopted trust context revokes. Everything stops at `cancel`:
-    /// every task is tracked by `tasks` (the holder's tracker), so a holder
-    /// that cancelled, closed it and waited for it knows none still runs.
+    /// a newly adopted trust context revokes. Everything stops at `cancel`
+    /// (or at [`Links::shutdown`], which ends a child of it and leaves
+    /// `cancel` alone): every task is tracked by `tasks` (the holder's
+    /// tracker), so a holder that cancelled, closed it and waited for it
+    /// knows none still runs.
     pub fn start(setup: LinkSetup, cancel: CancellationToken, tasks: &TaskTracker) -> Arc<Self> {
+        let cancel = cancel.child_token();
         let tasks = crate::tasks::Tasks::new(cancel.clone(), tasks);
         let links = Arc::new(Self {
             key: setup.key,
@@ -283,9 +286,17 @@ impl Links {
 
     /// Tell every linked device that this one is shutting down.
     /// The link memory ([`Links::remember`]) is written to its store first.
-    /// Then everything stops: on return no task of these links runs. Never
-    /// called from a task of these links.
-    pub async fn shutdown(&self) {
+    /// Then everything stops: on return no task of these links runs, and no
+    /// face or route of a link is left with the host's [`FaceSink`]. The
+    /// host's token given to [`Links::start`] is not cancelled.
+    ///
+    /// [`ShutdownRefused`] when called from a task of these links (a
+    /// callback or observer they run): it would wait for itself; nothing is
+    /// stopped.
+    pub async fn shutdown(&self) -> Result<(), ShutdownRefused> {
+        if self.tasks.in_own_task() {
+            return Err(ShutdownRefused);
+        }
         self.flush_memory().await;
         let text = "the device is shutting down; it links again when it is back";
         let grace = Duration::from_secs(1);
@@ -294,6 +305,7 @@ impl Links {
             endpoint.close(CloseReason::Shutdown, text, grace).await;
         }
         self.tasks.stop().await;
+        Ok(())
     }
 
     /// Run `fut` as a task of these links ([`Tasks::spawn`](crate::tasks::Tasks::spawn)).
@@ -1174,6 +1186,18 @@ impl Links {
         for ns in &transit {
             self.faces.transit(ns, true);
         }
+        // From here the path's face, routes and transit are taken away
+        // whatever ends this: the link's end in the task below, or the
+        // links stopping while this still runs or before that task starts.
+        let mut teardown = Teardown {
+            links: Arc::downgrade(self),
+            face: face_id,
+            transit: transit.clone(),
+            fingerprint: admitted.fingerprint,
+            generation,
+            gone: gone.clone(),
+            done: false,
+        };
         tracing::info!(
             target: "face.quic",
             face = face_id.0,
@@ -1212,8 +1236,8 @@ impl Links {
         let quiet = (kind == PathKind::Link && direction == ndn_face_quic::Direction::Accepted)
             .then_some(self.transport.quiet_close);
         self.spawn(async move {
-            // Cancelled once this task removed the path's face and routes.
-            let _gone = gone.drop_guard();
+            // `teardown` is this task's: dropped with it at the links'
+            // cancel token, it takes the path away all the same.
             let why = if slot.is_none() && quiet.is_none() {
                 watched.closed().await
             } else {
@@ -1284,12 +1308,8 @@ impl Links {
                 path = what,
                 "link down: {why}"
             );
+            let ended = teardown.run();
             if let Some(links) = weak.upgrade() {
-                for ns in &transit {
-                    links.faces.transit(ns, false);
-                }
-                let ended = links.table.unregister(fingerprint, generation);
-                links.faces.remove_face(face_id);
                 if let Some(ended) = ended {
                     if ended.kind == PathKind::Direct && watched.datagrams() > 0 {
                         links.direct.carried(fingerprint);
@@ -1900,5 +1920,68 @@ fn relink_once(links: &Weak<Links>, id: PeerId) -> bool {
 fn decided(links: &Weak<Links>, id: PeerId, next: Next) {
     if let Some(links) = links.upgrade() {
         links.watch_next(id, next);
+    }
+}
+
+#[cfg(test)]
+#[path = "links_shutdown_tests.rs"]
+mod shutdown_tests;
+
+/// [`Links::shutdown`] was called from a task of these links: it would wait
+/// for itself and never return, so nothing was stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownRefused;
+
+impl std::fmt::Display for ShutdownRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Links::shutdown was called from a task of these links (a callback or observer \
+             they run): it would wait for itself, so nothing was stopped; call it from a task \
+             of the host's own, outside the links",
+        )
+    }
+}
+
+impl std::error::Error for ShutdownRefused {}
+
+/// What an established path put in the forwarder, taken away once: by its
+/// task when the link ends ([`Teardown::run`]), or when it is dropped (the
+/// links stopped while the path came up or ran, its task dropped at their
+/// token), so no face, route or transit of a link outlives the links.
+struct Teardown {
+    links: Weak<Links>,
+    face: FaceId,
+    transit: Vec<Name>,
+    fingerprint: KeyFingerprint,
+    generation: u64,
+    /// Cancelled once the face and routes are gone.
+    gone: CancellationToken,
+    done: bool,
+}
+
+impl Teardown {
+    /// End the path's transit, take it out of the table and remove its face
+    /// (with its routes); what ended, if the path was still in the table.
+    /// Once: a second call, and the drop after it, do nothing.
+    fn run(&mut self) -> Option<crate::table::Ended> {
+        if std::mem::replace(&mut self.done, true) {
+            return None;
+        }
+        let ended = self.links.upgrade().and_then(|links| {
+            for ns in &self.transit {
+                links.faces.transit(ns, false);
+            }
+            let ended = links.table.unregister(self.fingerprint, self.generation);
+            links.faces.remove_face(self.face);
+            ended
+        });
+        self.gone.cancel();
+        ended
+    }
+}
+
+impl Drop for Teardown {
+    fn drop(&mut self) {
+        let _ = self.run();
     }
 }

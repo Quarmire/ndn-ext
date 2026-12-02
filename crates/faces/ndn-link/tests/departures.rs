@@ -896,7 +896,7 @@ async fn a_departure_link_refused_for_want_of_a_slot_burns_no_attempt() {
         );
     }
     for s in &strangers {
-        s.links.shutdown().await;
+        s.links.shutdown().await.unwrap();
     }
     let started = std::time::Instant::now();
     loop {

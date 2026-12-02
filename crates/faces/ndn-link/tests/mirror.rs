@@ -377,7 +377,7 @@ impl Embedded {
     /// The device stops (its links tell the peers, and write what the memory
     /// owes the store) and its port is free again.
     async fn stop(self) -> Arc<Durable> {
-        self.links.shutdown().await;
+        self.links.shutdown().await.unwrap();
         self.node.shutdown();
         self.cancel.cancel();
         let durable = Arc::clone(&self.durable);

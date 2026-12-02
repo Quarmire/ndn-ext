@@ -389,7 +389,7 @@ impl Embedded {
     /// The device stops (its links tell the peers, and write what the memory
     /// owes the store) and starts again over what it kept.
     async fn restart(self, setup: Setup) -> Embedded {
-        self.links.shutdown().await;
+        self.links.shutdown().await.unwrap();
         self.node.shutdown();
         self.cancel.cancel();
         let durable = Arc::clone(&self.durable);
@@ -1502,7 +1502,7 @@ async fn a_store_cannot_make_this_device_dial_loopback_or_link_local_addresses()
 /// The device stops and its port is free again (the old socket may take a
 /// moment to go).
 async fn stopped(ann: Embedded, port: u16) {
-    ann.links.shutdown().await;
+    ann.links.shutdown().await.unwrap();
     ann.node.shutdown();
     ann.cancel.cancel();
     drop(ann);
@@ -1561,7 +1561,7 @@ async fn the_listening_port_survives_a_restart_in_the_devices_notes_and_goes_whe
     let ann = boot(&durable, Setup::inviter()).await;
     let first = ann.addr.unwrap().port();
     ann.remembers_in_the_device();
-    ann.links.shutdown().await;
+    ann.links.shutdown().await.unwrap();
     assert_eq!(kept_port(&ann), Some(first), "the note holds the port");
     stopped(ann, first).await;
 
@@ -1575,7 +1575,7 @@ async fn the_listening_port_survives_a_restart_in_the_devices_notes_and_goes_whe
         first,
         "the kept port is bound again"
     );
-    ann.links.shutdown().await;
+    ann.links.shutdown().await.unwrap();
     assert_eq!(kept_port(&ann), Some(first), "and still kept");
     stopped(ann, first).await;
 
@@ -1586,7 +1586,7 @@ async fn the_listening_port_survives_a_restart_in_the_devices_notes_and_goes_whe
         persist_addresses: false,
         ..on_this_machine()
     });
-    ann.links.shutdown().await;
+    ann.links.shutdown().await.unwrap();
     assert_eq!(
         ann.endpoint.as_ref().unwrap().local_addr().unwrap().port(),
         picked,

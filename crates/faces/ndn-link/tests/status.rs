@@ -284,7 +284,7 @@ async fn a_peer_that_shuts_down_is_down_with_its_reason_redialled_when_persisten
     change(&mut w1, "the persistent dialler links", up).await;
     change(&mut w2, "the other dialler links", up).await;
 
-    links.shutdown().await;
+    links.shutdown().await.unwrap();
 
     let lost = change(&mut w1, "the persistent peer's link is down", down).await;
     let (code, text, next, direction) = why_next(&lost);

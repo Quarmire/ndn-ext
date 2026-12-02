@@ -746,7 +746,7 @@ impl Embedded {
             cancel,
             ..
         } = self;
-        links.shutdown().await;
+        links.shutdown().await.unwrap();
         node.close().await;
         cancel.cancel();
         hints
@@ -777,7 +777,7 @@ impl Embedded {
     /// its trust and its store, on a link socket of its own (a new address
     /// when it listens).
     pub async fn restart(self, setup: Setup) -> Embedded {
-        self.links.shutdown().await;
+        self.links.shutdown().await.unwrap();
         self.node.shutdown();
         self.cancel.cancel();
         let mut kept = self.kept.clone();

@@ -385,7 +385,7 @@ pub use host::{
 };
 pub use introduce::{Introductions, PairingCodes};
 pub use joined::JoinedRoutes;
-pub use links::{LinkSetup, Links};
+pub use links::{LinkSetup, Links, ShutdownRefused};
 pub use memory::{
     LinkMemory, MemoryFuture, MemoryOptions, MemoryReport, PeerRecord, RememberedPeer,
     RememberedState,

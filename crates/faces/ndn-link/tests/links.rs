@@ -314,7 +314,7 @@ async fn expected_keys_link_with_routes_and_the_face_goes_with_the_link() {
     // A peer that names neither routes nor a device gets none.
     assert!(at_b.routes.lock().is_empty());
 
-    listener.shutdown().await;
+    listener.shutdown().await.unwrap();
     until("the link's faces are removed", || {
         at_a.live.lock().is_empty() && at_b.live.lock().is_empty()
     })
@@ -433,7 +433,7 @@ async fn losing_the_preferred_relay_moves_to_the_next() {
     );
     assert_eq!(at_a.routes.lock()[0].1.cost, 0);
 
-    first.shutdown().await;
+    first.shutdown().await.unwrap();
     relay_cancel.cancel();
     // The relay said it shuts down: the next one stands in at once, with no
     // redial of the first one waiting out its 5 s handshake timeout.
@@ -611,8 +611,8 @@ async fn after_shutdown_no_task_of_the_links_runs() {
     .await;
     assert!(alive() > before, "the links run tasks");
     assert!(!tasks.is_empty(), "the holder's tracker sees them");
-    listener.shutdown().await;
-    dialer.shutdown().await;
+    listener.shutdown().await.unwrap();
+    dialer.shutdown().await.unwrap();
     assert_eq!(
         tasks.len(),
         0,
