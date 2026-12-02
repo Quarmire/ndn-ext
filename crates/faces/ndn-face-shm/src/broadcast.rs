@@ -1412,9 +1412,10 @@ impl BroadcastReader {
 /// reason, and closes. A reader that gets no fds reads the reason and returns it.
 const REFUSAL: u8 = 0xEE;
 
-/// Descriptors of a hand-over, in order: the datagram lane's region, the stream lane's region, the
-/// registry page, the liveness pipe, the wake eventfd and the room eventfd.
-const RING_FDS: usize = 6;
+/// Descriptors of a broadcast hand-over, in order: the datagram lane's region, the stream
+/// lane's region, the registry page, the liveness pipe, the wake eventfd and the room eventfd
+/// (the SPSC face's count is `spsc::RING_FDS`, another hand-over).
+const BCAST_FDS: usize = 6;
 
 /// What the owner answers a reader's request with, ahead of anything else: go on.
 const GO_ON: u8 = 0x01;
@@ -1789,7 +1790,7 @@ pub fn connect_broadcast_handoff_as(
             }
         }
     }
-    let fds = recv_fds_by(&mut s, end, RING_FDS)?;
+    let fds = recv_fds_by(&mut s, end, BCAST_FDS)?;
     let mut b = Bounded {
         s: &mut s,
         end,
@@ -1798,9 +1799,9 @@ pub fn connect_broadcast_handoff_as(
     if fds.is_empty() {
         return Err(ShmError::Refused(read_refusal(&mut b)?));
     }
-    if fds.len() != RING_FDS {
+    if fds.len() != BCAST_FDS {
         return Err(ShmError::Io(std::io::Error::other(format!(
-            "broadcast handoff: expected {RING_FDS} ring fds, got {}",
+            "broadcast handoff: expected {BCAST_FDS} ring fds, got {}",
             fds.len()
         ))));
     }

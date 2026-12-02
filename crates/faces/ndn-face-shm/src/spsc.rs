@@ -37,9 +37,11 @@
 //! stores `room_wait` (`SeqCst`), looks again, and awaits its **room pipe**, whose write end only
 //! the consumer holds. After each pop that finds a record the consumer loads `room_wait`
 //! (`Relaxed`, no fence on the success path) and, if it is set, clears it and writes one octet; a
-//! pop that finds the ring empty does the same behind a `SeqCst` fence. A producer only waits on
-//! a full ring, so the consumer always comes to an empty ring and wakes it: a wake a `Relaxed`
-//! load missed is late by at most one drain, never lost, and there is no timeout.
+//! pop that finds the ring empty does the same behind a `SeqCst` fence. A wake a `Relaxed` load
+//! missed is caught at the consumer's **next pop** (or when it drains the ring to empty), never
+//! lost, and there is no timeout. A consumer that stops reading with records still in its ring
+//! can leave the producer parked while slots are free until that next pop (liveness only: the
+//! producer is waiting for a reader that is not reading).
 //! The pipe also reports the consumer's death the moment its process ends (EOF), which ends the
 //! wait with a named error. There is **no timing rule**: a stall is back pressure, and a caller
 //! that must not wait past a deadline drops the wait (cancel-safe: a dropped wait wrote nothing
@@ -56,7 +58,28 @@ use ndn_transport::{FaceError, FaceId, FaceKind, FaceTrust, SideClass, SideRefus
 
 use crate::ShmError;
 
-const MAGIC: u64 = 0x4E44_4E5F_5348_4D00; // b"NDN_SHM\0"
+/// The region's first 8 octets: `b"NDN_SHM"` and, in the low octet, the layout version
+/// ([`LAYOUT`]). A header layout change (offsets, `HEADER_SIZE`) bumps [`LAYOUT`], so two
+/// builds of different layouts refuse each other ([`check_magic`]) instead of reading slots at
+/// the wrong offsets. Layout 0 is the header before the room words (448 octets); layout 1 adds
+/// `room_wait` at 448 and 512 (576 octets).
+const LAYOUT: u8 = 1;
+const MAGIC: u64 = 0x4E44_4E5F_5348_4D00 | LAYOUT as u64;
+
+/// Whether `magic` is this build's: [`ShmError::LayoutSkew`] for a ring of another layout
+/// (update the older side), [`ShmError::InvalidMagic`] for anything else.
+fn check_magic(magic: u64) -> Result<(), ShmError> {
+    if magic == MAGIC {
+        Ok(())
+    } else if magic & !0xFF == MAGIC & !0xFF {
+        Err(ShmError::LayoutSkew {
+            found: magic as u8,
+            ours: LAYOUT,
+        })
+    } else {
+        Err(ShmError::InvalidMagic)
+    }
+}
 
 /// Default slots per ring (~4.4 MiB per face with the default slot size).
 pub const DEFAULT_CAPACITY: u32 = 256;
@@ -243,7 +266,8 @@ async fn room_pipe_wake(rx: &tokio::io::unix::AsyncFd<OwnedFd>) -> Result<(), Ro
 
 /// The consumer's half of the room protocol after a pop that **found a record**: one Relaxed
 /// load of a word that is written only while a producer waits, so the success path costs no
-/// fence. A flag this load misses is caught by [`signal_room`] when the ring is next empty.
+/// fence. A flag this load misses is caught at the consumer's next pop, or by [`signal_room`]
+/// when the ring is next empty.
 fn room_hint(word: &AtomicU32, tx: &OwnedFd) {
     if word.load(Ordering::Relaxed) != 0 && word.swap(0, Ordering::AcqRel) != 0 {
         pipe_write(tx);
@@ -252,8 +276,8 @@ fn room_hint(word: &AtomicU32, tx: &OwnedFd) {
 
 /// The consumer's half of the room protocol when a pop finds the ring **empty**: after the
 /// fence, either the producer saw the freed slots or this sees its `room_wait`, which is then
-/// cleared and answered with one octet. A producer only waits on a full ring, so the consumer
-/// always comes here before it stops: no wake is lost.
+/// cleared and answered with one octet. A producer only waits on a full ring, so a consumer that
+/// goes on reading comes here before it stops: no wake is lost.
 fn signal_room(word: &AtomicU32, tx: &OwnedFd) {
     std::sync::atomic::fence(Ordering::SeqCst);
     room_hint(word, tx);
@@ -844,9 +868,7 @@ impl ShmRegion {
     unsafe fn read_header(&self) -> Result<(u32, u32), ShmError> {
         unsafe {
             let magic = (self.ptr as *const u64).read_unaligned();
-            if magic != MAGIC {
-                return Err(ShmError::InvalidMagic);
-            }
+            check_magic(magic)?;
             let capacity = (self.ptr.add(8) as *const u32).read_unaligned();
             let slot_size = (self.ptr.add(12) as *const u32).read_unaligned();
             Ok((capacity, slot_size))
@@ -1063,6 +1085,8 @@ unsafe fn ring_pop(
 /// only after `f` returns, so the single producer cannot overwrite the slot
 /// mid-read (it cannot reuse this index until head passes it). `Ok(None)` if empty,
 /// and then the closure is left in the `Option` untouched; `Err` if the cursors are out of range.
+/// With `refuse_flags`, a head record whose user flags are not 0 is left in place, `f`
+/// untouched, and `Ok(Some(Err(flags)))` says so (an NDN path closes its face on it).
 ///
 /// For a consumer that processes-and-discards within `f` (e.g. a renderer, a
 /// digest, or a streaming sink) this removes the slot→heap copy. It is NOT for a
@@ -1071,6 +1095,7 @@ unsafe fn ring_pop(
 ///
 /// # Safety
 /// Same as [`ring_pop`].
+#[allow(clippy::too_many_arguments)] // positional ring params, like the other ring_* helpers
 unsafe fn ring_peek_consume<R, F: FnOnce(&[u8]) -> R>(
     base: *mut u8,
     ring_off: usize,
@@ -1078,8 +1103,9 @@ unsafe fn ring_peek_consume<R, F: FnOnce(&[u8]) -> R>(
     head_off: usize,
     capacity: u32,
     slot_size: u32,
+    refuse_flags: bool,
     f: &mut Option<F>,
-) -> Result<Option<R>, RingCorrupt> {
+) -> Result<Option<Result<R, u8>>, RingCorrupt> {
     let tail_a = unsafe { AtomicU32::from_ptr(base.add(tail_off) as *mut u32) };
     let head_a = unsafe { AtomicU32::from_ptr(base.add(head_off) as *mut u32) };
 
@@ -1092,18 +1118,23 @@ unsafe fn ring_peek_consume<R, F: FnOnce(&[u8]) -> R>(
     let idx = (h % capacity) as usize;
     let slot = unsafe { base.add(ring_off + idx * slot_stride(slot_size)) };
     let word = unsafe { (slot as *const u32).read_unaligned() };
+    let flags = (word >> 24) as u8;
+    if refuse_flags && flags != 0 {
+        return Ok(Some(Err(flags)));
+    }
     let len = ((word & RECORD_LEN_MAX) as usize).min(slot_size as usize);
     let out = {
         let view = unsafe { std::slice::from_raw_parts(slot.add(4), len) };
         (f.take().expect("a consume closure is called once"))(view)
     };
     head_a.store(h.wrapping_add(1), Ordering::Release);
-    Ok(Some(out))
+    Ok(Some(Ok(out)))
 }
 
 /// Send file descriptors to a connected Unix-socket peer via `SCM_RIGHTS`,
 /// alongside one byte of normal data (the kernel requires ancillary data to
-/// ride with ≥1 data byte). Up to 16 fds in one message (a face with channel lanes hands 9). This is how an
+/// ride with ≥1 data byte). Up to 16 fds in one message (a face hands [`RING_FDS`], a face
+/// with channel lanes [`CHANNEL_FDS`]). This is how an
 /// anonymous (`ShmRegion::create_anon`) region + its wakeup channels are
 /// handed to the peer **without ever appearing in a shared namespace**. Also the
 /// low-level utility for passing a [`SharedBuffer`]'s fd (zero-copy large-buffer
@@ -1146,7 +1177,8 @@ pub fn send_fds(sock: RawFd, fds: &[RawFd]) -> std::io::Result<()> {
 
 /// Receive up to `max` file descriptors from a Unix-socket peer (`SCM_RIGHTS`),
 /// as `OwnedFd`s. Errors if the peer closed without sending, or if the control
-/// buffer was truncated (which would silently leak the in-flight fds). Counterpart
+/// buffer was truncated; every descriptor the kernel installed is closed before
+/// either error returns, and those beyond `max` are closed too. Counterpart
 /// of [`send_fds`] for receiving a [`SharedBuffer`] fd.
 pub fn recv_fds(sock: RawFd, max: usize) -> std::io::Result<Vec<OwnedFd>> {
     let mut dummy = [0u8; 1];
@@ -1186,9 +1218,6 @@ pub fn recv_fds(sock: RawFd, max: usize) -> std::io::Result<Vec<OwnedFd>> {
             "peer closed before sending fds",
         ));
     }
-    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
-        return Err(std::io::Error::other("fd control message truncated"));
-    }
     let mut fds = Vec::new();
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
@@ -1210,6 +1239,14 @@ pub fn recv_fds(sock: RawFd, max: usize) -> std::io::Result<Vec<OwnedFd>> {
             }
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
         }
+    }
+    // Truncated: the descriptors that arrived are a part of what was sent. They are taken
+    // above (so dropping them closes each) and refused here.
+    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+        return Err(std::io::Error::other(
+            "fd control message truncated: the peer sent more descriptors than this end takes \
+             (the received ones are closed)",
+        ));
     }
     #[cfg(not(target_os = "linux"))]
     mark_cloexec(&fds)?;
@@ -2270,17 +2307,27 @@ fn set_nonblock_cloexec(fd: RawFd) -> Result<(), ShmError> {
 }
 
 /// An anonymous wakeup pipe `(read_end, write_end)`, both non-blocking +
-/// close-on-exec. Replaces the named-FIFO wakeup for fd-passed faces — `pipe`
-/// + `fcntl` rather than Linux-only `pipe2`, so it builds on macOS too.
+/// close-on-exec. Replaces the named-FIFO wakeup for fd-passed faces. On Linux and
+/// Android `pipe2(O_CLOEXEC | O_NONBLOCK)` sets both flags in the call, so a thread that
+/// forks and executes at the same moment never hands a child a room pipe's write end (the
+/// peer's death would then never show as EOF). Elsewhere (macOS) `pipe` + `fcntl`, which
+/// leaves that window open.
 fn anon_pipe() -> Result<(OwnedFd, OwnedFd), ShmError> {
     let mut fds = [0 as RawFd; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } == -1 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let made = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let made = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if made == -1 {
         return Err(ShmError::Io(std::io::Error::last_os_error()));
     }
     let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    set_nonblock_cloexec(r.as_raw_fd())?;
-    set_nonblock_cloexec(w.as_raw_fd())?;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        set_nonblock_cloexec(r.as_raw_fd())?;
+        set_nonblock_cloexec(w.as_raw_fd())?;
+    }
     Ok((r, w))
 }
 
@@ -2598,7 +2645,8 @@ impl SpscFace {
     }
 
     /// In-place twin of [`pop_a2e`](Self::pop_a2e): `f` is called, once, only when a
-    /// packet was there. The record's flags are not seen here.
+    /// packet was there. A record with a user flag set is no NDN packet: the face closes,
+    /// saying so, and `f` is not called ([`ndn_record`](Self::ndn_record)'s rule).
     fn peek_consume_a2e<R, F: FnOnce(&[u8]) -> R>(
         &self,
         f: &mut Option<F>,
@@ -2612,12 +2660,22 @@ impl SpscFace {
                 OFF_A2E_HEAD,
                 self.capacity,
                 self.slot_size,
+                true,
                 f,
             )
         }
         .map_err(|c| self.close_corrupt(c))?;
-        self.a2e_room(out.is_some());
-        Ok(out)
+        match out {
+            None => {
+                self.a2e_room(false);
+                Ok(None)
+            }
+            Some(Ok(r)) => {
+                self.a2e_room(true);
+                Ok(Some(r))
+            }
+            Some(Err(flags)) => Err(self.close_flagged(flags)),
+        }
     }
 
     /// `Err(Closed)` once the ring was found corrupt.
@@ -2664,9 +2722,11 @@ impl SpscFace {
         self.corrupt.get().map(String::as_str)
     }
 
-    /// Yield to the runtime on every [`POPS_PER_YIELD`]-th packet handed out, so a peer
-    /// that keeps the ring full cannot hold a worker thread: a reader loop that awaits
-    /// nothing else has no other point at which to give it up.
+    /// Yield to the runtime on every [`POPS_PER_YIELD`]-th receive, so a peer that keeps the
+    /// ring full cannot hold a worker thread: a reader loop that awaits nothing else has no
+    /// other point at which to give it up. Awaited **before** the receive pops anything, never
+    /// between a pop and its return: a receive dropped at this yield took no record (cancel
+    /// safety).
     async fn relax(&self) {
         if self.pops.fetch_add(1, Ordering::Relaxed) % POPS_PER_YIELD == POPS_PER_YIELD - 1 {
             tokio::task::yield_now().await;
@@ -2689,17 +2749,22 @@ impl SpscFace {
     /// forwarder knows, so the face closes, saying so (flags are for [`recv_flagged`](Self::recv_flagged)).
     fn ndn_record(&self, (pkt, flags): (Bytes, u8)) -> Result<Bytes, FaceError> {
         if flags != 0 {
-            return Err(self.close_with(format!(
-                "the app wrote a record with user flags {flags:#04x} on a face that carries NDN \
-                 packets only; the face is closed. Send NDN packets with flags 0"
-            )));
+            return Err(self.close_flagged(flags));
         }
         Ok(pkt)
     }
 
+    /// Close the face for a record with user `flags` on the NDN path.
+    fn close_flagged(&self, flags: u8) -> FaceError {
+        self.close_with(format!(
+            "the app wrote a record with user flags {flags:#04x} on a face that carries NDN \
+             packets only; the face is closed. Send NDN packets with flags 0"
+        ))
+    }
+
     /// Non-blocking, zero-copy [`recv_with`](Self::recv_with): if a packet is
     /// waiting, consume it in place via `f`; else `None`. The busy-poll path with
-    /// no slot→heap copy.
+    /// no slot→heap copy. A flagged record closes the face, as in `recv_with`.
     pub fn try_recv_with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         let mut f = Some(f);
         self.peek_consume_a2e(&mut f).ok().flatten()
@@ -2737,27 +2802,27 @@ impl SpscFace {
         }
         let mut f = Some(f);
         loop {
-            {
+            // The commit reads the peer-writable read cursor itself: a slot is filled only when
+            // the commit takes it, and a refused commit (the ring full, or a hostile peer that
+            // moved its cursor back) waits for room and tries again; nothing is dropped.
+            let committed = {
                 let _push = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-                if self.has_room_e2a() {
-                    // The lock makes this the only producer: space can't vanish,
-                    // so the commit succeeds.
-                    let committed = unsafe {
-                        ring_reserve_commit(
-                            self.shm.as_ptr(),
-                            self.e2a_off,
-                            OFF_E2A_TAIL,
-                            OFF_E2A_HEAD,
-                            self.capacity,
-                            self.slot_size,
-                            len,
-                            0,
-                            f.take().unwrap(),
-                        )
-                    };
-                    debug_assert!(committed);
-                    break;
+                unsafe {
+                    ring_reserve_commit(
+                        self.shm.as_ptr(),
+                        self.e2a_off,
+                        OFF_E2A_TAIL,
+                        OFF_E2A_HEAD,
+                        self.capacity,
+                        self.slot_size,
+                        len,
+                        0,
+                        |slot| (f.take().expect("a fill closure is called once"))(slot),
+                    )
                 }
+            };
+            if committed {
+                break;
             }
             self.wait_room_e2a().await?;
         }
@@ -2866,18 +2931,21 @@ impl SpscFace {
 
     /// The next record of the a2e ring with its user flags, waiting for one (spin, then park).
     /// `Closed` when the app's process ended or it corrupted the ring.
+    ///
+    /// **Cancel safe:** a record popped is returned in the same poll; every await (the
+    /// periodic yield, the park) comes before a pop, so dropping the future (a `select!`
+    /// branch that lost) never loses a record.
     pub async fn recv_flagged(&self) -> Result<(Bytes, u8), FaceError> {
         let parked =
             unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_A2E_PARKED) as *mut u32) };
+        self.relax().await;
         loop {
             if let Some(rec) = self.pop_a2e()? {
-                self.relax().await;
                 return Ok(rec);
             }
             for _ in 0..SPIN_ITERS {
                 std::hint::spin_loop();
                 if let Some(rec) = self.pop_a2e()? {
-                    self.relax().await;
                     return Ok(rec);
                 }
             }
@@ -2887,7 +2955,6 @@ impl SpscFace {
             // Recheck: catches pushes between the first check and the flag store.
             if let Some(rec) = self.pop_a2e()? {
                 parked.store(0, Ordering::Relaxed);
-                self.relax().await;
                 return Ok(rec);
             }
             pipe_await(&self.a2e_rx)
@@ -2989,10 +3056,12 @@ impl SpscFace {
         pushed
     }
 
-    /// Wake the reader of the e2a ring if it parked.
+    /// Wake the reader of the e2a ring if it parked. The `SeqCst` fence orders the tail store
+    /// before the look at `parked`, as in [`SpscHandle::wake_a2e`].
     fn wake_e2a(&self) {
         let parked =
             unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_E2A_PARKED) as *mut u32) };
+        std::sync::atomic::fence(Ordering::SeqCst);
         if parked.load(Ordering::SeqCst) != 0 {
             pipe_write(&self.e2a_tx);
         }
@@ -3005,27 +3074,29 @@ impl SpscFace {
     /// `Bytes`/`memcpy`), returning `f`'s result. Same spin→park→FIFO-wakeup
     /// wait as [`recv_bytes`](Self::recv_bytes), but for a consumer that
     /// processes-and-discards within `f` (renderer / digest / streaming sink).
-    /// Use `recv_bytes` when the bytes must be *retained* past `f`.
+    /// Use `recv_bytes` when the bytes must be *retained* past `f`. A record with a user flag
+    /// set closes the face, saying so, as on every NDN receive path
+    /// ([`recv_flagged`](Self::recv_flagged) is for flagged records).
+    ///
+    /// **Cancel safe** as [`recv_flagged`](Self::recv_flagged): every await comes before a pop.
     pub async fn recv_with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<R, FaceError> {
         let parked =
             unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_A2E_PARKED) as *mut u32) };
         let mut f = Some(f);
+        self.relax().await;
         loop {
             if let Some(out) = self.peek_consume_a2e(&mut f)? {
-                self.relax().await;
                 return Ok(out);
             }
             for _ in 0..SPIN_ITERS {
                 std::hint::spin_loop();
                 if let Some(out) = self.peek_consume_a2e(&mut f)? {
-                    self.relax().await;
                     return Ok(out);
                 }
             }
             parked.store(1, Ordering::SeqCst);
             if let Some(out) = self.peek_consume_a2e(&mut f)? {
                 parked.store(0, Ordering::Relaxed);
-                self.relax().await;
                 return Ok(out);
             }
             pipe_await(&self.a2e_rx)
@@ -3259,9 +3330,9 @@ impl SpscHandle {
             }
             let base = p as *const u8;
             let magic = (base as *const u64).read_unaligned();
-            if magic != MAGIC {
+            if let Err(e) = check_magic(magic) {
                 libc::munmap(p, HEADER_SIZE);
-                return Err(ShmError::InvalidMagic);
+                return Err(e);
             }
             let cap = (base.add(8) as *const u32).read_unaligned();
             let slen = (base.add(12) as *const u32).read_unaligned();
@@ -3340,9 +3411,9 @@ impl SpscHandle {
             }
             let base = p as *const u8;
             let magic = (base as *const u64).read_unaligned();
-            if magic != MAGIC {
+            if let Err(e) = check_magic(magic) {
                 libc::munmap(p, HEADER_SIZE);
-                return Err(ShmError::InvalidMagic);
+                return Err(e);
             }
             let cap = (base.add(8) as *const u32).read_unaligned();
             let slen = (base.add(12) as *const u32).read_unaligned();
@@ -3627,12 +3698,13 @@ impl SpscHandle {
                 OFF_E2A_HEAD,
                 self.capacity,
                 self.slot_size,
+                false,
                 f,
             )
         } {
             Ok(out) => {
                 self.e2a_room(out.is_some());
-                out
+                out.and_then(Result::ok)
             }
             Err(c) => {
                 self.close_corrupt(c);
@@ -3677,27 +3749,27 @@ impl SpscHandle {
         }
         let mut f = Some(f);
         loop {
-            {
+            // The commit reads the peer-writable read cursor itself: a slot is filled only when
+            // the commit takes it, and a refused commit (the ring full, or a hostile peer that
+            // moved its cursor back) waits for room and tries again; nothing is dropped.
+            let committed = {
                 let _push = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-                if self.a2e_has_space() {
-                    // The lock makes this the only producer: space can't vanish,
-                    // so the commit succeeds.
-                    let committed = unsafe {
-                        ring_reserve_commit(
-                            self.shm.as_ptr(),
-                            self.a2e_off,
-                            OFF_A2E_TAIL,
-                            OFF_A2E_HEAD,
-                            self.capacity,
-                            self.slot_size,
-                            len,
-                            0,
-                            f.take().unwrap(),
-                        )
-                    };
-                    debug_assert!(committed);
-                    break;
+                unsafe {
+                    ring_reserve_commit(
+                        self.shm.as_ptr(),
+                        self.a2e_off,
+                        OFF_A2E_TAIL,
+                        OFF_A2E_HEAD,
+                        self.capacity,
+                        self.slot_size,
+                        len,
+                        0,
+                        |slot| (f.take().expect("a fill closure is called once"))(slot),
+                    )
                 }
+            };
+            if committed {
+                break;
             }
             self.wait_room_a2e().await?;
         }
@@ -3858,10 +3930,14 @@ impl SpscHandle {
         }
     }
 
-    /// Wake the engine's reader of the a2e ring if it parked.
+    /// Wake the engine's reader of the a2e ring if it parked. The `SeqCst` fence orders the
+    /// tail store before the look at `parked`, pairing with the reader's `SeqCst` store of
+    /// `parked` before its recheck, so no wake is lost (it does not lean on the push lock's
+    /// release being a full fence).
     fn wake_a2e(&self) {
         let parked =
             unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_A2E_PARKED) as *mut u32) };
+        std::sync::atomic::fence(Ordering::SeqCst);
         if parked.load(Ordering::SeqCst) != 0 {
             pipe_write(&self.a2e_tx);
         }
@@ -4608,6 +4684,78 @@ mod tests {
         assert_eq!(&down[..], b"down");
 
         drop((a, b));
+    }
+
+    /// F1: the engine's receive is cancel safe. A `recv_flagged` or `recv_with` future polled
+    /// once and dropped (as a `select!` drops the branch that lost) takes no record with it:
+    /// the one that yields to the runtime yields before it pops, never between the pop and
+    /// the return.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn engine_receive_dropped_after_one_poll_loses_no_record() {
+        use std::task::{Context, Poll, Waker};
+        let (face, fds) = SpscFace::create_anon_with(FaceId(78), 256, 256).unwrap();
+        let handle = SpscHandle::from_fds(fds).unwrap();
+        let sent: u8 = 200;
+        for i in 0..sent {
+            handle.send_flagged(&[i], 0).await.unwrap();
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut got = Vec::new();
+        for turn in 0..2 * usize::from(sent) {
+            if turn % 2 == 0 {
+                let mut recv = std::pin::pin!(face.recv_flagged());
+                if let Poll::Ready(r) = recv.as_mut().poll(&mut cx) {
+                    got.push(r.unwrap().0[0]);
+                }
+            } else {
+                let mut recv = std::pin::pin!(face.recv_with(|s| s[0]));
+                if let Poll::Ready(r) = recv.as_mut().poll(&mut cx) {
+                    got.push(r.unwrap());
+                }
+            }
+            if got.len() == usize::from(sent) {
+                break;
+            }
+        }
+        while let Some((rec, _)) = face.try_recv_flagged() {
+            got.push(rec[0]);
+        }
+        assert_eq!(
+            got,
+            (0..sent).collect::<Vec<_>>(),
+            "every record, once, in order"
+        );
+    }
+
+    /// F5: a region of the layout before the room words (header 448) is refused by name, with
+    /// the words that say to update the older side, never mapped at the new offsets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_region_of_the_older_layout_is_refused_saying_update_the_older() {
+        let name = format!("{}-skew", test_name());
+        let face = SpscFace::create(FaceId(79), &name).unwrap();
+        // SAFETY: the magic word is the first 8 octets of the header this face mapped.
+        unsafe { (face.shm.as_ptr() as *mut u64).write_unaligned(0x4E44_4E5F_5348_4D00) };
+        let Err(e) = SpscHandle::connect(&name) else {
+            panic!("the older layout is refused");
+        };
+        assert!(e.to_string().contains("update the older of the two"), "{e}");
+    }
+
+    /// I3: the in-place receive applies the NDN path's flag rule: a record with a user flag set
+    /// closes the face, saying so, as `recv_bytes` and `try_recv` do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recv_with_closes_the_face_on_a_flagged_record() {
+        let (face, fds) = SpscFace::create_anon_with(FaceId(80), 16, 256).unwrap();
+        let handle = SpscHandle::from_fds(fds).unwrap();
+        handle.send_flagged(b"x", 1).await.unwrap();
+        let r = face.recv_with(|s| s.to_vec()).await;
+        assert!(matches!(r, Err(FaceError::Closed)), "{r:?}");
+        assert!(face.closed_reason().is_some_and(|w| w.contains("flags")));
+        let (face, fds) = SpscFace::create_anon_with(FaceId(81), 16, 256).unwrap();
+        let handle = SpscHandle::from_fds(fds).unwrap();
+        handle.send_flagged(b"x", 1).await.unwrap();
+        assert!(face.try_recv_with(|s| s.to_vec()).is_none());
+        assert!(face.closed_reason().is_some_and(|w| w.contains("flags")));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

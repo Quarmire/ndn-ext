@@ -74,7 +74,7 @@ fn drive_as(
                 };
             }
         }
-        fds = super::super::recv_fds(client.as_raw_fd(), RING_FDS).unwrap();
+        fds = super::super::recv_fds(client.as_raw_fd(), BCAST_FDS).unwrap();
     }
     // The owner closes its end when it is done.
     let mut rest = Vec::new();

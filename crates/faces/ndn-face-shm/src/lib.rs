@@ -52,6 +52,13 @@ pub enum ShmError {
     InvalidName,
     #[error("SHM region has wrong magic number (stale or wrong name?)")]
     InvalidMagic,
+    /// The region is a ring of another layout version than this build's: the two ends are of
+    /// different builds and would read each other's slots at the wrong offsets.
+    #[error(
+        "the SHM region is of ring layout {found} and this build reads layout {ours}: the \
+         forwarder and this client are of different builds; update the older of the two"
+    )]
+    LayoutSkew { found: u8, ours: u8 },
     #[error("SHM region header declares an invalid geometry (zero/oversized capacity or slot)")]
     InvalidGeometry,
     #[error("packet exceeds the SHM slot size")]
