@@ -94,14 +94,9 @@ pub use spsc::{
 #[cfg(unix)]
 pub use spsc::{SharedBuffer, SharedBufferReader, recv_fds, send_fds};
 
-/// Sealed streaming ring (kernel-enforced single-writer): the producer writes the
-/// data region and consumers map it read-only, so a consumer cannot forge a frame.
-/// The "local surface" substrate — integrity + origin without a per-frame signature.
+/// Mutual authentication over a control socket (both ends prove the token).
 #[cfg(unix)]
-pub use spsc::{
-    SealedReader, SealedWriter, connect_sealed_handoff, mutual_auth_client, mutual_auth_server,
-    serve_sealed_handoff,
-};
+pub use spsc::{mutual_auth_client, mutual_auth_server};
 
 /// Broadcast ring (sealed): one producer, N read-only consumers, each with its own cursor. Its
 /// **datagram lane** is lossy: a reader that lags by more than the lane's slots is lapped (DropOld)

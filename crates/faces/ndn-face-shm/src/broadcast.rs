@@ -16,7 +16,7 @@
 //     payload (Release) and read on both sides (Acquire) as a **seqlock**: a reader
 //     copies under it and rejects a frame the producer overwrote mid-read. Because
 //     the producer never blocks (lossy), zero-copy borrows are unsound here — the
-//     reader copies into its own buffer, unlike the reliable SPSC sealed ring.
+//     reader copies into its own buffer.
 //   * REG, one per reader (RW to that reader, RO to the writer): a header (magic |
 //     max_consumers | idx | the frame the reader starts at) and one entry of one cache line
 //     (parked u32 @0 | parked_at u64 @16; the stream lane's words and the relay slot's: `stream_lane.rs`,
