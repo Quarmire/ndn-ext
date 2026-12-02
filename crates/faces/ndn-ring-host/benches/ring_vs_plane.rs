@@ -44,7 +44,7 @@
 //! plane); the stream lane is lossless and holds the writer.
 //!
 //! **The plane's datagram sender** waits for room as `ndn-ipc-shm`'s `send_side` does
-//! (`try_send_datagram`, on `Full` `datagram_ready`, which spins 64 looks and then awaits the
+//! (`try_send_datagram`, on `Full` `datagram_ready`, which spins 1,024 looks and then awaits the
 //! ring's room pipe). The `plane-spin` path is the same sender looking again at once instead (datagram class,
 //! back to back only), to tell the forwarder's rate from the sender's back-off. A paced row whose
 //! sender could not keep the pace says so (`sender held to ... us/frame`): its latency then includes
@@ -1349,7 +1349,7 @@ mod linux {
             if !spin.is_empty() {
                 out.push_str(
                     "\n### Datagram class through the plane, sender that spins on a full ring\n\n\
-                     The plane's own sender waits for room with `datagram_ready` (64 looks, then the ring's room pipe, which the forwarder writes when it finds the ring empty). This variant looks again at once, so its rate is what the forwarder takes from one sender, not the sender's wait.\n\n\
+                     The plane's own sender waits for room with `datagram_ready` (1,024 looks, then the ring's room pipe, which the forwarder answers after a pop). This variant looks again at once, so its rate is what the forwarder takes from one sender, not the sender's wait.\n\n\
                      | size | readers | writer M/s | delivered M/s | recv % | Gbit/s | sink_full |\n|---|---|---|---|---|---|---|\n",
                 );
                 out.push_str(&spin);

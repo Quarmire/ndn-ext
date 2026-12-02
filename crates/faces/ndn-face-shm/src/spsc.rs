@@ -33,7 +33,7 @@
 //! check. The total order prevents the producer from missing a sleeping
 //! consumer.
 //!
-//! **Room protocol** (R14): a producer that finds its ring full spins [`SPIN_ITERS`] looks, then
+//! **Room protocol** (R14): a producer that finds its ring full spins [`ROOM_SPIN_ITERS`] looks, then
 //! stores `room_wait` (`SeqCst`), looks again, and awaits its **room pipe**, whose write end only
 //! the consumer holds. After each pop that finds a record the consumer loads `room_wait`
 //! (`Relaxed`, no fence on the success path) and, if it is set, clears it and writes one octet; a
@@ -180,7 +180,14 @@ enum RoomEnd {
     Io(std::io::Error),
 }
 
-/// The producer's wait for room: [`SPIN_ITERS`] looks, then `room_wait` is set (`SeqCst`), the
+/// Looks a producer spins for room before it parks on the room pipe: a reader that is draining
+/// frees a slot within it, so a back-to-back writer rarely parks, and the reader, which pays one
+/// `write(2)` per park, is not slowed by wakes (with 64 looks the plane's 8 KiB and 64 KiB stream
+/// rows lost 3 to 4%; with 1,024 every row gained). A stalled reader costs one spin per wait,
+/// then nothing.
+const ROOM_SPIN_ITERS: u32 = 1024;
+
+/// The producer's wait for room: [`ROOM_SPIN_ITERS`] looks, then `room_wait` is set (`SeqCst`), the
 /// ring is looked at again, and the room pipe is awaited; until `has_room`. Cancel-safe: it holds
 /// nothing, so a dropped wait leaves at worst a set `room_wait` (one spurious octet). Several
 /// producers of one end (the push lock's tasks) may wait at once: each wake of the pipe wakes
@@ -191,7 +198,7 @@ async fn await_room(
     has_room: impl Fn() -> bool,
 ) -> Result<(), RoomEnd> {
     loop {
-        for _ in 0..SPIN_ITERS {
+        for _ in 0..ROOM_SPIN_ITERS {
             if has_room() {
                 return Ok(());
             }
