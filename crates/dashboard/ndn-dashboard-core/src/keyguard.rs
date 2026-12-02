@@ -59,11 +59,15 @@ const KEYCHAIN_SERVICE: &str = "ndn-dashboard-operator-keyring";
 /// The plaintext secret is never persisted by the dashboard — only the
 /// keychain holds it.
 pub fn os_keychain_seal(fingerprint: &str) -> Result<String, String> {
-    let mut raw = [0u8; 32];
-    getrandom::getrandom(&mut raw).map_err(|_| "rng failure".to_string())?;
-    let secret: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-    keychain_set(fingerprint, &secret)?;
-    Ok(secret)
+    let mut raw = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(raw.as_mut_slice()).map_err(|_| "rng failure".to_string())?;
+    keychain_set(fingerprint, &raw)?;
+    Ok(passphrase(&raw))
+}
+
+/// The SafeBag passphrase of a keychain secret: the hex text of its octets.
+fn passphrase(raw: &[u8; 32]) -> String {
+    raw.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Release the keychain-held secret for `fingerprint` (the OS gates this with
@@ -83,7 +87,8 @@ pub fn os_keychain_forget(fingerprint: &str) {
 // (release on Unlock) triggers the system Touch ID / device-passcode prompt.
 // Writing (Save) does not prompt — that's expected; the gate is on use.
 #[cfg(all(feature = "desktop", target_os = "macos"))]
-fn keychain_set(fingerprint: &str, secret: &str) -> Result<(), String> {
+fn keychain_set(fingerprint: &str, raw: &zeroize::Zeroizing<[u8; 32]>) -> Result<(), String> {
+    let secret = zeroize::Zeroizing::new(passphrase(raw));
     use security_framework::passwords::set_generic_password_options;
     use security_framework::passwords_options::{AccessControlOptions, PasswordOptions};
     // Replace any prior item so the access control is applied cleanly.
@@ -118,36 +123,42 @@ fn keychain_delete(fingerprint: &str) {
     let _ = security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, fingerprint);
 }
 
-// ── Other desktop (Windows Hello / Secret Service) via the keyring crate ───
+// ── Other desktop (Windows Credential Manager / Secret Service): the one
+// OS keeper, `ndn_keychain::OsKeychain`. It keeps the 32 octets; the SafeBag
+// passphrase stays their hex text. ─────────────────────────────────────────
 #[cfg(all(feature = "desktop", not(target_os = "macos")))]
-fn keychain_entry(fingerprint: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(KEYCHAIN_SERVICE, fingerprint)
-        .map_err(|e| format!("OS keychain unavailable: {e}"))
+fn keychain_entry(fingerprint: &str) -> ndn_security::KeeperEntry {
+    ndn_security::KeeperEntry {
+        service: KEYCHAIN_SERVICE.into(),
+        account: fingerprint.into(),
+    }
 }
 
 #[cfg(all(feature = "desktop", not(target_os = "macos")))]
-fn keychain_set(fingerprint: &str, secret: &str) -> Result<(), String> {
-    keychain_entry(fingerprint)?
-        .set_password(secret)
+fn keychain_set(fingerprint: &str, raw: &zeroize::Zeroizing<[u8; 32]>) -> Result<(), String> {
+    use ndn_security::SecretKeeper as _;
+    ndn_keychain::OsKeychain::new()
+        .put(&keychain_entry(fingerprint), raw)
         .map_err(|e| format!("OS keychain write failed: {e}"))
 }
 
 #[cfg(all(feature = "desktop", not(target_os = "macos")))]
 fn keychain_get(fingerprint: &str) -> Result<String, String> {
-    keychain_entry(fingerprint)?
-        .get_password()
-        .map_err(|e| format!("OS keychain read failed: {e}"))
+    use ndn_security::SecretKeeper as _;
+    let raw = ndn_keychain::OsKeychain::new()
+        .get(&keychain_entry(fingerprint))
+        .map_err(|e| format!("OS keychain read failed: {e}"))?;
+    Ok(passphrase(&raw))
 }
 
 #[cfg(all(feature = "desktop", not(target_os = "macos")))]
 fn keychain_delete(fingerprint: &str) {
-    if let Ok(entry) = keychain_entry(fingerprint) {
-        let _ = entry.delete_credential();
-    }
+    use ndn_security::SecretKeeper as _;
+    let _ = ndn_keychain::OsKeychain::new().delete(&keychain_entry(fingerprint));
 }
 
 #[cfg(not(feature = "desktop"))]
-fn keychain_set(_fingerprint: &str, _secret: &str) -> Result<(), String> {
+fn keychain_set(_fingerprint: &str, _raw: &zeroize::Zeroizing<[u8; 32]>) -> Result<(), String> {
     Err("OS keychain is only available on the desktop build".into())
 }
 

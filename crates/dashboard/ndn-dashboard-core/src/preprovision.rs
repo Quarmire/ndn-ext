@@ -65,7 +65,8 @@ fn write_anchor_pib(identity: &str, cert_wire: &[u8]) -> Result<Option<String>, 
         .join("ndn-dashboard")
         .join("forwarder-trust")
         .join(sanitize(identity));
-    let pib = FilePib::new(&dir).map_err(|e| format!("create anchor PIB: {e}"))?;
+    // Trust anchors only: this PIB holds no keys, so it needs no keeper.
+    let pib = FilePib::new(&dir, None).map_err(|e| format!("create anchor PIB: {e}"))?;
     pib.add_trust_anchor(cert.name.as_ref(), &cert)
         .map_err(|e| format!("add anchor: {e}"))?;
     Ok(Some(dir.display().to_string()))
