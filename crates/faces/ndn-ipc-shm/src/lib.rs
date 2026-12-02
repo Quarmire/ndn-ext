@@ -142,7 +142,7 @@ impl DataPlane for ShmDataPlane {
             SideClass::Stream => self.handle.send_stream(&frame).await,
             SideClass::Datagram => loop {
                 match self.handle.try_send_datagram(&frame) {
-                    Err(SideRefused::Full) => self.handle.datagram_ready().await,
+                    Err(SideRefused::Full) => self.handle.datagram_ready().await?,
                     other => return other,
                 }
             },
@@ -156,8 +156,9 @@ impl DataPlane for ShmDataPlane {
         }
     }
 
+    /// Completes on room, or when the forwarder is gone; a send after that is refused `Closed`.
     async fn side_ready(&self) {
-        self.handle.datagram_ready().await;
+        let _ = self.handle.datagram_ready().await;
     }
 
     /// The next frame of either lane. The client reads both lanes itself, with no queue of its

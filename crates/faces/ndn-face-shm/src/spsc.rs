@@ -12,15 +12,18 @@
 //! Cache line 4 (off 256–319): e2a_head AtomicU32   app writes, engine reads
 //! Cache line 5 (off 320–383): a2e_parked AtomicU32 engine sets before sleeping on a2e
 //! Cache line 6 (off 384–447): e2a_parked AtomicU32 app sets before sleeping on e2a
-//! Data block (off 448–N):     a2e ring (capacity × slot_stride bytes)
+//! Cache line 7 (off 448–511): a2e_room_wait AtomicU32 app sets before waiting for room in a2e
+//! Cache line 8 (off 512–575): e2a_room_wait AtomicU32 engine sets before waiting for room in e2a
+//! Data block (off 576–N):     a2e ring (capacity × slot_stride bytes)
 //! Data block (off N–end):     e2a ring (capacity × slot_stride bytes)
-//!   slot_stride = 4 (length prefix) + slot_size (payload area)
+//!   slot_stride = 4 (length word) + slot_size (payload area)
+//!   length word = flags u8 (top 8 bits, the user's) | length (low 24 bits)
 //! ```
 //!
 //! A face made with **channel lanes** ([`SpscFace::create_anon_channel_with`]) has two more ring
 //! pairs of its own, each in a region of its own (its own memfd and wake pipes, the same layout
 //! as above): the stream lane and the datagram lane, handed over with the NDN rings' descriptors
-//! (nine in all, [`CHANNEL_FDS`]). Word 16 of cache line 0 of the main region is the app's
+//! ([`CHANNEL_FDS`] in all). Word 16 of cache line 0 of the main region is the app's
 //! `channel_open` flag (an engine without lanes leaves it zero). The app's datagram frames ride
 //! the NDN a2e ring; every other channel frame is on a lane, as a record toward the app (marker,
 //! ingress face id, frame; [`CHANNEL_RECORD_HEAD`]) and as the frame itself toward the engine.
@@ -29,6 +32,18 @@
 //! push; consumer stores `parked` with `SeqCst` before its second ring
 //! check. The total order prevents the producer from missing a sleeping
 //! consumer.
+//!
+//! **Room protocol** (R14): a producer that finds its ring full spins [`SPIN_ITERS`] looks, then
+//! stores `room_wait` (`SeqCst`), looks again, and awaits its **room pipe**, whose write end only
+//! the consumer holds. After each pop that finds a record the consumer loads `room_wait`
+//! (`Relaxed`, no fence on the success path) and, if it is set, clears it and writes one octet; a
+//! pop that finds the ring empty does the same behind a `SeqCst` fence. A producer only waits on
+//! a full ring, so the consumer always comes to an empty ring and wakes it: a wake a `Relaxed`
+//! load missed is late by at most one drain, never lost, and there is no timeout.
+//! The pipe also reports the consumer's death the moment its process ends (EOF), which ends the
+//! wait with a named error. There is **no timing rule**: a stall is back pressure, and a caller
+//! that must not wait past a deadline drops the wait (cancel-safe: a dropped wait wrote nothing
+//! and leaves at worst a stale `room_wait`, one spurious octet) or uses a non-blocking push.
 use portable_atomic::AtomicU64;
 use std::ffi::CString;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -79,7 +94,20 @@ const OFF_E2A_TAIL: usize = 192;
 const OFF_E2A_HEAD: usize = 256;
 const OFF_A2E_PARKED: usize = 320;
 const OFF_E2A_PARKED: usize = 384;
-const HEADER_SIZE: usize = 448;
+const OFF_A2E_ROOM_WAIT: usize = 448;
+const OFF_E2A_ROOM_WAIT: usize = 512;
+const HEADER_SIZE: usize = 576;
+
+/// The low 24 bits of a slot's length word: the record's length. A slot is at most this long.
+pub const RECORD_LEN_MAX: u32 = 0x00FF_FFFF;
+/// Where the 8 user flag bits sit in a slot's length word.
+const FLAGS_SHIFT: u32 = 24;
+
+/// A slot's length word: the user's `flags` over the record's `len`.
+fn len_word(len: usize, flags: u8) -> u32 {
+    debug_assert!(len <= RECORD_LEN_MAX as usize);
+    (u32::from(flags) << FLAGS_SHIFT) | len as u32
+}
 
 /// Where an app says it reads **channel frames**: one word of the first cache line of the main
 /// region, after the magic, the capacity and the slot size. An engine that predates the channel
@@ -111,10 +139,15 @@ pub const STREAM_LANE_CAPACITY: u32 = 32;
 /// See [`STREAM_LANE_CAPACITY`].
 pub const STREAM_LANE_SLOT: u32 = (128 * 1024 + CHANNEL_RECORD_HEAD) as u32;
 
+/// Descriptors handed over for one ring pair ([`SpscFace::create_anon_with`]), in the order
+/// `[region, a2e_write, e2a_read, a2e_room_read, e2a_room_write]`: the one sealed memfd that holds
+/// both rings, the engine's wake pipe (the app writes), the app's wake pipe (the app reads), the
+/// app's room pipe (the app reads) and the engine's room pipe (the app writes).
+pub const RING_FDS: usize = 5;
+
 /// Descriptors handed over for a face made with channel lanes ([`SpscFace::create_anon_channel_with`]):
-/// the three of the NDN ring pair, the three of the stream lane's, the three of the datagram
-/// lane's, in that order.
-pub const CHANNEL_FDS: usize = 9;
+/// the [`RING_FDS`] of the NDN ring pair, then the stream lane's, then the datagram lane's.
+pub const CHANNEL_FDS: usize = 3 * RING_FDS;
 
 /// The head of the record that carries a frame from `ingress` on a lane toward the app.
 fn channel_record_head(ingress: FaceId) -> [u8; CHANNEL_RECORD_HEAD] {
@@ -138,31 +171,93 @@ pub fn parse_channel_record(record: &Bytes) -> Option<(FaceId, Bytes)> {
     Some((FaceId(ingress), record.slice(CHANNEL_RECORD_HEAD..)))
 }
 
-/// How a sender that found a ring full looks again: it yields 256 times and then sleeps, 1 ms
-/// doubling every 32 looks to 16 ms, so a sender held for seconds by a reader that does not
-/// read costs no core (the ring has no wake for the writer: a free slot is only a read).
-struct RoomWait {
-    looks: u32,
+/// Why a wait for room ended without room.
+#[derive(Debug)]
+enum RoomEnd {
+    /// The room pipe's write end is closed: the consumer's process ended (or dropped its end).
+    PeerGone,
+    /// The room pipe failed otherwise.
+    Io(std::io::Error),
 }
 
-impl RoomWait {
-    const YIELDS: u32 = 256;
-    const EVERY: u32 = 32;
-
-    fn new() -> Self {
-        RoomWait { looks: 0 }
+/// The producer's wait for room: [`SPIN_ITERS`] looks, then `room_wait` is set (`SeqCst`), the
+/// ring is looked at again, and the room pipe is awaited; until `has_room`. Cancel-safe: it holds
+/// nothing, so a dropped wait leaves at worst a set `room_wait` (one spurious octet). Several
+/// producers of one end (the push lock's tasks) may wait at once: each wake of the pipe wakes
+/// them all, and each looks again and sets the word again before it waits again.
+async fn await_room(
+    word: &AtomicU32,
+    rx: &tokio::io::unix::AsyncFd<OwnedFd>,
+    has_room: impl Fn() -> bool,
+) -> Result<(), RoomEnd> {
+    loop {
+        for _ in 0..SPIN_ITERS {
+            if has_room() {
+                return Ok(());
+            }
+            std::hint::spin_loop();
+        }
+        word.store(1, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if has_room() {
+            return Ok(());
+        }
+        room_pipe_wake(rx).await?;
     }
+}
 
-    async fn look_again(&mut self) {
-        if self.looks < Self::YIELDS {
-            self.looks += 1;
-            tokio::task::yield_now().await;
-        } else {
-            let doublings = ((self.looks - Self::YIELDS) / Self::EVERY).min(4);
-            self.looks = self.looks.saturating_add(1);
-            tokio::time::sleep(std::time::Duration::from_millis(1 << doublings)).await;
+/// One wake of a room pipe: it became readable, and what it holds is drained (another waiter
+/// may have drained it first, which is a wake too). EOF is the peer's death.
+async fn room_pipe_wake(rx: &tokio::io::unix::AsyncFd<OwnedFd>) -> Result<(), RoomEnd> {
+    let mut guard = rx.readable().await.map_err(RoomEnd::Io)?;
+    let mut buf = [0u8; 64];
+    // SAFETY: read fills at most `buf.len()` octets of `buf`.
+    let n = unsafe {
+        libc::read(
+            rx.get_ref().as_raw_fd(),
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+        )
+    };
+    match n {
+        0 => Err(RoomEnd::PeerGone),
+        n if n > 0 => Ok(()),
+        _ => {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                guard.clear_ready();
+                Ok(())
+            } else {
+                Err(RoomEnd::Io(e))
+            }
         }
     }
+}
+
+/// The consumer's half of the room protocol after a pop that **found a record**: one Relaxed
+/// load of a word that is written only while a producer waits, so the success path costs no
+/// fence. A flag this load misses is caught by [`signal_room`] when the ring is next empty.
+fn room_hint(word: &AtomicU32, tx: &OwnedFd) {
+    if word.load(Ordering::Relaxed) != 0 && word.swap(0, Ordering::AcqRel) != 0 {
+        pipe_write(tx);
+    }
+}
+
+/// The consumer's half of the room protocol when a pop finds the ring **empty**: after the
+/// fence, either the producer saw the freed slots or this sees its `room_wait`, which is then
+/// cleared and answered with one octet. A producer only waits on a full ring, so the consumer
+/// always comes here before it stops: no wake is lost.
+fn signal_room(word: &AtomicU32, tx: &OwnedFd) {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    room_hint(word, tx);
+}
+
+/// The word at `off` of the region at `base`.
+///
+/// # Safety
+/// `base + off` is a 4-aligned word inside a live mapping.
+unsafe fn word_at<'a>(base: *mut u8, off: usize) -> &'a AtomicU32 {
+    unsafe { AtomicU32::from_ptr(base.add(off) as *mut u32) }
 }
 
 const fn slot_stride(slot_size: u32) -> usize {
@@ -193,7 +288,7 @@ const MAX_REGION_SIZE: usize = 256 * 1024 * 1024;
 /// The size is computed with checked arithmetic so a hostile geometry can't even
 /// overflow the bounds check itself.
 fn validate_geometry(capacity: u32, slot_size: u32) -> Result<(), ShmError> {
-    if capacity == 0 || slot_size == 0 {
+    if capacity == 0 || slot_size == 0 || slot_size > RECORD_LEN_MAX {
         return Err(ShmError::InvalidGeometry);
     }
     let stride = 4usize.checked_add(slot_size as usize);
@@ -218,12 +313,13 @@ fn posix_shm_name(name: &str) -> String {
     format!("/ndn-shm-{name}")
 }
 
-fn a2e_pipe_path(name: &str) -> PathBuf {
-    PathBuf::from(format!("/tmp/.ndn-{name}.a2e.pipe"))
-}
-
-fn e2a_pipe_path(name: &str) -> PathBuf {
-    PathBuf::from(format!("/tmp/.ndn-{name}.e2a.pipe"))
+/// The named FIFOs of a named face, in the order `[a2e wake, e2a wake, a2e room, e2a room]`.
+/// Both ends open them read-write (an `open` of a FIFO otherwise blocks for the other end), so a
+/// named face does not learn its peer's death from a pipe: only an anonymous (fd-passed) face
+/// does. A named face's waits end on room, on the caller dropping them, or on cancel.
+fn fifo_paths(name: &str) -> [PathBuf; 4] {
+    ["a2e", "e2a", "a2e-room", "e2a-room"]
+        .map(|d| PathBuf::from(format!("/tmp/.ndn-{name}.{d}.pipe")))
 }
 
 /// Check that the region behind `fd`, handed over by a peer, is sealed against what the
@@ -766,6 +862,7 @@ impl Drop for ShmRegion {
 ///
 /// # Safety
 /// `base` must be a valid SHM mapping; `data.len() <= slot_size`.
+#[allow(clippy::too_many_arguments)] // positional ring params, like the other ring_* helpers
 unsafe fn ring_push(
     base: *mut u8,
     ring_off: usize,
@@ -774,6 +871,7 @@ unsafe fn ring_push(
     capacity: u32,
     slot_size: u32,
     data: &[u8],
+    flags: u8,
 ) -> bool {
     debug_assert!(data.len() <= slot_size as usize);
 
@@ -790,7 +888,7 @@ unsafe fn ring_push(
     let slot = unsafe { base.add(ring_off + idx * slot_stride(slot_size)) };
 
     unsafe {
-        (slot as *mut u32).write_unaligned(data.len() as u32);
+        (slot as *mut u32).write_unaligned(len_word(data.len(), flags));
         std::ptr::copy_nonoverlapping(data.as_ptr(), slot.add(4), data.len());
     }
     tail_a.store(t.wrapping_add(1), Ordering::Release);
@@ -814,6 +912,7 @@ unsafe fn ring_reserve_commit(
     capacity: u32,
     slot_size: u32,
     len: usize,
+    flags: u8,
     fill: impl FnOnce(&mut [u8]),
 ) -> bool {
     debug_assert!(len <= slot_size as usize);
@@ -828,7 +927,7 @@ unsafe fn ring_reserve_commit(
     let idx = (t % capacity) as usize;
     let slot = unsafe { base.add(ring_off + idx * slot_stride(slot_size)) };
     unsafe {
-        (slot as *mut u32).write_unaligned(len as u32);
+        (slot as *mut u32).write_unaligned(len_word(len, flags));
         let payload = std::slice::from_raw_parts_mut(slot.add(4), len);
         fill(payload);
     }
@@ -869,7 +968,7 @@ unsafe fn ring_push_batch(
         let idx = (t % capacity) as usize;
         let slot = unsafe { base.add(ring_off + idx * slot_stride(slot_size)) };
         unsafe {
-            (slot as *mut u32).write_unaligned(pkt.len() as u32);
+            (slot as *mut u32).write_unaligned(len_word(pkt.len(), 0));
             std::ptr::copy_nonoverlapping(pkt.as_ptr(), slot.add(4), pkt.len());
         }
         t = t.wrapping_add(1);
@@ -930,7 +1029,7 @@ unsafe fn ring_pop(
     head_off: usize,
     capacity: u32,
     slot_size: u32,
-) -> Result<Option<Bytes>, RingCorrupt> {
+) -> Result<Option<(Bytes, u8)>, RingCorrupt> {
     let tail_a = unsafe { AtomicU32::from_ptr(base.add(tail_off) as *mut u32) };
     let head_a = unsafe { AtomicU32::from_ptr(base.add(head_off) as *mut u32) };
 
@@ -943,12 +1042,12 @@ unsafe fn ring_pop(
     let idx = (h % capacity) as usize;
     let slot = unsafe { base.add(ring_off + idx * slot_stride(slot_size)) };
 
-    let len = unsafe { (slot as *const u32).read_unaligned() as usize };
-    let len = len.min(slot_size as usize);
+    let word = unsafe { (slot as *const u32).read_unaligned() };
+    let len = ((word & RECORD_LEN_MAX) as usize).min(slot_size as usize);
     let data = unsafe { Bytes::copy_from_slice(std::slice::from_raw_parts(slot.add(4), len)) };
 
     head_a.store(h.wrapping_add(1), Ordering::Release);
-    Ok(Some(data))
+    Ok(Some((data, (word >> FLAGS_SHIFT) as u8)))
 }
 
 /// **Zero-copy consume:** borrow the head slot's payload in place, run `f` on it,
@@ -985,8 +1084,8 @@ unsafe fn ring_peek_consume<R, F: FnOnce(&[u8]) -> R>(
 
     let idx = (h % capacity) as usize;
     let slot = unsafe { base.add(ring_off + idx * slot_stride(slot_size)) };
-    let len = unsafe { (slot as *const u32).read_unaligned() as usize };
-    let len = len.min(slot_size as usize);
+    let word = unsafe { (slot as *const u32).read_unaligned() };
+    let len = ((word & RECORD_LEN_MAX) as usize).min(slot_size as usize);
     let out = {
         let view = unsafe { std::slice::from_raw_parts(slot.add(4), len) };
         (f.take().expect("a consume closure is called once"))(view)
@@ -1940,7 +2039,7 @@ fn note_unauthorized(gate: &mut UnauthGate, peer: Peer, what: &str) {
 }
 
 /// **Engine side of the Option-A handshake:** serve the face's fds
-/// (`[region, a2e_write, e2a_read]` from [`SpscFace::create_anon_with`], or the nine of
+/// (the [`RING_FDS`] of [`SpscFace::create_anon_with`], or the [`CHANNEL_FDS`] of
 /// [`SpscFace::create_anon_channel_with`]) to the
 /// first client that presents `token`, via `SCM_RIGHTS`, then return. Takes
 /// ownership of `listener` (unbinds on drop). **The token is the capability**
@@ -1970,7 +2069,7 @@ pub async fn serve_fd_handoff(
 
 /// **Multi-peer variant of [`serve_fd_handoff`]** for fan-out (1→N): keep
 /// listening and, for *each* authorized connection, call `mint` to produce a fresh
-/// set of three fds (a freshly-created ring pair) and hand them to that peer. The
+/// set of [`RING_FDS`] fds (a freshly-created ring pair) and hand them to that peer. The
 /// caller's `mint` typically creates a new [`SpscFace`] and stashes it so it can
 /// broadcast to every attached peer. Unauthorized connectors are rejected and the
 /// loop continues; so does a failure to mint or to hand over for one peer. Returns
@@ -1982,7 +2081,7 @@ pub async fn serve_fd_handoff_loop<F>(
     mut mint: F,
 ) -> std::io::Result<()>
 where
-    F: FnMut() -> std::io::Result<[OwnedFd; 3]>,
+    F: FnMut() -> std::io::Result<[OwnedFd; RING_FDS]>,
 {
     let mut hs = Handoff::new(listener, token, "shm control");
     loop {
@@ -1995,7 +2094,7 @@ where
                 continue;
             }
         };
-        let raw = [fds[0].as_raw_fd(), fds[1].as_raw_fd(), fds[2].as_raw_fd()];
+        let raw = fds.each_ref().map(AsRawFd::as_raw_fd);
         if let Err(e) = on_blocking(s, move |s| send_fds(s.as_raw_fd(), &raw)).await {
             hs.handover_failed("could not hand the fds to an authorized client", &e);
         }
@@ -2120,10 +2219,10 @@ fn recv_fds_by(
 }
 
 /// **Client side of the Option-A handshake:** connect to the control socket at
-/// `path`, present `token`, receive the face's fds, and build the [`SpscHandle`]: the three
-/// of the NDN rings, or nine when the engine made the face with its channel lanes
-/// ([`SpscFace::create_anon_channel_with`]; an engine that predates them hands three, and the
-/// handle then carries no channel frame, [`SpscHandle::has_channel_lanes`]). Blocking — call via
+/// `path`, present `token`, receive the face's fds, and build the [`SpscHandle`]: the
+/// [`RING_FDS`] of the NDN rings, or [`CHANNEL_FDS`] when the engine made the face with its
+/// channel lanes ([`SpscFace::create_anon_channel_with`]; the handle of a face without them
+/// carries no channel frame, [`SpscHandle::has_channel_lanes`]). Blocking — call via
 /// `spawn_blocking` from async code. The whole
 /// exchange is bounded by [`HANDSHAKE_TIMEOUT`]: a producer that does not answer is a
 /// `TimedOut` error saying so.
@@ -2132,24 +2231,20 @@ pub fn connect_fd_handoff(
     token: &ShmToken,
 ) -> Result<SpscHandle, ShmError> {
     let (mut s, end) = client_session(path, token, "shm control")?;
-    let mut fds = recv_fds_by(&mut s, end, CHANNEL_FDS)?;
-    match fds.len() {
-        3 => {
-            // order: [region, a2e_write, e2a_read]
-            let e2a_read = fds.pop().unwrap();
-            let a2e_write = fds.pop().unwrap();
-            let region = fds.pop().unwrap();
-            SpscHandle::from_fds(region, a2e_write, e2a_read)
-        }
-        CHANNEL_FDS => {
-            let fds: [OwnedFd; CHANNEL_FDS] = fds
-                .try_into()
-                .map_err(|_| ShmError::Io(std::io::Error::other("shm control: expected 9 fds")))?;
-            SpscHandle::from_channel_fds(fds)
-        }
-        n => Err(ShmError::Io(std::io::Error::other(format!(
-            "shm control: expected 3 or {CHANNEL_FDS} fds, the owner handed {n}"
-        )))),
+    let fds = recv_fds_by(&mut s, end, CHANNEL_FDS)?;
+    let n = fds.len();
+    let skew = || {
+        ShmError::Io(std::io::Error::other(format!(
+            "shm control: the owner handed {n} fds, and this client takes {RING_FDS} (a face) or \
+             {CHANNEL_FDS} (a face with channel lanes): the forwarder and this client are of \
+             different builds (3 or 9 fds is a forwarder from before the room pipes); update the \
+             older of the two"
+        )))
+    };
+    match n {
+        RING_FDS => SpscHandle::from_fds(fds.try_into().map_err(|_| skew())?),
+        CHANNEL_FDS => SpscHandle::from_channel_fds(fds.try_into().map_err(|_| skew())?),
+        _ => Err(skew()),
     }
 }
 
@@ -2291,15 +2386,20 @@ pub struct SpscFace {
     e2a_off: usize,
     a2e_rx: tokio::io::unix::AsyncFd<std::os::unix::io::OwnedFd>,
     e2a_tx: std::os::unix::io::OwnedFd,
+    /// The app's room pipe, written when this end finds the a2e ring empty while the app waits
+    /// for room in it ([`signal_room`]).
+    a2e_room_tx: OwnedFd,
+    /// This end's room pipe, awaited when the e2a ring is full ([`await_room`]); only the app
+    /// holds its write end, so its EOF is the app's death.
+    e2a_room_rx: tokio::io::unix::AsyncFd<OwnedFd>,
     /// Held for the length of one push into the e2a ring. The ring has one
     /// producer in law, but the sender task (`send_bytes`) and any number of
     /// forwarder reader tasks (`forward_side`) all push on this face, so a push
     /// is exclusive. A push copies at most one slot under it and never waits.
     tx: std::sync::Mutex<()>,
-    // `None` for an anonymous (fd-passed) face: it has no named FIFOs to unlink —
-    // its wakeup channels are anonymous pipes received over the control socket.
-    a2e_pipe_path: Option<PathBuf>,
-    e2a_pipe_path: Option<PathBuf>,
+    // Empty for an anonymous (fd-passed) face: it has no named FIFOs to unlink —
+    // its wake and room pipes are anonymous pipes handed over the control socket.
+    fifo_paths: Vec<PathBuf>,
     /// Why the face was closed on a ring it could not believe: the peer wrote a cursor no
     /// correct peer writes (see [`RingCorrupt`]). Set once; `recv_bytes` answers
     /// [`FaceError::Closed`] from then on, which ends the forwarder's reader for the face.
@@ -2347,6 +2447,7 @@ impl SpscFace {
         capacity: u32,
         slot_size: u32,
     ) -> Result<Self, ShmError> {
+        validate_geometry(capacity, slot_size)?;
         let size = shm_total_size(capacity, slot_size);
         let shm = ShmRegion::create(&posix_shm_name(name), size)?;
         unsafe {
@@ -2358,23 +2459,20 @@ impl SpscFace {
 
         use tokio::io::unix::AsyncFd;
 
-        let a2e_path = a2e_pipe_path(name);
-        let e2a_path = e2a_pipe_path(name);
-
-        let _ = std::fs::remove_file(&a2e_path);
-        let _ = std::fs::remove_file(&e2a_path);
-
-        for p in [&a2e_path, &e2a_path] {
+        let paths = fifo_paths(name);
+        for p in &paths {
+            let _ = std::fs::remove_file(p);
             let cp = CString::new(p.to_str().unwrap_or("")).map_err(|_| ShmError::InvalidName)?;
             if unsafe { libc::mkfifo(cp.as_ptr(), 0o600) } == -1 {
                 return Err(ShmError::Io(std::io::Error::last_os_error()));
             }
         }
+        let [a2e_path, e2a_path, a2e_room_path, e2a_room_path] = &paths;
 
-        let a2e_fd = open_fifo_rdwr(&a2e_path)?;
-        let a2e_rx = AsyncFd::new(a2e_fd).map_err(ShmError::Io)?;
-
-        let e2a_tx = open_fifo_rdwr(&e2a_path)?;
+        let a2e_rx = AsyncFd::new(open_fifo_rdwr(a2e_path)?).map_err(ShmError::Io)?;
+        let e2a_tx = open_fifo_rdwr(e2a_path)?;
+        let a2e_room_tx = open_fifo_rdwr(a2e_room_path)?;
+        let e2a_room_rx = AsyncFd::new(open_fifo_rdwr(e2a_room_path)?).map_err(ShmError::Io)?;
 
         Ok(SpscFace {
             id,
@@ -2385,9 +2483,10 @@ impl SpscFace {
             e2a_off,
             a2e_rx,
             e2a_tx,
+            a2e_room_tx,
+            e2a_room_rx,
             tx: std::sync::Mutex::new(()),
-            a2e_pipe_path: Some(a2e_path),
-            e2a_pipe_path: Some(e2a_path),
+            fifo_paths: paths.into(),
             corrupt: std::sync::OnceLock::new(),
             lanes: None,
             pops: AtomicU32::new(0),
@@ -2395,19 +2494,22 @@ impl SpscFace {
     }
 
     /// Create an **anonymous, capability-scoped** face: an fd-only SHM region
-    /// (`ShmRegion::create_anon`) + two anonymous wakeup pipes — **no named SHM
-    /// object, no named FIFOs**, so nothing appears in any shared namespace.
-    /// Returns the engine-side face plus the three fds to hand the peer via
-    /// [`send_fds`], in the fixed order **`[region, a2e_write, e2a_read]`**; the
-    /// peer rebuilds with [`SpscHandle::from_fds`]. This is the G11 capability-
-    /// scoped data plane: the fds *are* the capability.
+    /// (`ShmRegion::create_anon`, one sealed memfd holding both rings) + two anonymous wake
+    /// pipes and two room pipes — **no named SHM object, no named FIFOs**, so nothing appears in
+    /// any shared namespace. Returns the engine-side face plus the [`RING_FDS`] fds to hand the
+    /// peer via [`send_fds`], in the fixed order
+    /// **`[region, a2e_write, e2a_read, a2e_room_read, e2a_room_write]`**; the peer rebuilds with
+    /// [`SpscHandle::from_fds`]. This is the G11 capability-scoped data plane: the fds *are* the
+    /// capability. Each pipe's write end is held by one side only, so either side's death ends
+    /// the other's waits at once.
     pub fn create_anon_with(
         id: FaceId,
         capacity: u32,
         slot_size: u32,
-    ) -> Result<(Self, [OwnedFd; 3]), ShmError> {
+    ) -> Result<(Self, [OwnedFd; RING_FDS]), ShmError> {
         use tokio::io::unix::AsyncFd;
 
+        validate_geometry(capacity, slot_size)?;
         let size = shm_total_size(capacity, slot_size);
         let (shm, region_fd) = ShmRegion::create_anon(size)?;
         unsafe {
@@ -2417,9 +2519,14 @@ impl SpscFace {
         let e2a_off = e2a_ring_offset(capacity, slot_size);
 
         // a2e wakeup: face reads, peer writes. e2a wakeup: face writes, peer reads.
+        // a2e room: face writes, peer reads. e2a room: face reads, peer writes. Each pipe's
+        // write end is held by one side only, so the reader of a pipe sees EOF when it dies.
         let (a2e_r, a2e_w) = anon_pipe()?;
         let (e2a_r, e2a_w) = anon_pipe()?;
+        let (a2e_room_r, a2e_room_w) = anon_pipe()?;
+        let (e2a_room_r, e2a_room_w) = anon_pipe()?;
         let a2e_rx = AsyncFd::new(a2e_r).map_err(ShmError::Io)?;
+        let e2a_room_rx = AsyncFd::new(e2a_room_r).map_err(ShmError::Io)?;
 
         let face = SpscFace {
             id,
@@ -2430,20 +2537,21 @@ impl SpscFace {
             e2a_off,
             a2e_rx,
             e2a_tx: e2a_w,
+            a2e_room_tx: a2e_room_w,
+            e2a_room_rx,
             tx: std::sync::Mutex::new(()),
-            a2e_pipe_path: None,
-            e2a_pipe_path: None,
+            fifo_paths: Vec::new(),
             corrupt: std::sync::OnceLock::new(),
             lanes: None,
             pops: AtomicU32::new(0),
         };
-        Ok((face, [region_fd, a2e_w, e2a_r]))
+        Ok((face, [region_fd, a2e_w, e2a_r, a2e_room_r, e2a_room_w]))
     }
 
     /// Anonymous face with the default ring geometry. See [`create_anon_with`].
     ///
     /// [`create_anon_with`]: Self::create_anon_with
-    pub fn create_anon(id: FaceId) -> Result<(Self, [OwnedFd; 3]), ShmError> {
+    pub fn create_anon(id: FaceId) -> Result<(Self, [OwnedFd; RING_FDS]), ShmError> {
         Self::create_anon_with(id, DEFAULT_CAPACITY, DEFAULT_SLOT_SIZE)
     }
 
@@ -2451,7 +2559,10 @@ impl SpscFace {
     /// bytes (the capability-scoped counterpart of [`create_for_mtu`]).
     ///
     /// [`create_for_mtu`]: Self::create_for_mtu
-    pub fn create_anon_for_mtu(id: FaceId, mtu: usize) -> Result<(Self, [OwnedFd; 3]), ShmError> {
+    pub fn create_anon_for_mtu(
+        id: FaceId,
+        mtu: usize,
+    ) -> Result<(Self, [OwnedFd; RING_FDS]), ShmError> {
         let ss = slot_size_for_mtu(mtu);
         Self::create_anon_with(id, capacity_for_slot(ss), ss)
     }
@@ -2460,9 +2571,9 @@ impl SpscFace {
     /// [`create_anon_with`](Self::create_anon_with) and the two lanes that carry channel frames
     /// (the stream lane, [`STREAM_LANE_CAPACITY`] slots of [`STREAM_LANE_SLOT`], and the
     /// datagram lane, [`DATAGRAM_LANE_CAPACITY`] slots of [`DATAGRAM_LANE_SLOT`]), channel.md
-    /// §14.9. Returns the face and the [`CHANNEL_FDS`] descriptors to hand the peer, in the order
-    /// `[region, a2e_write, e2a_read, stream_region, stream_a2e_write, stream_e2a_read,
-    /// datagram_region, datagram_a2e_write, datagram_e2a_read]`; the peer rebuilds with
+    /// §14.9. Returns the face and the [`CHANNEL_FDS`] descriptors to hand the peer: the
+    /// [`RING_FDS`] of the NDN rings, then the stream lane's, then the datagram lane's, each in
+    /// the order of [`create_anon_with`](Self::create_anon_with); the peer rebuilds with
     /// [`SpscHandle::from_channel_fds`]. The face carries no channel frame until the peer says it
     /// reads them ([`SpscHandle::open_channel`]).
     pub fn create_anon_channel_with(
@@ -2470,18 +2581,13 @@ impl SpscFace {
         capacity: u32,
         slot_size: u32,
     ) -> Result<(Self, [OwnedFd; CHANNEL_FDS]), ShmError> {
-        let (mut face, [region, a2e_w, e2a_r]) = Self::create_anon_with(id, capacity, slot_size)?;
-        let (stream, [s_region, s_a2e_w, s_e2a_r]) =
-            Self::create_anon_with(id, STREAM_LANE_CAPACITY, STREAM_LANE_SLOT)?;
-        let (datagram, [d_region, d_a2e_w, d_e2a_r]) =
-            Self::create_anon_with(id, DATAGRAM_LANE_CAPACITY, DATAGRAM_LANE_SLOT)?;
+        let (mut face, main) = Self::create_anon_with(id, capacity, slot_size)?;
+        let (stream, s) = Self::create_anon_with(id, STREAM_LANE_CAPACITY, STREAM_LANE_SLOT)?;
+        let (datagram, d) = Self::create_anon_with(id, DATAGRAM_LANE_CAPACITY, DATAGRAM_LANE_SLOT)?;
         face.lanes = Some(Box::new(ChannelLanes { stream, datagram }));
-        Ok((
-            face,
-            [
-                region, a2e_w, e2a_r, s_region, s_a2e_w, s_e2a_r, d_region, d_a2e_w, d_e2a_r,
-            ],
-        ))
+        let mut all = main.into_iter().chain(s).chain(d);
+        let fds: [OwnedFd; CHANNEL_FDS] = std::array::from_fn(|_| all.next().expect("15 fds"));
+        Ok((face, fds))
     }
 
     /// [`create_anon_channel_with`](Self::create_anon_channel_with) with the default ring
@@ -2500,12 +2606,13 @@ impl SpscFace {
         Self::create_anon_channel_with(id, capacity_for_slot(ss), ss)
     }
 
-    /// The a2e ring's next packet. The face is closed (`Err(Closed)`, from then on) when
-    /// the peer has written a cursor no correct peer writes: the reason is kept
-    /// ([`closed_reason`](Self::closed_reason)) and logged once.
-    fn pop_a2e(&self) -> Result<Option<Bytes>, FaceError> {
+    /// The a2e ring's next record and its user flags. The face is closed (`Err(Closed)`, from
+    /// then on) when the peer has written a cursor no correct peer writes: the reason is kept
+    /// ([`closed_reason`](Self::closed_reason)) and logged once. An empty ring answers an app
+    /// that waits for room ([`signal_room`]).
+    fn pop_a2e(&self) -> Result<Option<(Bytes, u8)>, FaceError> {
         self.check_ring()?;
-        unsafe {
+        let popped = unsafe {
             ring_pop(
                 self.shm.as_ptr(),
                 self.a2e_off,
@@ -2515,17 +2622,31 @@ impl SpscFace {
                 self.slot_size,
             )
         }
-        .map_err(|c| self.close_corrupt(c))
+        .map_err(|c| self.close_corrupt(c))?;
+        self.a2e_room(popped.is_some());
+        Ok(popped)
+    }
+
+    /// Answer an app that may wait for room in the a2e ring: after a pop that `found` a record
+    /// ([`room_hint`]), or that found the ring empty ([`signal_room`]).
+    fn a2e_room(&self, found: bool) {
+        // SAFETY: the word is inside the header every region has.
+        let word = unsafe { word_at(self.shm.as_ptr(), OFF_A2E_ROOM_WAIT) };
+        if found {
+            room_hint(word, &self.a2e_room_tx);
+        } else {
+            signal_room(word, &self.a2e_room_tx);
+        }
     }
 
     /// In-place twin of [`pop_a2e`](Self::pop_a2e): `f` is called, once, only when a
-    /// packet was there.
+    /// packet was there. The record's flags are not seen here.
     fn peek_consume_a2e<R, F: FnOnce(&[u8]) -> R>(
         &self,
         f: &mut Option<F>,
     ) -> Result<Option<R>, FaceError> {
         self.check_ring()?;
-        unsafe {
+        let out = unsafe {
             ring_peek_consume(
                 self.shm.as_ptr(),
                 self.a2e_off,
@@ -2536,7 +2657,9 @@ impl SpscFace {
                 f,
             )
         }
-        .map_err(|c| self.close_corrupt(c))
+        .map_err(|c| self.close_corrupt(c))?;
+        self.a2e_room(out.is_some());
+        Ok(out)
     }
 
     /// `Err(Closed)` once the ring was found corrupt.
@@ -2550,7 +2673,11 @@ impl SpscFace {
 
     /// Close the face for a ring the peer corrupted: keep the reason, log it once.
     fn close_corrupt(&self, c: RingCorrupt) -> FaceError {
-        let reason = c.to_string();
+        self.close_with(c.to_string())
+    }
+
+    /// Close the face for `reason`: keep it, log it once.
+    fn close_with(&self, reason: String) -> FaceError {
         if self.corrupt.set(reason.clone()).is_ok() {
             tracing::error!(face = %self.id, "shm face closed: {reason}");
         }
@@ -2573,8 +2700,8 @@ impl SpscFace {
             .map_err(|c| self.close_corrupt(c))
     }
 
-    /// Why the face closed itself, if it did: the peer corrupted the ring (the text says
-    /// which cursors and what to do). `None` while the ring is sound.
+    /// Why the face closed itself, if it did: the peer corrupted the ring, or ended while this
+    /// end waited for room (the text says which and what to do). `None` while the ring is sound.
     pub fn closed_reason(&self) -> Option<&str> {
         self.corrupt.get().map(String::as_str)
     }
@@ -2596,7 +2723,20 @@ impl SpscFace {
     /// efficiency matters more than the last microsecond. `None` for ever once the face
     /// closed itself ([`closed_reason`](Self::closed_reason)).
     pub fn try_recv(&self) -> Option<Bytes> {
-        self.pop_a2e().ok().flatten()
+        let rec = self.pop_a2e().ok().flatten()?;
+        self.ndn_record(rec).ok()
+    }
+
+    /// An NDN packet of the a2e ring: a record with any user flag set is no packet the
+    /// forwarder knows, so the face closes, saying so (flags are for [`recv_flagged`](Self::recv_flagged)).
+    fn ndn_record(&self, (pkt, flags): (Bytes, u8)) -> Result<Bytes, FaceError> {
+        if flags != 0 {
+            return Err(self.close_with(format!(
+                "the app wrote a record with user flags {flags:#04x} on a face that carries NDN \
+                 packets only; the face is closed. Send NDN packets with flags 0"
+            )));
+        }
+        Ok(pkt)
     }
 
     /// Non-blocking, zero-copy [`recv_with`](Self::recv_with): if a packet is
@@ -2607,19 +2747,29 @@ impl SpscFace {
         self.peek_consume_a2e(&mut f).ok().flatten()
     }
 
-    fn e2a_has_space(&self) -> bool {
-        let tail = unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_E2A_TAIL) as *mut u32) };
-        let head = unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_E2A_HEAD) as *mut u32) };
-        tail.load(Ordering::Relaxed)
-            .wrapping_sub(head.load(Ordering::Acquire))
-            < self.capacity
+    /// Wait for a free slot in the e2a ring ([`await_room`]): until the app reads, the caller
+    /// drops the wait, or the app's process ends, which closes the face with the reason. A ring
+    /// whose read cursor the app wrote out of range closes it too. No timing rule.
+    async fn wait_room_e2a(&self) -> Result<(), FaceError> {
+        self.check_e2a()?;
+        // SAFETY: the word is inside the header every region has.
+        let word = unsafe { word_at(self.shm.as_ptr(), OFF_E2A_ROOM_WAIT) };
+        match await_room(word, &self.e2a_room_rx, || self.has_room_e2a()).await {
+            Ok(()) => Ok(()),
+            Err(RoomEnd::PeerGone) => Err(self.close_with(
+                "the app at the other end of this shared-memory face ended (its room pipe closed) \
+                 while the forwarder waited for room to send to it; the face is closed, and the \
+                 app reconnects when it restarts"
+                    .to_owned(),
+            )),
+            Err(RoomEnd::Io(e)) => Err(FaceError::Io(e)),
+        }
     }
 
     /// **Zero-copy send** to the e2a ring (increment 4): reserve a slot and write
     /// `len` bytes into it **in place** via `f` — serialize/encode straight into
     /// shared memory, no intermediate buffer or memcpy (the producer mirror of
-    /// [`recv_with`](Self::recv_with)). Same yield-until-space backpressure +
-    /// parked-peer wakeup as [`send_bytes`](Self::send_bytes).
+    /// [`recv_with`](Self::recv_with)). Waits for room as [`send_bytes`](Self::send_bytes).
     pub async fn send_with(&self, len: usize, f: impl FnOnce(&mut [u8])) -> Result<(), FaceError> {
         if len > self.slot_size as usize {
             return Err(FaceError::Io(std::io::Error::new(
@@ -2627,13 +2777,11 @@ impl SpscFace {
                 "payload exceeds SHM slot size",
             )));
         }
-        let parked =
-            unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_E2A_PARKED) as *mut u32) };
         let mut f = Some(f);
         loop {
             {
                 let _push = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-                if self.e2a_has_space() {
+                if self.has_room_e2a() {
                     // The lock makes this the only producer: space can't vanish,
                     // so the commit succeeds.
                     let committed = unsafe {
@@ -2645,6 +2793,7 @@ impl SpscFace {
                             self.capacity,
                             self.slot_size,
                             len,
+                            0,
                             f.take().unwrap(),
                         )
                     };
@@ -2652,12 +2801,9 @@ impl SpscFace {
                     break;
                 }
             }
-            self.check_e2a()?;
-            tokio::task::yield_now().await;
+            self.wait_room_e2a().await?;
         }
-        if parked.load(Ordering::SeqCst) != 0 {
-            pipe_write(&self.e2a_tx);
-        }
+        self.wake_e2a();
         Ok(())
     }
 
@@ -2672,7 +2818,7 @@ impl SpscFace {
         t.wrapping_sub(h) < self.capacity
     }
 
-    fn try_push_e2a(&self, data: &[u8]) -> bool {
+    fn try_push_e2a(&self, data: &[u8], flags: u8) -> bool {
         let _push = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             ring_push(
@@ -2683,6 +2829,7 @@ impl SpscFace {
                 self.capacity,
                 self.slot_size,
                 data,
+                flags,
             )
         }
     }
@@ -2715,23 +2862,87 @@ impl SpscFace {
                 )));
             }
         }
-        let parked =
-            unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_E2A_PARKED) as *mut u32) };
         let views: Vec<&[u8]> = pkts.iter().map(|p| p.as_ref()).collect();
         let mut start = 0usize;
         while start < views.len() {
             let pushed = self.try_push_batch_e2a(&views[start..]);
             if pushed == 0 {
-                self.check_e2a()?;
-                tokio::task::yield_now().await;
+                self.wait_room_e2a().await?;
                 continue;
             }
             start += pushed;
-            if parked.load(Ordering::SeqCst) != 0 {
-                pipe_write(&self.e2a_tx);
-            }
+            self.wake_e2a();
         }
         Ok(())
+    }
+
+    /// Send one record with the user's `flags` (the top 8 bits of the slot's length word) to the
+    /// e2a ring, **waiting for room** for as long as the app does not read: until it reads, the
+    /// caller drops the wait (cancel-safe: nothing is written), or the app's process ends
+    /// (`Closed`, with [`closed_reason`](Self::closed_reason)). A record over the slot size is
+    /// refused `Io(InvalidInput)`.
+    pub async fn send_flagged(&self, record: &[u8], flags: u8) -> Result<(), FaceError> {
+        loop {
+            if self.try_send_flagged(record, flags)? {
+                return Ok(());
+            }
+            self.wait_room_e2a().await?;
+        }
+    }
+
+    /// [`send_flagged`](Self::send_flagged) without waiting: `Ok(false)` when the ring is full.
+    pub fn try_send_flagged(&self, record: &[u8], flags: u8) -> Result<bool, FaceError> {
+        if record.len() > self.slot_size as usize {
+            return Err(FaceError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "record exceeds SHM slot size",
+            )));
+        }
+        if self.try_push_e2a(record, flags) {
+            self.wake_e2a();
+            return Ok(true);
+        }
+        self.check_e2a()?;
+        Ok(false)
+    }
+
+    /// The next record of the a2e ring with its user flags, waiting for one (spin, then park).
+    /// `Closed` when the app's process ended or it corrupted the ring.
+    pub async fn recv_flagged(&self) -> Result<(Bytes, u8), FaceError> {
+        let parked =
+            unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_A2E_PARKED) as *mut u32) };
+        loop {
+            if let Some(rec) = self.pop_a2e()? {
+                self.relax().await;
+                return Ok(rec);
+            }
+            for _ in 0..SPIN_ITERS {
+                std::hint::spin_loop();
+                if let Some(rec) = self.pop_a2e()? {
+                    self.relax().await;
+                    return Ok(rec);
+                }
+            }
+            // SeqCst orders this against the app's ring push so the wakeup
+            // is never missed.
+            parked.store(1, Ordering::SeqCst);
+            // Recheck: catches pushes between the first check and the flag store.
+            if let Some(rec) = self.pop_a2e()? {
+                parked.store(0, Ordering::Relaxed);
+                self.relax().await;
+                return Ok(rec);
+            }
+            pipe_await(&self.a2e_rx)
+                .await
+                .map_err(|_| FaceError::Closed)?;
+            parked.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// [`recv_flagged`](Self::recv_flagged) without waiting: `None` when the ring is empty (or
+    /// the face closed itself).
+    pub fn try_recv_flagged(&self) -> Option<(Bytes, u8)> {
+        self.pop_a2e().ok().flatten()
     }
 }
 
@@ -2806,6 +3017,7 @@ impl SpscFace {
                     self.capacity,
                     self.slot_size,
                     len,
+                    0,
                     |slot| {
                         slot[..head.len()].copy_from_slice(head);
                         slot[head.len()..].copy_from_slice(frame);
@@ -2868,10 +3080,7 @@ impl SpscFace {
 
 impl Drop for SpscFace {
     fn drop(&mut self) {
-        if let Some(p) = &self.a2e_pipe_path {
-            let _ = std::fs::remove_file(p);
-        }
-        if let Some(p) = &self.e2a_pipe_path {
+        for p in &self.fifo_paths {
             let _ = std::fs::remove_file(p);
         }
     }
@@ -2937,13 +3146,13 @@ impl Transport for SpscFace {
         let (lane, max) = self.lane_for(class)?;
         Self::check_frame(&frame, max)?;
         let head = channel_record_head(FaceId::INVALID);
-        let mut wait = RoomWait::new();
         loop {
             if lane.try_push_record(&head, &frame) {
                 return Ok(());
             }
-            lane.check_e2a().map_err(|_| SideRefused::Closed)?;
-            wait.look_again().await;
+            lane.wait_room_e2a()
+                .await
+                .map_err(|_| SideRefused::Closed)?;
         }
     }
 
@@ -3010,63 +3219,19 @@ impl Transport for SpscFace {
         }
     }
 
-    /// The next packet of the a2e ring. A peer that corrupts the ring's cursors closes
-    /// the face (`Err(Closed)`, the reason in [`closed_reason`](SpscFace::closed_reason));
-    /// a peer that keeps the ring full does not hold the thread: every
-    /// [`POPS_PER_YIELD`]-th packet yields to the runtime.
+    /// The next packet of the a2e ring. A peer that corrupts the ring's cursors, or writes a
+    /// record with user flags, closes the face (`Err(Closed)`, the reason in
+    /// [`closed_reason`](SpscFace::closed_reason)); a peer that keeps the ring full does not hold
+    /// the thread: every [`POPS_PER_YIELD`]-th packet yields to the runtime.
     async fn recv_bytes(&self) -> Result<Bytes, FaceError> {
-        let parked =
-            unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_A2E_PARKED) as *mut u32) };
-        loop {
-            if let Some(pkt) = self.pop_a2e()? {
-                self.relax().await;
-                return Ok(pkt);
-            }
-            for _ in 0..SPIN_ITERS {
-                std::hint::spin_loop();
-                if let Some(pkt) = self.pop_a2e()? {
-                    self.relax().await;
-                    return Ok(pkt);
-                }
-            }
-            // SeqCst orders this against the app's ring push so the wakeup
-            // is never missed.
-            parked.store(1, Ordering::SeqCst);
-            // Recheck: catches pushes between the first check and the flag store.
-            if let Some(pkt) = self.pop_a2e()? {
-                parked.store(0, Ordering::Relaxed);
-                self.relax().await;
-                return Ok(pkt);
-            }
-
-            pipe_await(&self.a2e_rx)
-                .await
-                .map_err(|_| FaceError::Closed)?;
-
-            parked.store(0, Ordering::Relaxed);
-        }
+        let rec = self.recv_flagged().await?;
+        self.ndn_record(rec)
     }
 
+    /// Waits for room while the app does not read (no timing rule): until it reads, the caller
+    /// drops the send, or the app's process ends (`Closed`, with the reason).
     async fn send_bytes(&self, pkt: Bytes) -> Result<(), FaceError> {
-        if pkt.len() > self.slot_size as usize {
-            return Err(FaceError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "packet exceeds SHM slot size",
-            )));
-        }
-        let parked =
-            unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_E2A_PARKED) as *mut u32) };
-        loop {
-            if self.try_push_e2a(&pkt) {
-                break;
-            }
-            self.check_e2a()?;
-            tokio::task::yield_now().await;
-        }
-        if parked.load(Ordering::SeqCst) != 0 {
-            pipe_write(&self.e2a_tx);
-        }
-        Ok(())
+        self.send_flagged(&pkt, 0).await
     }
 }
 
@@ -3080,6 +3245,12 @@ pub struct SpscHandle {
     e2a_off: usize,
     e2a_rx: tokio::io::unix::AsyncFd<std::os::unix::io::OwnedFd>,
     a2e_tx: std::os::unix::io::OwnedFd,
+    /// This end's room pipe, awaited when the a2e ring is full ([`await_room`]); only the
+    /// engine holds its write end, so its EOF is the engine's death.
+    a2e_room_rx: tokio::io::unix::AsyncFd<OwnedFd>,
+    /// The engine's room pipe, written when this end finds the e2a ring empty while the engine
+    /// waits for room in it ([`signal_room`]).
+    e2a_room_tx: OwnedFd,
     cancel: tokio_util::sync::CancellationToken,
     /// Set when the engine side wrote a cursor out of range: the handle reads nothing
     /// more (see [`RingCorrupt`]).
@@ -3152,12 +3323,11 @@ impl SpscHandle {
 
         use tokio::io::unix::AsyncFd;
 
-        let a2e_path = a2e_pipe_path(name);
-        let e2a_path = e2a_pipe_path(name);
-
+        let [a2e_path, e2a_path, a2e_room_path, e2a_room_path] = fifo_paths(name);
         let a2e_tx = open_fifo_rdwr(&a2e_path)?;
-        let e2a_fd = open_fifo_rdwr(&e2a_path)?;
-        let e2a_rx = AsyncFd::new(e2a_fd).map_err(ShmError::Io)?;
+        let e2a_rx = AsyncFd::new(open_fifo_rdwr(&e2a_path)?).map_err(ShmError::Io)?;
+        let a2e_room_rx = AsyncFd::new(open_fifo_rdwr(&a2e_room_path)?).map_err(ShmError::Io)?;
+        let e2a_room_tx = open_fifo_rdwr(&e2a_room_path)?;
 
         Ok(SpscHandle {
             shm,
@@ -3167,6 +3337,8 @@ impl SpscHandle {
             e2a_off,
             e2a_rx,
             a2e_tx,
+            a2e_room_rx,
+            e2a_room_tx,
             cancel: tokio_util::sync::CancellationToken::new(),
             corrupt: std::sync::OnceLock::new(),
             tx: std::sync::Mutex::new(()),
@@ -3174,15 +3346,19 @@ impl SpscHandle {
         })
     }
 
-    /// Rebuild a handle from the three fds received via [`recv_fds`], in the
+    /// Rebuild a handle from the [`RING_FDS`] descriptors received via [`recv_fds`], in the
     /// order produced by [`SpscFace::create_anon_with`]:
-    /// **`[region, a2e_write, e2a_read]`**. The region's capacity/slot size are
-    /// read from its header after mapping (the fds are the only handle — no name).
-    pub fn from_fds(
-        region_fd: OwnedFd,
-        a2e_write: OwnedFd,
-        e2a_read: OwnedFd,
-    ) -> Result<Self, ShmError> {
+    /// **`[region, a2e_write, e2a_read, a2e_room_read, e2a_room_write]`**. The region's
+    /// capacity/slot size are read from its header after mapping (the fds are the only handle —
+    /// no name).
+    pub fn from_fds(fds: [OwnedFd; RING_FDS]) -> Result<Self, ShmError> {
+        let [
+            region_fd,
+            a2e_write,
+            e2a_read,
+            a2e_room_read,
+            e2a_room_write,
+        ] = fds;
         use tokio::io::unix::AsyncFd;
 
         // Read the header from the fd to learn the geometry, then map the full
@@ -3230,6 +3406,7 @@ impl SpscHandle {
         let a2e_off = a2e_ring_offset();
         let e2a_off = e2a_ring_offset(capacity, slot_size);
         let e2a_rx = AsyncFd::new(e2a_read).map_err(ShmError::Io)?;
+        let a2e_room_rx = AsyncFd::new(a2e_room_read).map_err(ShmError::Io)?;
 
         Ok(SpscHandle {
             shm,
@@ -3239,6 +3416,8 @@ impl SpscHandle {
             e2a_off,
             e2a_rx,
             a2e_tx: a2e_write,
+            a2e_room_rx,
+            e2a_room_tx: e2a_room_write,
             cancel: tokio_util::sync::CancellationToken::new(),
             corrupt: std::sync::OnceLock::new(),
             tx: std::sync::Mutex::new(()),
@@ -3256,7 +3435,7 @@ impl SpscHandle {
         self.cancel = cancel;
     }
 
-    fn try_push_a2e(&self, data: &[u8]) -> bool {
+    fn try_push_a2e(&self, data: &[u8], flags: u8) -> bool {
         let _push = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             ring_push(
@@ -3267,11 +3446,14 @@ impl SpscHandle {
                 self.capacity,
                 self.slot_size,
                 data,
+                flags,
             )
         }
     }
 
-    fn try_pop_e2a(&self) -> Option<Bytes> {
+    /// The e2a ring's next record and its user flags; `None` when empty (which answers an
+    /// engine waiting for room, [`signal_room`]) or once the ring was found corrupt.
+    fn try_pop_e2a(&self) -> Option<(Bytes, u8)> {
         if self.corrupt.get().is_some() {
             return None;
         }
@@ -3285,7 +3467,10 @@ impl SpscHandle {
                 self.slot_size,
             )
         } {
-            Ok(pkt) => pkt,
+            Ok(rec) => {
+                self.e2a_room(rec.is_some());
+                rec
+            }
             Err(c) => {
                 self.close_corrupt(c);
                 None
@@ -3293,15 +3478,51 @@ impl SpscHandle {
         }
     }
 
+    /// Answer an engine that may wait for room in the e2a ring: after a pop that `found` a
+    /// record ([`room_hint`]), or that found the ring empty ([`signal_room`]).
+    fn e2a_room(&self, found: bool) {
+        // SAFETY: the word is inside the header every region has.
+        let word = unsafe { word_at(self.shm.as_ptr(), OFF_E2A_ROOM_WAIT) };
+        if found {
+            room_hint(word, &self.e2a_room_tx);
+        } else {
+            signal_room(word, &self.e2a_room_tx);
+        }
+    }
+
+    /// Wait for a free slot in the a2e ring ([`await_room`]): until the engine reads, the
+    /// caller drops the wait, the handle is cancelled (`Closed`), or the engine's process ends
+    /// ([`ShmError::PeerGone`]). No timing rule: a deadline is the caller's.
+    async fn wait_room_a2e(&self) -> Result<(), ShmError> {
+        // SAFETY: the word is inside the header every region has.
+        let word = unsafe { word_at(self.shm.as_ptr(), OFF_A2E_ROOM_WAIT) };
+        tokio::select! {
+            end = await_room(word, &self.a2e_room_rx, || self.a2e_has_space()) => match end {
+                Ok(()) => Ok(()),
+                Err(RoomEnd::PeerGone) => {
+                    self.close_with(ShmError::PeerGone.to_string());
+                    Err(ShmError::PeerGone)
+                }
+                Err(RoomEnd::Io(e)) => Err(ShmError::Io(e)),
+            },
+            _ = self.cancel.cancelled() => Err(ShmError::Closed),
+        }
+    }
+
     /// The other side wrote a cursor no correct peer writes: read nothing more, say why.
     fn close_corrupt(&self, c: RingCorrupt) {
-        let reason = c.to_string();
+        self.close_with(c.to_string());
+    }
+
+    /// Read and send nothing more on the side frames, for `reason`, kept and logged once.
+    fn close_with(&self, reason: String) {
         if self.corrupt.set(reason.clone()).is_ok() {
             tracing::error!("shm handle closed: {reason}");
         }
     }
 
-    /// Why the handle stopped reading, if the ring was corrupted. `None` while sound.
+    /// Why the handle stopped, if it did: the ring was corrupted, or the engine's process ended
+    /// while this end waited for room. `None` while sound.
     pub fn closed_reason(&self) -> Option<&str> {
         self.corrupt.get().map(String::as_str)
     }
@@ -3321,7 +3542,8 @@ impl SpscHandle {
         }
     }
 
-    /// Yields cooperatively if the ring fills mid-batch.
+    /// Pushes as much as fits under one tail advance, and waits for room for the rest (as
+    /// [`send_bytes`](Self::send_bytes)).
     pub async fn send_batch(&self, pkts: &[Bytes]) -> Result<(), ShmError> {
         if self.cancel.is_cancelled() {
             return Err(ShmError::Closed);
@@ -3334,87 +3556,87 @@ impl SpscHandle {
                 return Err(ShmError::PacketTooLarge);
             }
         }
-        let parked =
-            unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_A2E_PARKED) as *mut u32) };
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         let views: Vec<&[u8]> = pkts.iter().map(|p| p.as_ref()).collect();
         let mut start = 0usize;
         while start < views.len() {
             let pushed = self.try_push_batch_a2e(&views[start..]);
             if pushed == 0 {
-                if self.cancel.is_cancelled() {
-                    return Err(ShmError::Closed);
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(ShmError::Closed);
-                }
-                tokio::task::yield_now().await;
+                self.wait_room_a2e().await?;
                 continue;
             }
             start += pushed;
             // Wake after each partial push so a batch larger than the ring
             // cannot deadlock.
-            if parked.load(Ordering::SeqCst) != 0 {
-                pipe_write(&self.a2e_tx);
-            }
+            self.wake_a2e();
         }
         Ok(())
     }
 
-    /// Yields cooperatively if the ring is full; uses a wall-clock deadline
-    /// for backpressure.
+    /// Send one packet, **waiting for room** for as long as the engine does not read: until it
+    /// reads, the caller drops the send (cancel-safe: nothing is written), the handle is
+    /// cancelled ([`ShmError::Closed`]) or the engine's process ends ([`ShmError::PeerGone`]).
+    /// There is no timing rule; a caller with a deadline drops the send at it.
     pub async fn send_bytes(&self, pkt: Bytes) -> Result<(), ShmError> {
+        self.send_flagged(&pkt, 0).await
+    }
+
+    /// Send one record with the user's `flags` (the top 8 bits of the slot's length word),
+    /// waiting for room as [`send_bytes`](Self::send_bytes).
+    pub async fn send_flagged(&self, record: &[u8], flags: u8) -> Result<(), ShmError> {
+        loop {
+            if self.try_send_flagged(record, flags)? {
+                return Ok(());
+            }
+            self.wait_room_a2e().await?;
+        }
+    }
+
+    /// [`send_flagged`](Self::send_flagged) without waiting: `Ok(false)` when the ring is full.
+    pub fn try_send_flagged(&self, record: &[u8], flags: u8) -> Result<bool, ShmError> {
         if self.cancel.is_cancelled() {
             return Err(ShmError::Closed);
         }
-        if pkt.len() > self.slot_size as usize {
+        if record.len() > self.slot_size as usize {
             return Err(ShmError::PacketTooLarge);
         }
-        let parked =
-            unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_A2E_PARKED) as *mut u32) };
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if self.try_push_a2e(&pkt) {
-                break;
-            }
-            if self.cancel.is_cancelled() {
-                return Err(ShmError::Closed);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(ShmError::Closed);
-            }
-            tokio::task::yield_now().await;
+        if self.try_push_a2e(record, flags) {
+            self.wake_a2e();
+            return Ok(true);
         }
-        if parked.load(Ordering::SeqCst) != 0 {
-            pipe_write(&self.a2e_tx);
-        }
-        Ok(())
+        Ok(false)
     }
 
-    /// Returns `None` when closed.
+    /// Returns `None` when closed. The record's user flags are dropped: use
+    /// [`recv_flagged`](Self::recv_flagged) to see them.
     pub async fn recv_bytes(&self) -> Option<Bytes> {
+        self.recv_flagged().await.map(|(pkt, _)| pkt)
+    }
+
+    /// The next record of the e2a ring with its user flags, waiting for one (spin, then park);
+    /// `None` when the engine's process ended, the handle was cancelled or the ring corrupted.
+    pub async fn recv_flagged(&self) -> Option<(Bytes, u8)> {
         if self.cancel.is_cancelled() {
             return None;
         }
         let parked =
             unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_E2A_PARKED) as *mut u32) };
         loop {
-            if let Some(pkt) = self.try_pop_e2a() {
-                return Some(pkt);
+            if let Some(rec) = self.try_pop_e2a() {
+                return Some(rec);
             }
             if self.corrupt.get().is_some() {
                 return None;
             }
             for _ in 0..SPIN_ITERS {
                 std::hint::spin_loop();
-                if let Some(pkt) = self.try_pop_e2a() {
-                    return Some(pkt);
+                if let Some(rec) = self.try_pop_e2a() {
+                    return Some(rec);
                 }
             }
             parked.store(1, Ordering::SeqCst);
-            if let Some(pkt) = self.try_pop_e2a() {
+            if let Some(rec) = self.try_pop_e2a() {
                 parked.store(0, Ordering::Relaxed);
-                return Some(pkt);
+                return Some(rec);
             }
 
             tokio::select! {
@@ -3428,6 +3650,11 @@ impl SpscHandle {
                 }
             }
         }
+    }
+
+    /// [`recv_flagged`](Self::recv_flagged) without waiting: `None` when the ring is empty.
+    pub fn try_recv_flagged(&self) -> Option<(Bytes, u8)> {
+        self.try_pop_e2a()
     }
 
     fn try_peek_consume_e2a<R, F: FnOnce(&[u8]) -> R>(&self, f: &mut Option<F>) -> Option<R> {
@@ -3445,7 +3672,10 @@ impl SpscHandle {
                 f,
             )
         } {
-            Ok(out) => out,
+            Ok(out) => {
+                self.e2a_room(out.is_some());
+                out
+            }
             Err(c) => {
                 self.close_corrupt(c);
                 None
@@ -3458,7 +3688,7 @@ impl SpscHandle {
     /// spins). Tight-loop polling hits the shared-memory floor at the cost of a
     /// busy core; use [`recv_bytes`](Self::recv_bytes) when CPU efficiency wins.
     pub fn try_recv(&self) -> Option<Bytes> {
-        self.try_pop_e2a()
+        self.try_pop_e2a().map(|(pkt, _)| pkt)
     }
 
     /// Non-blocking, zero-copy [`recv_with`](Self::recv_with): consume the next
@@ -3478,8 +3708,8 @@ impl SpscHandle {
 
     /// **Zero-copy send** to the a2e ring (increment 4): reserve a slot and write
     /// `len` bytes into it **in place** via `f` — encode straight into shared
-    /// memory, no intermediate buffer or memcpy. Same wall-clock-deadline
-    /// backpressure + cancel handling as [`send_bytes`](Self::send_bytes).
+    /// memory, no intermediate buffer or memcpy. Waits for room as
+    /// [`send_bytes`](Self::send_bytes).
     pub async fn send_with(&self, len: usize, f: impl FnOnce(&mut [u8])) -> Result<(), ShmError> {
         if self.cancel.is_cancelled() {
             return Err(ShmError::Closed);
@@ -3487,9 +3717,6 @@ impl SpscHandle {
         if len > self.slot_size as usize {
             return Err(ShmError::PacketTooLarge);
         }
-        let parked =
-            unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_A2E_PARKED) as *mut u32) };
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut f = Some(f);
         loop {
             {
@@ -3506,6 +3733,7 @@ impl SpscHandle {
                             self.capacity,
                             self.slot_size,
                             len,
+                            0,
                             f.take().unwrap(),
                         )
                     };
@@ -3513,17 +3741,9 @@ impl SpscHandle {
                     break;
                 }
             }
-            if self.cancel.is_cancelled() {
-                return Err(ShmError::Closed);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(ShmError::Closed);
-            }
-            tokio::task::yield_now().await;
+            self.wait_room_a2e().await?;
         }
-        if parked.load(Ordering::SeqCst) != 0 {
-            pipe_write(&self.a2e_tx);
-        }
+        self.wake_a2e();
         Ok(())
     }
 
@@ -3578,20 +3798,14 @@ impl SpscHandle {
     /// descriptors of [`SpscFace::create_anon_channel_with`], in that order. The lanes' geometry
     /// is read from their own headers, as the NDN rings' is.
     pub fn from_channel_fds(fds: [OwnedFd; CHANNEL_FDS]) -> Result<Self, ShmError> {
-        let [
-            region,
-            a2e_w,
-            e2a_r,
-            s_region,
-            s_a2e_w,
-            s_e2a_r,
-            d_region,
-            d_a2e_w,
-            d_e2a_r,
-        ] = fds;
-        let mut handle = Self::from_fds(region, a2e_w, e2a_r)?;
-        let stream = Self::from_fds(s_region, s_a2e_w, s_e2a_r)?;
-        let datagram = Self::from_fds(d_region, d_a2e_w, d_e2a_r)?;
+        let mut all = fds.into_iter();
+        let mut ring = || -> [OwnedFd; RING_FDS] {
+            std::array::from_fn(|_| all.next().expect("CHANNEL_FDS is three rings' fds"))
+        };
+        let (main, s, d) = (ring(), ring(), ring());
+        let mut handle = Self::from_fds(main)?;
+        let stream = Self::from_fds(s)?;
+        let datagram = Self::from_fds(d)?;
         // A lane whose slot cannot hold a record head and a marked frame carries nothing.
         let least = CHANNEL_RECORD_HEAD + 1;
         if (stream.slot_size as usize) < least || (datagram.slot_size as usize) < least {
@@ -3606,8 +3820,8 @@ impl SpscHandle {
         Ok(handle)
     }
 
-    /// Whether the engine made the face with channel lanes (a forwarder that predates them
-    /// hands three descriptors, and a face made with [`SpscFace::create_anon_with`] none).
+    /// Whether the engine made the face with channel lanes (a face made with
+    /// [`SpscFace::create_anon_with`] hands its [`RING_FDS`] only).
     pub fn has_channel_lanes(&self) -> bool {
         self.lanes.is_some()
     }
@@ -3702,7 +3916,7 @@ impl SpscHandle {
     /// the NDN packets behind it are never held by it.
     pub fn try_send_datagram(&self, frame: &[u8]) -> Result<(), SideRefused> {
         self.check_frame(frame, self.datagram_frame_max())?;
-        if !self.try_push_a2e(frame) {
+        if !self.try_push_a2e(frame, 0) {
             self.check_a2e()?;
             return Err(SideRefused::Full);
         }
@@ -3716,12 +3930,14 @@ impl SpscHandle {
         !self.channel_open() || self.a2e_has_space()
     }
 
-    /// Completes when [`datagram_room`](Self::datagram_room) holds, or the handle is cancelled.
-    pub async fn datagram_ready(&self) {
-        let mut wait = RoomWait::new();
-        while !self.datagram_room() && !self.cancel.is_cancelled() {
-            wait.look_again().await;
+    /// Completes when [`datagram_room`](Self::datagram_room) holds: waits on the room pipe
+    /// ([`await_room`]), no timing rule. `Closed` when the handle is cancelled or the engine's
+    /// process ended.
+    pub async fn datagram_ready(&self) -> Result<(), SideRefused> {
+        if self.datagram_room() {
+            return Ok(());
         }
+        self.wait_room_a2e().await.map_err(|_| SideRefused::Closed)
     }
 
     /// Send one stream frame without waiting: [`Full`](SideRefused::Full) when the stream
@@ -3729,7 +3945,7 @@ impl SpscHandle {
     pub fn try_send_stream(&self, frame: &[u8]) -> Result<(), SideRefused> {
         let lanes = self.lanes.as_deref().ok_or(SideRefused::NotCarried)?;
         self.check_frame(frame, self.stream_frame_max())?;
-        if !lanes.stream.try_push_a2e(frame) {
+        if !lanes.stream.try_push_a2e(frame, 0) {
             lanes.stream.check_a2e()?;
             return Err(SideRefused::Full);
         }
@@ -3749,18 +3965,18 @@ impl SpscHandle {
     /// lane does not take frames**: the lane waits for room at the sinks of the frame's route
     /// before it reads on (at most `STREAM_HOLD_MAX` per sink, channel.md §14.4), so a stream
     /// frame is never dropped for want of room and the sender is held instead. Ends `Closed`
-    /// when the handle is cancelled (the connection to the forwarder ended). The wait costs no
-    /// core: it yields and then sleeps ([`RoomWait`]).
+    /// when the handle is cancelled (the connection to the forwarder ended) or the engine's
+    /// process ended. The wait is on the lane's room pipe and costs no core ([`await_room`]).
     pub async fn send_stream(&self, frame: &[u8]) -> Result<(), SideRefused> {
-        let mut wait = RoomWait::new();
         loop {
             match self.try_send_stream(frame) {
                 Err(SideRefused::Full) => {}
                 other => return other,
             }
+            let lanes = self.lanes.as_deref().ok_or(SideRefused::NotCarried)?;
             tokio::select! {
                 _ = self.cancel.cancelled() => return Err(SideRefused::Closed),
-                _ = wait.look_again() => {}
+                end = lanes.stream.wait_room_a2e() => end.map_err(|_| SideRefused::Closed)?,
             }
         }
     }
@@ -4805,19 +5021,10 @@ mod tests {
         // Pass the fds over a socketpair (stands in for the control socket the
         // mgmt bootstrap sets up in 2b-tail), then rebuild the handle from them.
         let (a, b) = UnixStream::pair().unwrap();
-        send_fds(
-            a.as_raw_fd(),
-            &[fds[0].as_raw_fd(), fds[1].as_raw_fd(), fds[2].as_raw_fd()],
-        )
-        .unwrap();
+        send_fds(a.as_raw_fd(), &fds.each_ref().map(AsRawFd::as_raw_fd)).unwrap();
         drop(fds); // release the sender-side copies; the peer holds the dups
-        let mut recvd = recv_fds(b.as_raw_fd(), 3).unwrap();
-        assert_eq!(recvd.len(), 3);
-        // order: [region, a2e_write, e2a_read]
-        let e2a_read = recvd.pop().unwrap();
-        let a2e_write = recvd.pop().unwrap();
-        let region = recvd.pop().unwrap();
-        let handle = SpscHandle::from_fds(region, a2e_write, e2a_read).unwrap();
+        let recvd = recv_fds(b.as_raw_fd(), RING_FDS).unwrap();
+        let handle = SpscHandle::from_fds(recvd.try_into().expect("RING_FDS fds")).unwrap();
 
         // a2e ring: handle → face.
         handle.send_bytes(Bytes::from_static(b"up")).await.unwrap();

@@ -56,6 +56,13 @@ pub enum ShmError {
     InvalidGeometry,
     #[error("packet exceeds the SHM slot size")]
     PacketTooLarge,
+    /// The ring's other end is gone: its process ended (or it dropped its end) while this end
+    /// waited for room. Nothing more can be sent; reconnect to a live peer.
+    #[error(
+        "the ring's peer is gone: its process ended while this end waited for room in the ring; \
+         nothing more can be sent on it, so reconnect to a live peer"
+    )]
+    PeerGone,
     #[error("SHM face closed (peer died or cancelled)")]
     Closed,
     /// The ring's owner answered the handoff with a refusal instead of the ring: it has no

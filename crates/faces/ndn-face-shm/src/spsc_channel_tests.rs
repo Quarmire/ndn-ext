@@ -308,7 +308,8 @@ async fn the_apps_datagram_send_never_waits_and_its_stream_send_waits_for_the_la
     assert_eq!(face.recv_bytes().await.unwrap(), marked(40, 1));
     tokio::time::timeout(Duration::from_secs(2), handle.datagram_ready())
         .await
-        .expect("room made");
+        .expect("room made")
+        .expect("the engine lives");
     handle.try_send_datagram(&marked(40, 5)).unwrap();
 
     for i in 0..STREAM_LANE_CAPACITY {

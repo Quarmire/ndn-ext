@@ -328,7 +328,7 @@ fn word(base: *mut u8, off: usize) -> &'static AtomicU32 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_that_writes_an_out_of_range_tail_closes_the_face_with_a_reason() {
     let (face, fds) = SpscFace::create_anon_with(FaceId(5), 16, 256).unwrap();
-    let [region, _a2e_write, _e2a_read] = fds;
+    let [region, ..] = fds;
     let base = map_region(region.as_raw_fd());
 
     // The head is 0; a tail 2^31 ahead is 2^31 unread slots in a ring of 16.
@@ -357,7 +357,7 @@ async fn a_peer_that_writes_an_out_of_range_tail_closes_the_face_with_a_reason()
 async fn a_peer_that_writes_an_out_of_range_read_cursor_closes_the_face_instead_of_waiting_for_room()
  {
     let (face, fds) = SpscFace::create_anon_with(FaceId(6), 16, 256).unwrap();
-    let [region, _a2e_write, _e2a_read] = fds;
+    let [region, ..] = fds;
     let base = map_region(region.as_raw_fd());
 
     // The application's read cursor of the engine's ring, set far from anything it could be.
@@ -380,7 +380,7 @@ async fn a_peer_that_writes_an_out_of_range_read_cursor_closes_the_face_instead_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_cannot_truncate_the_region_of_a_face() {
     let (_face, fds) = SpscFace::create_anon_with(FaceId(7), 16, 256).unwrap();
-    let [region, _a2e_write, _e2a_read] = fds;
+    let [region, ..] = fds;
     let r = unsafe { libc::ftruncate(region.as_raw_fd(), 0) };
     assert!(
         r == -1 && errno() == libc::EPERM,
@@ -397,7 +397,7 @@ async fn a_peer_cannot_truncate_the_region_of_a_face() {
 async fn a_peer_that_fills_a_big_ring_does_not_hold_the_thread_of_the_reader_for_all_of_it() {
     const SLOTS: u32 = 1 << 16;
     let (face, fds) = SpscFace::create_anon_with(FaceId(8), SLOTS, 8).unwrap();
-    let [region, _a2e_write, _e2a_read] = fds;
+    let [region, ..] = fds;
     let base = map_region(region.as_raw_fd());
     word(base, OFF_A2E_TAIL).store(SLOTS, Ordering::Release);
 
