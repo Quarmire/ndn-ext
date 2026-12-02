@@ -77,6 +77,32 @@ impl RingDir {
     /// another control character, or over 255 octets), before anything is opened or made; then
     /// each refusal of the rules above.
     pub fn open_in(base: &Path, leaf: &str, create: bool) -> Result<Option<RingDir>, RingDirError> {
+        Self::walk(base, leaf, create, false)
+    }
+
+    /// Open `<base>/ndn/<leaf>/` as an attacher **inside a Flatpak sandbox** sees it (R21): the
+    /// sandbox's runtime directory and `ndn/` are made by Flatpak (`ndn/` mode `0755`), so they
+    /// must be ours and not writable by group or others, while the leaf the host shared must be
+    /// `0700` and ours, as [`open_in`](Self::open_in) requires. No symlink is followed and nothing
+    /// is created: `Ok(None)` when `ndn/` or the leaf is absent. [`open_in`](Self::open_in) stays
+    /// strict; use this only where the sandbox makes the directories.
+    ///
+    /// # Errors
+    ///
+    /// As [`open_in`](Self::open_in), but a runtime directory or `ndn/` that group or others can
+    /// read is accepted, and one they can write is refused.
+    pub fn open_in_sandbox(base: &Path, leaf: &str) -> Result<Option<RingDir>, RingDirError> {
+        Self::walk(base, leaf, false, true)
+    }
+
+    /// The one walk of both openers: `sandbox` relaxes the runtime directory and `ndn/` to "ours,
+    /// not writable by group or others"; the leaf is always ours and `0700`.
+    fn walk(
+        base: &Path,
+        leaf: &str,
+        create: bool,
+        sandbox: bool,
+    ) -> Result<Option<RingDir>, RingDirError> {
         check_leaf(leaf)?;
         if !base.is_absolute() {
             return Err(RingDirError(format!(
@@ -84,6 +110,11 @@ impl RingDir {
                  path of a directory you own with mode 0700 (/run/user/<uid>)"
             )));
         }
+        let outer = if sandbox {
+            Access::NoWrite
+        } else {
+            Access::Private
+        };
         let mut shown = base.to_path_buf();
         let mut dir = open_dir(libc::AT_FDCWD, base.as_os_str(), &shown, "XDG_RUNTIME_DIR")?
             .ok_or_else(|| {
@@ -92,8 +123,8 @@ impl RingDir {
                      mode 0700, or log in through a session that provides it"
                 ))
             })?;
-        check_private(&dir, &shown, "XDG_RUNTIME_DIR")?;
-        for comp in [ROOT, leaf] {
+        check_mode(&dir, &shown, "XDG_RUNTIME_DIR", outer)?;
+        for (comp, access) in [(ROOT, outer), (leaf, Access::Private)] {
             shown.push(comp);
             let opened = loop {
                 match open_dir(dir.as_raw_fd(), OsStr::new(comp), &shown, comp)? {
@@ -105,7 +136,7 @@ impl RingDir {
             let Some(next) = opened else {
                 return Ok(None);
             };
-            check_private(&next, &shown, comp)?;
+            check_mode(&next, &shown, comp, access)?;
             dir = next;
         }
         Ok(Some(RingDir { fd: dir, shown }))
@@ -301,8 +332,17 @@ fn mkdir(dir: libc::c_int, name: &str, shown: &Path) -> Result<(), RingDirError>
     )))
 }
 
-/// The directory behind `fd` is ours alone: owned by this user, not accessible to group or others.
-fn check_private(fd: &OwnedFd, shown: &Path, what: &str) -> Result<(), RingDirError> {
+/// What a directory of the walk may let group and others do.
+#[derive(Clone, Copy)]
+enum Access {
+    /// Nothing: mode `0700`.
+    Private,
+    /// Read and search, never write (a sandbox's `ndn/`, mode `0755`).
+    NoWrite,
+}
+
+/// The directory behind `fd` is owned by this user and lets group and others no more than `access`.
+fn check_mode(fd: &OwnedFd, shown: &Path, what: &str, access: Access) -> Result<(), RingDirError> {
     // SAFETY: fstat fills the struct it is given.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
@@ -322,16 +362,20 @@ fn check_private(fd: &OwnedFd, shown: &Path, what: &str) -> Result<(), RingDirEr
             st.st_uid
         )));
     }
-    let open = st.st_mode & 0o077;
-    if open != 0 {
-        return Err(RingDirError(format!(
-            "{what} {shown:?} has mode {:04o}: group or others can open it, so a ring's socket in \
-             it is not private. Run `chmod 700 {}`",
-            st.st_mode & 0o7777,
+    let mode = st.st_mode & 0o7777;
+    match access {
+        Access::Private if st.st_mode & 0o077 != 0 => Err(RingDirError(format!(
+            "{what} {shown:?} has mode {mode:04o}: group or others can open it, so a ring's socket \
+             in it is not private. Run `chmod 700 {}`",
             shown.display()
-        )));
+        ))),
+        Access::NoWrite if st.st_mode & 0o022 != 0 => Err(RingDirError(format!(
+            "{what} {shown:?} has mode {mode:04o}: group or others can write it, so they could \
+             swap the directory a socket is reached through. Run `chmod go-w {}`",
+            shown.display()
+        ))),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -535,6 +579,92 @@ mod tests {
                 // Put back, so the scratch can be removed.
                 s.mode(rel, 0o700);
             }
+        }
+    }
+
+    /// R21: a Flatpak sandbox given `xdg-run/ndn/holder` makes `ndn/` itself, mode `0755`. The
+    /// sandbox opener takes it; `open_in` stays strict and refuses it.
+    #[test]
+    fn a_sandbox_view_with_ndn_0755_opens_only_with_the_sandbox_opener() {
+        for leaf in LEAVES {
+            let s = Scratch::new();
+            RingDir::open_in(&s.0, leaf, true).unwrap().unwrap();
+            s.mode("ndn", 0o755);
+            let dir = RingDir::open_in_sandbox(&s.0, leaf)
+                .expect("the sandbox's view opens")
+                .expect("and it exists");
+            assert_eq!(
+                dir.shown_path(&SocketName::new("a.sock").unwrap()),
+                s.0.join(format!("ndn/{leaf}/a.sock"))
+            );
+            let why = refused(RingDir::open_in(&s.0, leaf, false));
+            assert!(why.contains("has mode 0755"), "open_in stays strict: {why}");
+            s.mode("ndn", 0o700);
+        }
+    }
+
+    #[test]
+    fn the_sandbox_opener_creates_nothing() {
+        for leaf in LEAVES {
+            let s = Scratch::new();
+            assert!(RingDir::open_in_sandbox(&s.0, leaf).unwrap().is_none());
+            assert!(!s.0.join("ndn").exists(), "nothing was made");
+            std::fs::DirBuilder::new()
+                .mode(0o755)
+                .create(s.0.join("ndn"))
+                .unwrap();
+            assert!(RingDir::open_in_sandbox(&s.0, leaf).unwrap().is_none());
+            assert!(!s.0.join("ndn").join(leaf).exists(), "no leaf was made");
+        }
+    }
+
+    /// A group- or other-writable `ndn/`, a leaf of any mode but `0700`, a symlinked leaf and a bad
+    /// leaf name are refused by both openers.
+    #[test]
+    fn what_open_in_refuses_for_a_writable_ndn_or_a_loose_or_linked_leaf_the_sandbox_opener_refuses_too()
+     {
+        for leaf in LEAVES {
+            let leaf_rel = format!("ndn/{leaf}");
+            for (rel, mode, says) in [
+                ("ndn", 0o775, "group or others can write"),
+                ("ndn", 0o757, "group or others can write"),
+                (leaf_rel.as_str(), 0o750, "chmod 700"),
+                (leaf_rel.as_str(), 0o755, "chmod 700"),
+            ] {
+                let s = Scratch::new();
+                RingDir::open_in(&s.0, leaf, true).unwrap().unwrap();
+                s.mode(rel, mode);
+                let why = refused(RingDir::open_in_sandbox(&s.0, leaf));
+                assert!(
+                    why.contains(&format!("has mode {mode:04o}")) && why.contains(says),
+                    "sandbox: {rel:?} at {mode:o}: {why}"
+                );
+                refused(RingDir::open_in(&s.0, leaf, false));
+                s.mode(rel, 0o700);
+            }
+            let s = Scratch::new();
+            let elsewhere = s.0.join("elsewhere");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&elsewhere)
+                .unwrap();
+            std::fs::DirBuilder::new()
+                .mode(0o755)
+                .create(s.0.join("ndn"))
+                .unwrap();
+            symlink(&elsewhere, s.0.join("ndn").join(leaf)).unwrap();
+            let why = refused(RingDir::open_in_sandbox(&s.0, leaf));
+            assert!(why.contains("symbolic link"), "sandbox: {why}");
+            let why = refused(RingDir::open_in(&s.0, leaf, false));
+            assert!(
+                why.contains("symbolic link") || why.contains("has mode"),
+                "{why}"
+            );
+        }
+        let s = Scratch::new();
+        for leaf in ["", "..", "a/b"] {
+            let why = refused(RingDir::open_in_sandbox(&s.0, leaf));
+            assert!(why.contains("one plain directory name"), "{why}");
         }
     }
 
