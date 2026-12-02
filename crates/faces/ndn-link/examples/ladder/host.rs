@@ -16,6 +16,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::Stream;
 use ndn_app::EngineAppExt;
+use ndn_cert::report::TrustRefusal;
 use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
 use ndn_face_quic::{KeyFingerprint, LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
 use ndn_link::{
@@ -74,6 +75,9 @@ struct Core {
     validator: Arc<Validator>,
     engine: ForwarderEngine,
     scoped: Mutex<HashSet<Name>>,
+    /// The offline marks of the people adopted from an introduction: kept as long as their
+    /// adoption is, the process's life.
+    marks: Mutex<Vec<ndn_cert::OfflineMark>>,
 }
 
 const NO_LINK: &str = "this device is not linked: it has no way to reach the inviter";
@@ -91,19 +95,30 @@ impl Core {
     }
 
     /// Another person from an introduction (`ndn_cert::adopt_introduced`): a self-certifying
-    /// namespace checked against its name from the lineage the introduction carried. The bench
-    /// keeps nothing on disk, so no offline-genesis mark outlives the process to confirm.
-    async fn adopt(&self, adoption: &ndn_invite::Adoption) -> Result<(), String> {
-        let link =
-            ndn_cert::AnchorLink::from_envelope(adoption.link()).map_err(|e| e.to_string())?;
+    /// namespace checked against its name from the lineage the introduction carried, its offline
+    /// mark kept in memory as long as the adoption (the bench keeps nothing on disk, and never
+    /// refreshes another person, so the mark is never confirmed: the bench trusts that person
+    /// offline for its run, as `LinkAdoption::offline_genesis` says).
+    async fn adopt(&self, adoption: &ndn_invite::Adoption) -> Result<(), TrustRefusal> {
+        let link = ndn_cert::AnchorLink::from_envelope(adoption.link())
+            .map_err(|e| ndn_namespace::keep::adopt_refusal(&e))?;
         let lineage = adoption
             .lineage()
             .iter()
-            .map(|wire| Data::decode(wire.clone()).map_err(|e| format!("{e:?}")))
-            .collect::<Result<Vec<_>, _>>()?;
-        ndn_cert::adopt_introduced(self.validator.keyring(), &link, &lineage)
-            .await
-            .map_err(|e| e.to_string())?;
+            .map(|wire| Data::decode(wire.clone()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                ndn_namespace::keep::adopt_refusal(&ndn_cert::AdoptError::BadData(format!("{e:?}")))
+            })?;
+        ndn_cert::adopt_introduced(self.validator.keyring(), &link, &lineage, |mark| {
+            self.marks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(mark.clone());
+            Ok(())
+        })
+        .await
+        .map_err(|e| ndn_namespace::keep::adopt_refusal(&e))?;
         sync_group::carry(&self.engine, &link.namespace);
         Ok(())
     }
@@ -202,16 +217,17 @@ impl ContextStore for Own {
     fn stored_cut_manifests(&self, _namespace: &Name) -> Result<Vec<Bytes>, String> {
         Ok(Vec::new())
     }
-    fn mark_offline_genesis(&self, namespace: &Name) -> Result<String, String> {
+    fn mark_offline(&self, mark: &ndn_cert::OfflineMark) -> Result<String, String> {
         Err(format!(
-            "{namespace}'s offline genesis is not marked here: the bench keeps nothing on disk"
+            "{}'s offline mark is not kept here: the bench keeps nothing on disk",
+            mark.namespace
         ))
     }
-    fn offline_genesis_marks(&self) -> Result<Vec<Name>, String> {
+    fn offline_marks(&self) -> Result<Vec<ndn_cert::OfflineMark>, String> {
         Ok(Vec::new())
     }
-    fn clear_offline_genesis(&self, _namespace: &Name) -> Result<(), String> {
-        Ok(())
+    fn clear_offline_mark(&self, _mark: &ndn_cert::OfflineMark) -> Result<bool, String> {
+        Ok(false)
     }
     fn forget(&self, namespace: &Name) -> Result<Option<String>, String> {
         Err(format!(
@@ -461,6 +477,7 @@ impl Base {
             validator: self.validator.clone(),
             engine: self.engine.clone(),
             scoped: Mutex::default(),
+            marks: Mutex::default(),
         };
         core.publish(self.cancel.child_token());
         core

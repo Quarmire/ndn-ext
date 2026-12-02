@@ -77,18 +77,19 @@ impl ContextStore for FirstVersion {
         Ok(Vec::new())
     }
 
-    fn mark_offline_genesis(&self, namespace: &Name) -> Result<String, String> {
+    fn mark_offline(&self, mark: &ndn_cert::OfflineMark) -> Result<String, String> {
         Err(format!(
-            "{namespace}'s offline genesis is not marked here: the test keeps its own namespace only"
+            "{}'s offline mark is not kept here: the test keeps its own namespace only",
+            mark.namespace
         ))
     }
 
-    fn offline_genesis_marks(&self) -> Result<Vec<Name>, String> {
+    fn offline_marks(&self) -> Result<Vec<ndn_cert::OfflineMark>, String> {
         Ok(Vec::new())
     }
 
-    fn clear_offline_genesis(&self, _namespace: &Name) -> Result<(), String> {
-        Ok(())
+    fn clear_offline_mark(&self, _mark: &ndn_cert::OfflineMark) -> Result<bool, String> {
+        Ok(false)
     }
 
     fn forget(&self, namespace: &Name) -> Result<Option<String>, String> {

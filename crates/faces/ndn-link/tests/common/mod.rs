@@ -400,11 +400,10 @@ impl InviteHost for Host {
 
     fn adopt<'a>(&'a self, adoption: &'a ndn_invite::Adoption) -> Adopting<'a> {
         Box::pin(async move {
-            let link =
-                ndn_cert::AnchorLink::from_envelope(adoption.link()).map_err(|e| e.to_string())?;
+            let link = ndn_cert::AnchorLink::from_envelope(adoption.link())
+                .map_err(|e| ndn_namespace::keep::adopt_refusal(&e))?;
             ndn_namespace::keep::adopt_introduced(&self.participant, &link, adoption.lineage())
-                .await
-                .map_err(|refused| refused.reason)?;
+                .await?;
             ndn_namespace::sync_group::carry(&self.engine, &link.namespace);
             Ok(())
         })

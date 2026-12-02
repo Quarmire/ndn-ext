@@ -220,26 +220,32 @@ impl InviteHost for Host {
 
     fn adopt<'a>(&'a self, adoption: &'a ndn_invite::Adoption) -> Adopting<'a> {
         Box::pin(async move {
-            let TrustEnvelope::Anchor {
-                namespace: Some(ns),
-                context_data: Some(data),
-                ..
-            } = adoption.link()
-            else {
-                return Err("not an inline anchor link".into());
-            };
-            let ns: Name = ns.parse().map_err(|_| "no name".to_string())?;
-            let data = Data::decode(data.clone()).map_err(|e| format!("{e:?}"))?;
-            let (ctx, _) = SignedTrustContext::open_received(&data)
-                .await
-                .map_err(|e| e.to_string())?;
-            if self.validator.keyring().held(&ns).is_none() {
-                self.validator
-                    .adopt_context(Arc::new(ctx))
-                    .map_err(|refused| refused.to_string())?;
+            let adopted: Result<(), String> = async {
+                let TrustEnvelope::Anchor {
+                    namespace: Some(ns),
+                    context_data: Some(data),
+                    ..
+                } = adoption.link()
+                else {
+                    return Err("not an inline anchor link".into());
+                };
+                let ns: Name = ns.parse().map_err(|_| "no name".to_string())?;
+                let data = Data::decode(data.clone()).map_err(|e| format!("{e:?}"))?;
+                let (ctx, _) = SignedTrustContext::open_received(&data)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if self.validator.keyring().held(&ns).is_none() {
+                    self.validator
+                        .adopt_context(Arc::new(ctx))
+                        .map_err(|refused| refused.to_string())?;
+                }
+                ndn_namespace::sync_group::carry(&self.engine, &ns);
+                Ok(())
             }
-            ndn_namespace::sync_group::carry(&self.engine, &ns);
-            Ok(())
+            .await;
+            adopted.map_err(|why| {
+                ndn_cert::report::TrustRefusal::new(ndn_cert::report::code::CONTEXT_REFUSED, why)
+            })
         })
     }
 
