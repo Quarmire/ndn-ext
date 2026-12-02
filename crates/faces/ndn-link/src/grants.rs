@@ -776,6 +776,30 @@ fn entry_carries(surface: Option<&Arc<dyn Introductions>>, entry: &Grant, name: 
                 .iter()
                 .any(|w| public_name(w, name))
         })
+        // A held copy (`<H>/32=held/<name>`) of a key or certificate name the
+        // entry carries plainly: a member's device asks a device that holds
+        // it (the inviter) for a certificate of another member's chain, as
+        // the heap's walk does, when no route reaches that member's devices.
+        || surface.is_some_and(|s| {
+            s.held_original(name)
+                .is_some_and(|original| certificate_carried(Some(s), entry, &original))
+        })
+}
+
+/// Whether `name` is a key or certificate name of a namespace whose such
+/// names `entry` carries ([`entry_carries`]): its own namespaces', its
+/// folder's namespace's, and the other writers' the record in force lists.
+fn certificate_carried(
+    surface: Option<&Arc<dyn Introductions>>,
+    entry: &Grant,
+    name: &Name,
+) -> bool {
+    let of = |ns: &Name| {
+        name.has_prefix(ns) && is_key_or_certificate_name(&name.components()[ns.len()..])
+    };
+    entry.namespaces.iter().any(of)
+        || folder_namespace(&entry.folder).is_some_and(|ns| of(&ns))
+        || surface.is_some_and(|s| s.writer_namespaces(&entry.folder).iter().any(of))
 }
 
 /// Whether `name` is an **ask of the data layer** to a device: its first keyword is
@@ -1206,6 +1230,9 @@ mod tests {
         fn writer_namespaces(&self, _: &Name) -> Vec<Name> {
             self.0.lock().clone()
         }
+        fn held_original(&self, name: &Name) -> Option<Name> {
+            ndn_heap::wire::parse_held_name(name).map(|(_, original)| original)
+        }
     }
 
     /// The sync group, trust context and key and certificate names of a
@@ -1259,6 +1286,51 @@ mod tests {
             );
         }
         assert!(!carried(diary));
+    }
+
+    /// A member's device asks for a certificate of another member's chain as
+    /// a held copy of a device that holds it (`<H>/32=held/<certificate>`,
+    /// heap.md: the walk asks the heard members, the inviter among them): the
+    /// entry carries the held copy of a key or certificate name it carries
+    /// plainly (a listed writer's, the person's own, the folder owner's), for
+    /// as long as it carries the plain name, and the held copy of nothing
+    /// else (a writer's collection outside the folder, a held copy of a held
+    /// copy, a writer the record does not list).
+    #[test]
+    fn a_held_copy_of_a_carried_certificate_is_carried_and_of_nothing_else() {
+        let n = |s: &str| -> Name { s.parse().unwrap() };
+        let writers = Arc::new(Writers(parking_lot::Mutex::new(vec![n("/carol")])));
+        let surface: Arc<dyn Introductions> = writers.clone();
+        let entry = grant(None);
+        let ann = n("/alice/member/laptop");
+        let held = |name: &str| ndn_heap::wire::held_name(&ann, &n(name));
+        let carried = |name: &Name| entry_carries(Some(&surface), &entry, name);
+        let certificates = [
+            "/carol/CA/KEY/k1/self/v=1",
+            "/carol/member/phone/KEY/k1/carol/v=1",
+            "/bob/CA/KEY/k1/self/v=1",
+            "/alice/CA/KEY/k1/self/v=1",
+        ];
+        for name in certificates {
+            assert!(
+                carried(&held(name)),
+                "the held copy of {name} is not carried"
+            );
+        }
+        for name in [
+            "/carol/member/phone/32=log/carol/32=data/diary/seq=1",
+            "/carol/32=data/KEY/x",
+            "/dave/CA/KEY/k1/self/v=1",
+        ] {
+            assert!(!carried(&held(name)), "the held copy of {name} is carried");
+        }
+        let twice = ndn_heap::wire::held_name(&ann, &held(certificates[0]));
+        assert!(!carried(&twice), "a held copy of a held copy is carried");
+        writers.0.lock().clear();
+        assert!(
+            !carried(&held(certificates[0])),
+            "the held copy of Carol's certificate is carried after the record dropped her"
+        );
     }
 
     fn nm(s: &str) -> Name {

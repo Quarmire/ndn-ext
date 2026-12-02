@@ -47,6 +47,10 @@ impl Introductions for Surface {
     fn sync_group(&self, folder: &Name) -> Option<Name> {
         ndn_heap::wire::sync_group_of(folder)
     }
+
+    fn held_original(&self, name: &Name) -> Option<Name> {
+        ndn_heap::wire::parse_held_name(name).map(|(_, original)| original)
+    }
 }
 
 impl DepartureSink for Surface {

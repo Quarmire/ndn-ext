@@ -46,17 +46,6 @@ pub mod context;
 pub mod recording;
 pub use recording::Recording;
 
-/// The certificates of the test's people, by namespace: each device's, and
-/// the CA's above them. The harness hands them to the validator of a device
-/// that adopts the person for a space (`Adopter::adopt_scoped`) in place of
-/// fetching them: what the layer is tested for is the trust context, which
-/// is fetched by name. Open question (R11Finish): a member's device fetching
-/// another member's CA certificate through the inviter is not carried (the
-/// inviter's link drops the held-copy Interest).
-static CERTIFICATES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<Name, Vec<Certificate>>>,
-> = std::sync::LazyLock::new(Default::default);
-
 /// The secret source of a person made in the test: its root is a plain file
 /// (`RootStoreChoice::File`), so no secret is ever asked.
 struct NoSecrets;
@@ -220,12 +209,6 @@ impl Person {
         )
         .unwrap();
         assert_eq!(made.init.context.version(), 2);
-        CERTIFICATES
-            .lock()
-            .unwrap()
-            .entry(ns.clone())
-            .or_default()
-            .push(made.ca_cert.clone());
         Person {
             ns,
             authority,
@@ -346,12 +329,6 @@ impl Parts {
             .await
             .unwrap();
         self.keys.cert_cache().insert(cert.clone());
-        CERTIFICATES
-            .lock()
-            .unwrap()
-            .entry(person.ns.clone())
-            .or_default()
-            .push(cert.clone());
         cert
     }
 }
@@ -503,15 +480,6 @@ impl Adopter for Host {
             // The strategy of the namespace's group, not a route: what
             // routes toward the namespace is the links' business.
             ndn_namespace::sync_group::carry(&self.engine, namespace);
-            for cert in CERTIFICATES
-                .lock()
-                .unwrap()
-                .get(namespace)
-                .cloned()
-                .unwrap_or_default()
-            {
-                self.validator.cert_cache().insert(cert);
-            }
             tracing::info!(
                 target: "face.quic",
                 "adopted {namespace} by name through the engine"

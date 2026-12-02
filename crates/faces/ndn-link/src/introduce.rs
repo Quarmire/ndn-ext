@@ -110,6 +110,18 @@ pub trait Introductions: Send + Sync {
         let _ = folder;
         None
     }
+
+    /// The name a **held copy** asks for: `original` when `name` is the data
+    /// layer's `<holder>/32=held/<original>`, the ask a device makes of
+    /// another that holds a packet (heap.md §13.5), among them a certificate
+    /// of a member's chain. A grant link carries the held copy of a key or
+    /// certificate name it carries plainly, and of no other name. `None` for
+    /// any other name, and for a device with no data layer (the default).
+    /// For a device with `ndn-invite` it is `ndn_heap::wire::parse_held_name`.
+    fn held_original(&self, name: &Name) -> Option<Name> {
+        let _ = name;
+        None
+    }
 }
 
 /// The pairing codes a device running its namespace's CA has open (ndn-rs pairing.md §5): the
@@ -174,6 +186,10 @@ impl Introductions for OffersOrCodes {
 
     fn sync_group(&self, folder: &Name) -> Option<Name> {
         self.offers.as_ref().and_then(|o| o.sync_group(folder))
+    }
+
+    fn held_original(&self, name: &Name) -> Option<Name> {
+        self.offers.as_ref().and_then(|o| o.held_original(name))
     }
 }
 
