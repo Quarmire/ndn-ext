@@ -262,6 +262,7 @@ jobs:
                 org.freedesktop.DBus.NameHasOwner string:org.freedesktop.secrets | grep -q "boolean true" && break
               sleep 0.1
             done
+            export NDN_KEYCHAIN_PRIVATE_BUS="$DBUS_SESSION_BUS_ADDRESS"
             cargo test -p ndn-keychain --test real_keychain -- --ignored --exact a_secret_put_is_got_and_deleted
             cargo test -p ndn-keychain --test real_keychain -- --ignored --exact a_locked_collection_is_locked_not_unreachable
           '
@@ -300,6 +301,8 @@ jobs:
           security list-keychains -d user -s "$KC"
           security default-keychain -d user -s "$KC"
       - name: real keychain tests
+        env:
+          NDN_KEYCHAIN_PRIVATE_KEYCHAIN: ${{ runner.temp }}/ndn-ci.keychain-db
         run: |
           cargo test -p ndn-keychain --test real_keychain -- --ignored --exact a_secret_put_is_got_and_deleted
           cargo test -p ndn-keychain --test real_keychain -- --ignored --exact a_locked_collection_is_locked_not_unreachable
