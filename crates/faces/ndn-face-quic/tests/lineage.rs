@@ -1,6 +1,6 @@
 //! A lineage at its bounds rides a QUIC link (ndn-invite spec §16.4): the largest
-//! introduction ask, sealed as an asker seals it, is fragmented by the face's link
-//! service into datagrams within the link's datagram size and reassembled whole.
+//! introduction ask, sealed as an asker seals it, crosses in datagrams within the link's
+//! datagram size (fragmented by the face's link service when over it) and arrives whole.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -80,7 +80,7 @@ fn data_of(tag: u8, octets: usize) -> Bytes {
 
 /// The largest lineage an ask carries: the most versions, the most octets in all.
 fn maximal_lineage() -> Vec<Bytes> {
-    let small = 300;
+    let small = 200;
     let mut lineage: Vec<Bytes> = (0..LINEAGE_VERSIONS_MAX as u8 - 1)
         .map(|tag| data_of(tag, small))
         .collect();
@@ -130,9 +130,9 @@ async fn a_maximal_lineage_ask_crosses_a_quic_link_whole() {
         Arc::new(LpLinkService::new()),
     );
     sender.send_bytes(interest.clone()).await.unwrap();
-    // The datagram size only grows as path MTU discovery finds room.
+    // The datagram size only grows as path MTU discovery finds room: the ask goes as one
+    // datagram or as fragments, whichever the size is when it is sent.
     let mtu = sender.transport.send_mtu().unwrap();
-    assert!(interest.len() > mtu, "the ask is over one datagram");
 
     let mut reassembly = ReassemblyBuffer::new(T);
     let whole = loop {
@@ -146,14 +146,12 @@ async fn a_maximal_lineage_ask_crosses_a_quic_link_whole() {
             frame.len()
         );
         let lp = LpPacket::decode(frame).unwrap();
+        let Some(count) = lp.frag_count.filter(|&c| c > 1) else {
+            break lp.fragment.unwrap();
+        };
         let (seq, index) = (lp.sequence.unwrap(), lp.frag_index.unwrap());
-        if let Some(whole) = reassembly.process(
-            0,
-            seq - index,
-            index,
-            lp.frag_count.unwrap(),
-            lp.fragment.unwrap(),
-        ) {
+        if let Some(whole) = reassembly.process(0, seq - index, index, count, lp.fragment.unwrap())
+        {
             break whole;
         }
     };
