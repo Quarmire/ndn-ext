@@ -1246,7 +1246,7 @@ impl Links {
                 "this device's network changed: it punches a direct path again from its new address, which \
                  takes this one's place",
             );
-            tokio::spawn(repunch(
+            self.spawn(repunch(
                 Arc::downgrade(self),
                 target,
                 owned,
@@ -1581,7 +1581,7 @@ impl Links {
         for (i, addr) in order.iter().copied().enumerate() {
             let links = Arc::clone(self);
             let socket = Arc::clone(socket);
-            dials.spawn(async move {
+            dials.spawn(self.tasks.track(async move {
                 tokio::time::sleep(DIAL_STAGGER * u32::try_from(i).unwrap_or(u32::MAX)).await;
                 let failed = |e: NotLinked| {
                     LinkDetail::new(
@@ -1599,17 +1599,17 @@ impl Links {
                     .establish(hs, Origin::Direct(session))
                     .await
                     .map_err(failed)
-            });
+            }));
         }
         let mut errors: Vec<LinkDetail> = Vec::new();
         while let Some(done) = dials.join_next().await {
             match done {
-                Ok(Ok(path)) => {
+                Ok(Some(Ok(path))) => {
                     dials.abort_all();
                     return Ok(path);
                 }
-                Ok(Err(e)) => errors.push(e),
-                Err(_) => {}
+                Ok(Some(Err(e))) => errors.push(e),
+                Ok(None) | Err(_) => {}
             }
         }
         let text = format!(

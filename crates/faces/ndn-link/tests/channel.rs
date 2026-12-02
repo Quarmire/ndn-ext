@@ -196,6 +196,7 @@ async fn device(
             reliability: Default::default(),
         },
         cancel.child_token(),
+        &tokio_util::task::TaskTracker::new(),
     );
     Device {
         links,

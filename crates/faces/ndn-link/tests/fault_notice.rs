@@ -115,6 +115,7 @@ async fn a_build_with_the_fault_layer_says_so_and_no_other_does() {
             reliability: Default::default(),
         },
         cancel.child_token(),
+        &tokio_util::task::TaskTracker::new(),
     );
     drop(guard);
     let report = links.report();

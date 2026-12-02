@@ -631,7 +631,7 @@ impl Links {
         let grants = self.grants.clone();
         let departures = self.departures.clone();
         let cancel = self.cancel_token().clone();
-        tokio::spawn(async move {
+        self.spawn(async move {
             let options = departures.options();
             let started = Instant::now();
             let mut complete_at: Option<Instant> = None;
@@ -701,7 +701,7 @@ impl Links {
         let mut heard = handle.departures();
         let handle = handle.clone();
         let cancel = self.cancel_token().clone();
-        tokio::spawn(async move {
+        self.spawn(async move {
             let mut taking = Taking::default();
             loop {
                 let due = taking.next_due();

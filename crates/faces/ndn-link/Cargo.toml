@@ -19,7 +19,7 @@ ndn-cert      = { workspace = true }
 bytes         = { workspace = true, features = ["std"] }
 tracing       = { workspace = true }
 tokio         = { workspace = true, features = ["sync", "rt", "macros", "time", "net"] }
-tokio-util    = { workspace = true }
+tokio-util    = { workspace = true, features = ["rt"] }
 parking_lot   = "0.12"
 # Punch sessions are random.
 getrandom     = { workspace = true }

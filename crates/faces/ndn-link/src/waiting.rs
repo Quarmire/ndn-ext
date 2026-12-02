@@ -104,7 +104,7 @@ impl Waiting {
             routes: Mutex::new(Vec::new()),
             queues: Mutex::new(HashMap::new()),
         });
-        tokio::spawn(receive(Arc::downgrade(links), Arc::clone(&waiting)));
+        links.spawn(receive(Arc::downgrade(links), Arc::clone(&waiting)));
         waiting
     }
 

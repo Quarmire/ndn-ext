@@ -287,23 +287,14 @@ impl LinkMemory for DeviceMemory {
                 }
             }
         }
-        // What cannot be read is removed, behind: a note nothing will ever
-        // read should not take a place of the area.
-        if !dropped.is_empty()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            let notes = self.notes.clone();
-            runtime.spawn(async move {
-                for name in dropped {
-                    if let Err(e) = notes.remove(&name).await {
-                        tracing::warn!(
-                            target: "face.quic",
-                            "a link memory note that cannot be read stays: {e}"
-                        );
-                        break;
-                    }
-                }
-            });
+        // What cannot be read is removed: a note nothing will ever read
+        // should not take a place of the area. No barrier is waited for: a
+        // removal a power loss undoes is dropped again at the next load.
+        if !dropped.is_empty() {
+            let _write = WRITING.lock();
+            for name in dropped {
+                self.notes.store.remove(&note_name(&name));
+            }
         }
         Ok(records)
     }

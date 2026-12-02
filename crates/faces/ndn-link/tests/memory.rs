@@ -488,6 +488,7 @@ async fn boot(durable: &Arc<Durable>, setup: Setup) -> Embedded {
             reliability: setup.reliability,
         },
         cancel.clone(),
+        &tokio_util::task::TaskTracker::new(),
     );
     let hints = LinkHints::new(Arc::clone(&links));
     let host = Arc::new(Host {
@@ -500,7 +501,7 @@ async fn boot(durable: &Arc<Durable>, setup: Setup) -> Embedded {
     let node = Node::start(
         Transport {
             node: engine.app_node(cancel.child_token()),
-            sync: engine.app_face(cancel.child_token()),
+            sync: engine.app_face(cancel.child_token()).connection,
         },
         durable.parts.name.clone(),
         Arc::clone(&durable.parts.keys),

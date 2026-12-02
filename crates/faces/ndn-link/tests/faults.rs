@@ -177,6 +177,7 @@ async fn member(home: &Home, name: &str, seed: u8, peers: Vec<PeerSpec>) -> Memb
             reliability: Default::default(),
         },
         cancel.clone(),
+        &tokio_util::task::TaskTracker::new(),
     );
     let node = engine.app_node(cancel.child_token());
     Member {

@@ -527,6 +527,7 @@ async fn boot(durable: &Arc<Durable>, faulty: bool) -> Embedded {
             reliability: Default::default(),
         },
         cancel.clone(),
+        &tokio_util::task::TaskTracker::new(),
     );
     #[cfg(feature = "fault-injection")]
     if faulty {
@@ -545,7 +546,7 @@ async fn boot(durable: &Arc<Durable>, faulty: bool) -> Embedded {
     let node = Node::start(
         Transport {
             node: engine.app_node(cancel.child_token()),
-            sync: engine.app_face(cancel.child_token()),
+            sync: engine.app_face(cancel.child_token()).connection,
         },
         durable.parts.name.clone(),
         Arc::clone(&durable.parts.keys),

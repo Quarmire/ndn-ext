@@ -87,8 +87,8 @@ impl Core {
             &Own(self.anchor.clone()),
             self.engine.faces().alloc_id(),
         );
-        self.engine.add_face(face, cancel);
-        publisher.spawn(&self.engine);
+        self.engine.add_face(face, cancel.clone());
+        publisher.spawn(&self.engine, cancel, &tokio_util::task::TaskTracker::new());
     }
 
     async fn adopt(&self, link: &TrustEnvelope) -> Result<(), String> {
@@ -418,7 +418,7 @@ impl Base {
         .unwrap();
         let cancel = CancellationToken::new();
         let node = engine.app_node(cancel.child_token());
-        let sync = engine.app_face(cancel.child_token());
+        let sync = engine.app_face(cancel.child_token()).connection;
         let cache = keys.cert_cache_arc();
         let fetcher = ndn_app::demux_cert_fetcher(node.demux(), cache.clone());
         let validator = Arc::new(Validator::with_keyring(
@@ -510,6 +510,7 @@ fn start_links(
             reliability: Default::default(),
         },
         cancel.clone(),
+        &tokio_util::task::TaskTracker::new(),
     )
 }
 

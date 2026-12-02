@@ -544,7 +544,7 @@ impl Links {
     fn keep_dialled(self: &Arc<Self>, id: PeerId) {
         let ctl = self.ctl(id);
         let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
+        self.spawn(async move {
             dial_loop(weak.clone(), id, ctl).await;
             if let Some(links) = weak.upgrade() {
                 links.forget_dialled(id);
@@ -602,7 +602,7 @@ impl Links {
         for &addr in addrs {
             match self.endpoint_for(addr) {
                 Ok(socket) => {
-                    attempts.spawn(async move {
+                    attempts.spawn(self.tasks.track(async move {
                         (
                             addr,
                             socket
@@ -610,7 +610,7 @@ impl Links {
                                 .await
                                 .map_err(|e| e.to_string()),
                         )
-                    });
+                    }));
                 }
                 Err(e) => failed.push(format!("{addr}: no socket to dial from ({e})")),
             }
@@ -618,8 +618,12 @@ impl Links {
         let handshake = async {
             while let Some(done) = attempts.join_next().await {
                 match done {
-                    Ok((_, Ok(hs))) => return Some(hs),
-                    Ok((addr, Err(e))) => failed.push(format!("{addr}: {e}")),
+                    Ok(Some((_, Ok(hs)))) => return Some(hs),
+                    Ok(Some((addr, Err(e)))) => failed.push(format!("{addr}: {e}")),
+                    Ok(None) => failed.push(
+                        "a dial stopped: the links are shutting down; dial again once they run"
+                            .into(),
+                    ),
                     Err(e) => failed.push(format!("a dial ended abnormally: {e}")),
                 }
             }
@@ -827,6 +831,7 @@ mod tests {
                 reliability: Default::default(),
             },
             cancel.child_token(),
+            &tokio_util::task::TaskTracker::new(),
         );
         if listen {
             links.set_introductions(Arc::new(Offers(offer_open)));

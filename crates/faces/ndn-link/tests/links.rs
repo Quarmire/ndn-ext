@@ -21,6 +21,7 @@ use ndn_packet::Name;
 use ndn_security::{Certificate, Ed25519Signer, Keyring};
 use ndn_transport::{Face, FaceId, FaceKind};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 fn key(seed: u8) -> LinkKey {
     LinkKey::from_signer(Arc::new(Ed25519Signer::from_seed(
@@ -137,6 +138,26 @@ fn start_with(
         cancel,
         service,
         LinkTransportConfig::default(),
+        &TaskTracker::new(),
+    )
+}
+
+/// [`start`] with its tasks tracked by `tasks`.
+fn start_tracked(
+    key: LinkKey,
+    peers: Vec<PeerSpec>,
+    listen: bool,
+    cancel: &CancellationToken,
+    tasks: &TaskTracker,
+) -> (Arc<Links>, Arc<Recorder>, Option<String>) {
+    start_full(
+        key,
+        peers,
+        listen,
+        cancel,
+        RelayService::default(),
+        LinkTransportConfig::default(),
+        tasks,
     )
 }
 
@@ -147,6 +168,7 @@ fn start_full(
     cancel: &CancellationToken,
     service: RelayService,
     transport: LinkTransportConfig,
+    tasks: &TaskTracker,
 ) -> (Arc<Links>, Arc<Recorder>, Option<String>) {
     let key: Arc<dyn LinkKeySource> = Arc::new(key);
     let socket = listen.then(|| {
@@ -178,6 +200,7 @@ fn start_full(
             reliability: Default::default(),
         },
         cancel.child_token(),
+        tasks,
     );
     (links, faces, addr)
 }
@@ -205,6 +228,7 @@ async fn a_quiet_inbound_link_with_no_route_is_closed_and_routed_or_dialed_ones_
         &cancel,
         RelayService::default(),
         quiet(),
+        &TaskTracker::new(),
     );
     let dial = |k, routes: Vec<Name>| {
         start_full(
@@ -214,6 +238,7 @@ async fn a_quiet_inbound_link_with_no_route_is_closed_and_routed_or_dialed_ones_
             &cancel,
             RelayService::default(),
             quiet(),
+            &TaskTracker::new(),
         )
     };
     // a's link: routed on a's side only. c's link: routed on the
@@ -545,4 +570,76 @@ async fn a_relay_holds_and_wakes_a_sleeping_device_and_delivers_when_it_links_ag
     assert!(at_relay.report().links[0].asleep.is_none());
     assert_eq!(wakes.0.lock().len(), 1, "a linked device was woken");
     cancel.cancel();
+}
+
+/// The tasks alive on this runtime.
+fn alive() -> usize {
+    tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks()
+}
+
+/// What still runs once the links are gone: QUIC's own drivers end when
+/// their endpoint and connections are dropped, a few turns of the runtime
+/// later; never more than `turns` turns.
+async fn settled(before: usize, turns: usize) -> usize {
+    for _ in 0..turns {
+        if alive() <= before {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    alive()
+}
+
+/// Two linked devices shut down: once `shutdown` returned no task of theirs
+/// runs (the holder's tracker is empty), and once their QUIC endpoints are
+/// dropped nothing they started does.
+#[tokio::test]
+async fn after_shutdown_no_task_of_the_links_runs() {
+    let before = alive();
+    let cancel = CancellationToken::new();
+    let tasks = TaskTracker::new();
+    let (l, d) = (key(40), key(41));
+    let (fl, fd) = (l.fingerprint(), d.fingerprint());
+    let (listener, at_l, addr) =
+        start_tracked(l, vec![peer(fd, None, None)], true, &cancel, &tasks);
+    let (dialer, at_d, _) = start_tracked(d, vec![peer(fl, addr, None)], false, &cancel, &tasks);
+    until("the link comes up", || {
+        at_l.live.lock().len() == 1 && at_d.live.lock().len() == 1
+    })
+    .await;
+    assert!(alive() > before, "the links run tasks");
+    assert!(!tasks.is_empty(), "the holder's tracker sees them");
+    listener.shutdown().await;
+    dialer.shutdown().await;
+    assert_eq!(
+        tasks.len(),
+        0,
+        "tasks of the links still run after shutdown"
+    );
+    tasks.close();
+    tasks.wait().await;
+    drop((listener, dialer, at_l, at_d));
+    assert_eq!(
+        settled(before, 1000).await,
+        before,
+        "tasks the links started still run after shutdown"
+    );
+}
+
+/// Links cancelled as soon as started: once the holder's tracker was waited
+/// for, nothing of theirs runs. (No socket: no QUIC driver.)
+#[tokio::test]
+async fn links_cancelled_at_start_leave_nothing_running() {
+    let before = alive();
+    let cancel = CancellationToken::new();
+    let tasks = TaskTracker::new();
+    let (links, at, _) = start_tracked(key(42), Vec::new(), false, &cancel, &tasks);
+    assert!(alive() > before, "the links run tasks");
+    cancel.cancel();
+    tasks.close();
+    tasks.wait().await;
+    assert_eq!(alive(), before, "tasks of the links still run after cancel");
+    drop((links, at));
 }

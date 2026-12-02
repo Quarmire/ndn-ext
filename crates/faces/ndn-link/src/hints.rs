@@ -187,8 +187,9 @@ impl LinkHints {
         // as one more, which changes nothing.
         let mut changes = surface.joined_changes();
         set_joined(links, &surface);
+        let tasks = links.tasks.clone();
         let links = Arc::downgrade(links);
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             loop {
                 tokio::select! {
                     biased;

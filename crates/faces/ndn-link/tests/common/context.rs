@@ -99,7 +99,11 @@ pub fn serve_own_context(
     let first = FirstVersion { data: genesis };
     let (face, publisher) = ndn_namespace::publish::prepare(&first, engine.faces().alloc_id());
     engine.add_face(face, cancel.child_token());
-    let contexts = publisher.spawn(engine);
+    let contexts = publisher.spawn(
+        engine,
+        cancel.child_token(),
+        &tokio_util::task::TaskTracker::new(),
+    );
     let held = validator
         .keyring()
         .contexts()
@@ -113,6 +117,7 @@ pub fn serve_own_context(
         &[],
         validator.keyring(),
         cancel.child_token(),
+        &tokio_util::task::TaskTracker::new(),
     );
     Serving {
         _contexts: contexts,

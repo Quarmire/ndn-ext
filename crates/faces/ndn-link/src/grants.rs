@@ -432,7 +432,7 @@ impl Links {
         let grants = self.grants.clone();
         let weak = Arc::downgrade(self);
         let cancel = self.cancel_token().clone();
-        tokio::spawn(async move {
+        self.spawn(async move {
             loop {
                 let next = grants.next_until();
                 let sleep = async {

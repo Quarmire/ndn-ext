@@ -361,6 +361,7 @@ mod signal;
 mod slots;
 mod status;
 mod table;
+mod tasks;
 mod waiting;
 mod watch;
 

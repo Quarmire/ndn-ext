@@ -128,7 +128,7 @@ impl Links {
     pub(crate) fn follow_presence(self: &Arc<Self>, relay: PeerId, handle: LinkHandle) {
         let weak = Arc::downgrade(self);
         let cancel = self.cancel.clone();
-        tokio::spawn(async move {
+        self.spawn(async move {
             let mut rx = handle.presence();
             loop {
                 let list = rx.borrow_and_update().clone();
@@ -244,7 +244,7 @@ impl Links {
                 key: Some(fp),
                 peer: None,
             };
-            tokio::spawn(member_loop(
+            self.spawn(member_loop(
                 Arc::downgrade(self),
                 target,
                 relay,

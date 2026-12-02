@@ -153,6 +153,7 @@ async fn device(home: &Home, name: &str, seed: u8, listen: bool, peers: Vec<Peer
             reliability: Default::default(),
         },
         cancel.clone(),
+        &tokio_util::task::TaskTracker::new(),
     );
     Device {
         links,

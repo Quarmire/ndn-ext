@@ -834,6 +834,7 @@ async fn boot(kept: Kept, setup: Setup) -> Embedded {
             reliability: setup.reliability,
         },
         cancel.clone(),
+        &tokio_util::task::TaskTracker::new(),
     );
     let hints = LinkHints::new(Arc::clone(&links));
     let host = Arc::new(Host {
@@ -850,7 +851,7 @@ async fn boot(kept: Kept, setup: Setup) -> Embedded {
         Transport {
             node: engine.app_node(cancel.child_token()),
             sync: {
-                let sync = engine.app_face(cancel.child_token());
+                let sync = engine.app_face(cancel.child_token()).connection;
                 if setup.sync_tells_no_routes {
                     Arc::new(NoRoutes(sync))
                 } else {

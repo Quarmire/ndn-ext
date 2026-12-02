@@ -276,7 +276,7 @@ impl Links {
             return;
         }
         let poll = watch.poll.max(ADDRESS_POLL_MIN);
-        tokio::spawn(address_loop(
+        self.spawn(address_loop(
             Arc::downgrade(self),
             poll,
             watch.removal_persists,

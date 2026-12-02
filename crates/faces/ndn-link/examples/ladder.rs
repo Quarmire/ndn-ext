@@ -443,6 +443,7 @@ async fn host(me: u8, peer: u8, dial: Option<&str>, reliable: bool) -> Host {
             reliability: Default::default(),
         },
         cancel.clone(),
+        &tokio_util::task::TaskTracker::new(),
     );
     Host {
         node,

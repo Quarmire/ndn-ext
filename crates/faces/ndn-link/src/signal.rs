@@ -63,7 +63,7 @@ impl Signal {
             pending: Mutex::new(HashMap::new()),
             routed: Mutex::new(HashSet::new()),
         });
-        tokio::spawn(receive(Arc::downgrade(links), Arc::clone(&signal)));
+        links.spawn(receive(Arc::downgrade(links), Arc::clone(&signal)));
         signal
     }
 
@@ -147,7 +147,8 @@ async fn receive(links: Weak<Links>, signal: Arc<Signal>) {
                     continue;
                 }
                 let Some(links) = links.upgrade() else { return };
-                tokio::spawn(async move { links.answer_punch(interest).await });
+                let tasks = links.tasks.clone();
+                tasks.spawn(async move { links.answer_punch(interest).await });
             }
             Some(0x06) => {
                 if let Ok(data) = Data::decode(wire) {

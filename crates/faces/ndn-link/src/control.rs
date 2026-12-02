@@ -114,10 +114,10 @@ impl Links {
     pub(crate) fn run_peer(self: &Arc<Self>, id: PeerId, peer: &PeerSpec) {
         let ctl = self.ctl(id);
         if !self.paths.candidates(id, peer).is_empty() {
-            tokio::spawn(dial_loop(Arc::downgrade(self), id, ctl));
+            self.spawn(dial_loop(Arc::downgrade(self), id, ctl));
         }
         if peer.relay.is_some() && peer.device.is_some() {
-            tokio::spawn(direct_loop(Arc::downgrade(self), id));
+            self.spawn(direct_loop(Arc::downgrade(self), id));
         }
         self.route_demand(id);
     }

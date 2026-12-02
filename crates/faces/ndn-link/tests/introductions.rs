@@ -444,6 +444,7 @@ async fn embedded_of(person: &Person, parts: Parts, setup: Setup) -> Embedded {
             reliability: Default::default(),
         },
         cancel.clone(),
+        &tokio_util::task::TaskTracker::new(),
     );
     let hints = LinkHints::new(Arc::clone(&links));
     let host = Arc::new(Host {
@@ -459,7 +460,7 @@ async fn embedded_of(person: &Person, parts: Parts, setup: Setup) -> Embedded {
     let node = Node::start(
         Transport {
             node: engine.app_node(cancel.child_token()),
-            sync: engine.app_face(cancel.child_token()),
+            sync: engine.app_face(cancel.child_token()).connection,
         },
         parts.name.clone(),
         Arc::clone(&parts.keys),
@@ -558,6 +559,7 @@ async fn relay(person: &Person, followed: &[&Person], parts: Parts) -> Relay {
             reliability: Default::default(),
         },
         cancel.clone(),
+        &tokio_util::task::TaskTracker::new(),
     );
     Relay {
         key: parts.fingerprint,

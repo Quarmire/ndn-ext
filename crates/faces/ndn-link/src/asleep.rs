@@ -206,7 +206,7 @@ impl Links {
         let weak = Arc::downgrade(self);
         let max = self.service.asleep_max;
         let cancel = self.cancel.clone();
-        tokio::spawn(async move {
+        self.spawn(async move {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => {}

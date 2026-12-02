@@ -18,6 +18,7 @@ use ndn_packet::Name;
 use ndn_transport::reliability::ReliabilityConfig;
 use ndn_transport::{Face, FaceId, LpLinkService};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::admission::{
     Admitted, Enrollment, Judge, device_of, hello_chain, list, own_memberships,
@@ -172,6 +173,8 @@ pub struct Links {
     #[cfg(feature = "introductions")]
     pub(crate) joined_follow: Mutex<Option<CancellationToken>>,
     pub(crate) cancel: CancellationToken,
+    /// Every task these links run ([`Tasks::spawn`](crate::tasks::Tasks::spawn)).
+    pub(crate) tasks: crate::tasks::Tasks,
     /// The test-only fault layer's plan, shared by every link's face.
     #[cfg(feature = "fault-injection")]
     pub(crate) faults: Arc<crate::fault::FaultLayer>,
@@ -183,8 +186,11 @@ impl Links {
     /// advertise, punch direct paths to the peers reached through a relay
     /// and to members met at one, take the punches of others, hold
     /// Interests for on-demand links and sleeping devices, and close links
-    /// a newly adopted trust context revokes. Everything stops at `cancel`.
-    pub fn start(setup: LinkSetup, cancel: CancellationToken) -> Arc<Self> {
+    /// a newly adopted trust context revokes. Everything stops at `cancel`:
+    /// every task is tracked by `tasks` (the holder's tracker), so a holder
+    /// that cancelled, closed it and waited for it knows none still runs.
+    pub fn start(setup: LinkSetup, cancel: CancellationToken, tasks: &TaskTracker) -> Arc<Self> {
+        let tasks = crate::tasks::Tasks::new(cancel.clone(), tasks);
         let links = Arc::new(Self {
             key: setup.key,
             trust: setup.trust,
@@ -228,6 +234,7 @@ impl Links {
             #[cfg(feature = "introductions")]
             joined_follow: Mutex::new(None),
             cancel,
+            tasks,
             #[cfg(feature = "fault-injection")]
             faults: Arc::default(),
         });
@@ -250,11 +257,11 @@ impl Links {
         // keyring may adopt on any thread: the work goes to this runtime. The
         // CA routes are judged again against it at once.
         let weak = Arc::downgrade(&links);
-        let runtime = tokio::runtime::Handle::current();
         links.trust.keyring().on_adoption(move |ctx| {
             if let Some(links) = weak.upgrade() {
                 links.ca_routes_ended(links.table.end_ca_routes(|c| c.ended_by(ctx)));
-                runtime.spawn(async move {
+                let tasks = links.tasks.clone();
+                tasks.spawn(async move {
                     links.sync_namespace_relays();
                     links.followed_changed();
                     links.announce_all();
@@ -265,7 +272,7 @@ impl Links {
         // Every socket accepts: a listening one any link, a dial-only one
         // the direct paths of its punches.
         if let Some(socket) = &links.socket {
-            tokio::spawn(accept_loop(Arc::downgrade(&links), Arc::clone(socket)));
+            links.spawn(accept_loop(Arc::downgrade(&links), Arc::clone(socket)));
         }
         for (id, peer) in links.peers.iter() {
             links.run_peer(id, &peer);
@@ -276,6 +283,8 @@ impl Links {
 
     /// Tell every linked device that this one is shutting down.
     /// The link memory ([`Links::remember`]) is written to its store first.
+    /// Then everything stops: on return no task of these links runs. Never
+    /// called from a task of these links.
     pub async fn shutdown(&self) {
         self.flush_memory().await;
         let text = "the device is shutting down; it links again when it is back";
@@ -284,6 +293,12 @@ impl Links {
         for endpoint in self.socket.iter().chain(dialers.iter()) {
             endpoint.close(CloseReason::Shutdown, text, grace).await;
         }
+        self.tasks.stop().await;
+    }
+
+    /// Run `fut` as a task of these links ([`Tasks::spawn`](crate::tasks::Tasks::spawn)).
+    pub(crate) fn spawn(&self, fut: impl Future<Output = ()> + Send + 'static) {
+        self.tasks.spawn(fut);
     }
 
     /// This device's link key or its memberships changed (it enrolled in a
@@ -518,7 +533,7 @@ impl Links {
     pub(crate) fn spawn_certificate_expiry(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         let cancel = self.cancel_token().clone();
-        tokio::spawn(async move {
+        self.spawn(async move {
             loop {
                 let Some(links) = weak.upgrade() else { return };
                 // A moment past the NotAfter: a certificate is valid at it.
@@ -788,7 +803,7 @@ impl Links {
         )?);
         dialers.insert(v4, Arc::clone(&endpoint));
         endpoint.set_accepting(self.is_online());
-        tokio::spawn(accept_loop(Arc::downgrade(self), Arc::clone(&endpoint)));
+        self.spawn(accept_loop(Arc::downgrade(self), Arc::clone(&endpoint)));
         Ok(endpoint)
     }
 
@@ -1196,7 +1211,7 @@ impl Links {
         // open for ever. A link this device dialed is its own mode's.
         let quiet = (kind == PathKind::Link && direction == ndn_face_quic::Direction::Accepted)
             .then_some(self.transport.quiet_close);
-        tokio::spawn(async move {
+        self.spawn(async move {
             // Cancelled once this task removed the path's face and routes.
             let _gone = gone.drop_guard();
             let why = if slot.is_none() && quiet.is_none() {
@@ -1569,7 +1584,8 @@ async fn accept_loop(links: Weak<Links>, listener: Arc<LinkEndpoint>) {
         };
         let Some(incoming) = incoming else { return };
         let Some(links) = links.upgrade() else { return };
-        tokio::spawn(inbound(links, incoming));
+        let tasks = links.tasks.clone();
+        tasks.spawn(inbound(links, incoming));
     }
 }
 

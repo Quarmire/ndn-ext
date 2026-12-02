@@ -641,7 +641,8 @@ pub(crate) struct Memory {
     io: tokio::sync::Mutex<()>,
     write_wake: Notify,
     failure: Mutex<Option<String>>,
-    cancel: CancellationToken,
+    /// Its tasks, ended at a child of the links' token.
+    tasks: crate::tasks::Tasks,
     /// How many peers are dialled at once (`MemoryOptions::dials_at_once`).
     dials: Arc<tokio::sync::Semaphore>,
 }
@@ -656,7 +657,7 @@ impl Memory {
         let on = Arc::clone(links);
         Memory::open(
             Arc::downgrade(links),
-            links.cancel_token().child_token(),
+            links.tasks.child(),
             store,
             options,
             move |kept| on.settle_listen_port(kept),
@@ -666,10 +667,10 @@ impl Memory {
     /// The memory over `store`: loaded, pruned, its writer and the loops of
     /// the records it holds started. A store that cannot be read is said in
     /// the log and in the report; the links work without it. Everything
-    /// stops at `cancel`.
+    /// stops at the token of `tasks`.
     fn open(
         links: Weak<Links>,
-        cancel: CancellationToken,
+        tasks: crate::tasks::Tasks,
         store: Arc<dyn LinkMemory>,
         options: MemoryOptions,
         bind: impl FnOnce(Option<u16>) -> Option<u16>,
@@ -746,7 +747,7 @@ impl Memory {
             io: tokio::sync::Mutex::new(()),
             write_wake: Notify::new(),
             failure: Mutex::new(failure),
-            cancel,
+            tasks,
             dials: Arc::new(tokio::sync::Semaphore::new(dials)),
         });
         let keys: Vec<KeyFingerprint> = memory
@@ -760,7 +761,10 @@ impl Memory {
         for key in keys {
             memory.start_redial(key);
         }
-        tokio::spawn(write_behind(Arc::clone(&memory)));
+        // It writes what is pending at the token, then ends.
+        memory
+            .tasks
+            .spawn_ending_itself(write_behind(Arc::clone(&memory)));
         memory.write_wake.notify_one();
         memory
     }
@@ -774,10 +778,10 @@ impl Memory {
         let redial = Redial {
             wake: Arc::new(Notify::new()),
             kick: Arc::new(Notify::new()),
-            stop: self.cancel.child_token(),
+            stop: self.tasks.cancel_token().child_token(),
             state: Arc::new(Mutex::new(RememberedState::Dialling)),
         };
-        tokio::spawn(redial_loop(
+        self.tasks.spawn(redial_loop(
             Arc::clone(self),
             key,
             redial.stop.clone(),
@@ -1111,7 +1115,7 @@ async fn write_behind(memory: Arc<Memory>) {
         };
         tokio::select! {
             biased;
-            () = memory.cancel.cancelled() => {
+            () = memory.tasks.cancel_token().cancelled() => {
                 memory.drain().await;
                 return;
             }
@@ -1155,7 +1159,7 @@ impl Links {
     pub fn remember(self: &Arc<Self>, memory: Arc<dyn LinkMemory>, options: MemoryOptions) {
         let started = Memory::start(self, memory, options);
         if self.memory.set(Arc::clone(&started)).is_err() {
-            started.cancel.cancel();
+            started.tasks.cancel_token().cancel();
             tracing::warn!(
                 target: "face.quic",
                 "Links::remember was called again: the first memory is kept, and this one is \
@@ -2057,7 +2061,10 @@ mod tests {
     ) -> Arc<Memory> {
         Memory::open(
             Weak::new(),
-            CancellationToken::new(),
+            crate::tasks::Tasks::new(
+                CancellationToken::new(),
+                &tokio_util::task::TaskTracker::new(),
+            ),
             Arc::clone(shelf) as Arc<dyn LinkMemory>,
             options,
             bind,
