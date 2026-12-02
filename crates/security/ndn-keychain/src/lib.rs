@@ -6,9 +6,10 @@
 //! 32 octets it keeps — the encoding ndn-cert's root store has always used,
 //! so entries made before open unchanged.
 //!
-//! Errors keep the platform's words and say which of the four things went
-//! wrong ([`KeeperError`]): no keychain in this session, a locked one, a
-//! refusal by the user or the keychain's access list, or no such entry.
+//! Errors keep the platform's words and say which thing went wrong
+//! ([`KeeperError`]): no keychain in this session, a locked one, a refusal
+//! by the user or the keychain's access list, no such entry, or an entry
+//! that is there but not one we wrote (malformed, or several match).
 
 use base64::Engine as _;
 use ndn_security::{KeeperEntry, KeeperError, SecretKeeper};
@@ -21,6 +22,16 @@ pub struct OsKeychain;
 impl OsKeychain {
     pub fn new() -> Self {
         Self
+    }
+
+    /// The password text stored at `at`, as it is, without decoding. Only
+    /// for a reader that migrates a form it wrote before (the dashboard
+    /// keyguard's hex entries, written before R8); every other reader uses
+    /// [`SecretKeeper::get`].
+    pub fn stored_text(&self, at: &KeeperEntry) -> Result<Zeroizing<String>, KeeperError> {
+        Ok(Zeroizing::new(
+            entry(at)?.get_password().map_err(|e| keeper_error(at, e))?,
+        ))
     }
 }
 
@@ -73,8 +84,7 @@ impl SecretKeeper for OsKeychain {
     }
 
     fn get(&self, at: &KeeperEntry) -> Result<Zeroizing<[u8; 32]>, KeeperError> {
-        let text = Zeroizing::new(entry(at)?.get_password().map_err(|e| keeper_error(at, e))?);
-        decode_secret(at, &text)
+        decode_secret(at, &self.stored_text(at)?)
     }
 
     fn delete(&self, at: &KeeperEntry) -> Result<(), KeeperError> {
@@ -94,16 +104,20 @@ fn encode_secret(secret: &Zeroizing<[u8; 32]>) -> Zeroizing<String> {
 }
 
 /// A password that is not the base64 text of 32 octets holds none of our
-/// secrets: the entry is as good as missing (re-enroll; nothing to retry).
+/// secrets: the entry is there, but malformed (not one we wrote).
 fn decode_secret(at: &KeeperEntry, text: &str) -> Result<Zeroizing<[u8; 32]>, KeeperError> {
+    let malformed = || KeeperError::Malformed {
+        at: at.clone(),
+        reason: "its password is not the base64 text of 32 octets".into(),
+    };
     let octets = Zeroizing::new(
         base64::engine::general_purpose::STANDARD
             .decode(text)
-            .map_err(|_| KeeperError::Missing { at: at.clone() })?,
+            .map_err(|_| malformed())?,
     );
     let mut secret = Zeroizing::new([0u8; 32]);
     if octets.len() != secret.len() {
-        return Err(KeeperError::Missing { at: at.clone() });
+        return Err(malformed());
     }
     secret.copy_from_slice(&octets);
     Ok(secret)
@@ -112,6 +126,10 @@ fn decode_secret(at: &KeeperEntry, text: &str) -> Result<Zeroizing<[u8; 32]>, Ke
 fn keeper_error(at: &KeeperEntry, e: keyring::Error) -> KeeperError {
     match e {
         keyring::Error::NoEntry => KeeperError::Missing { at: at.clone() },
+        keyring::Error::Ambiguous(found) => KeeperError::Malformed {
+            at: at.clone(),
+            reason: format!("{} entries match it", found.len()),
+        },
         keyring::Error::NoStorageAccess(inner) | keyring::Error::PlatformFailure(inner) => {
             platform_error(&*inner)
         }
@@ -274,14 +292,27 @@ mod tests {
         assert_eq!(*decode_secret(&at(), &made_before).unwrap(), octets);
     }
 
+    /// An entry that exists but holds no 32-octet base64 text is malformed,
+    /// not missing: it is there, and "enroll again" would be false.
     #[test]
-    fn a_password_that_is_not_32_base64_octets_is_refused() {
-        for text in ["not base64!", "AAAA", ""] {
-            assert_eq!(
-                decode_secret(&at(), text).unwrap_err(),
-                KeeperError::Missing { at: at() },
+    fn a_password_that_is_not_32_base64_octets_is_malformed_not_missing() {
+        let hex = "00".repeat(32);
+        for text in ["not base64!", "AAAA", "", hex.as_str()] {
+            assert!(
+                matches!(
+                    decode_secret(&at(), text).unwrap_err(),
+                    KeeperError::Malformed { at: a, .. } if a == at()
+                ),
                 "{text:?}"
             );
         }
+    }
+
+    #[test]
+    fn several_matching_entries_are_malformed_not_unreachable() {
+        assert!(matches!(
+            keeper_error(&at(), keyring::Error::Ambiguous(Vec::new())),
+            KeeperError::Malformed { .. }
+        ));
     }
 }
