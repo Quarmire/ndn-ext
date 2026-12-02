@@ -276,24 +276,29 @@ impl LinkMemory for DeviceMemory {
                         "a link memory note named {name} holds the record of {}: dropped",
                         record.key
                     );
-                    dropped.push(name);
+                    dropped.push((name, value));
                 }
                 Err(why) => {
                     tracing::warn!(
                         target: "face.quic",
                         "a link memory note named {name} cannot be read ({why}): dropped"
                     );
-                    dropped.push(name);
+                    dropped.push((name, value));
                 }
             }
         }
         // What cannot be read is removed: a note nothing will ever read
-        // should not take a place of the area. No barrier is waited for: a
+        // should not take a place of the area. Under the writers' lock, and
+        // only if the note still holds what was read: a record saved under
+        // that name since the listing is kept. No barrier is waited for: a
         // removal a power loss undoes is dropped again at the next load.
         if !dropped.is_empty() {
             let _write = WRITING.lock();
-            for name in dropped {
-                self.notes.store.remove(&note_name(&name));
+            for (name, value) in dropped {
+                let name = note_name(&name);
+                if self.notes.store.get(&name).as_ref() == Some(&value) {
+                    self.notes.store.remove(&name);
+                }
             }
         }
         Ok(records)

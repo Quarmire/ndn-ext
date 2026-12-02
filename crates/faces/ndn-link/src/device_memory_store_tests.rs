@@ -366,3 +366,63 @@ async fn a_write_whose_sync_fails_is_an_error_saying_why() {
         "{removed_port}"
     );
 }
+
+/// A store that, the first time it is listed, has `then` written as it
+/// returns the listing: a save that lands between a load's listing and its
+/// removal of the notes it could not read.
+struct WrittenWhileListed {
+    inner: MemoryStore,
+    then: parking_lot::Mutex<Option<(Name, Bytes)>>,
+}
+
+impl DataStore for WrittenWhileListed {
+    fn insert(&self, name: Name, wire: Bytes) {
+        self.inner.insert(name, wire);
+    }
+    fn get(&self, name: &Name) -> Option<Bytes> {
+        self.inner.get(name)
+    }
+    fn scan_under(&self, prefix: &Name, limit: usize) -> Vec<(Name, Bytes)> {
+        let listed = self.inner.scan_under(prefix, limit);
+        if let Some((name, wire)) = self.then.lock().take() {
+            self.inner.insert(name, wire);
+        }
+        listed
+    }
+    fn remove(&self, name: &Name) {
+        self.inner.remove(name);
+    }
+    fn sync(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn sync_is_immediate(&self) -> bool {
+        true
+    }
+}
+
+/// A load drops a note it could not read only if the note still holds what
+/// it read: a valid record saved under that name meanwhile is kept.
+#[tokio::test]
+async fn a_load_keeps_a_valid_note_saved_after_it_read_an_unreadable_one() {
+    let key = record().key.to_string();
+    let store = Arc::new(WrittenWhileListed {
+        inner: MemoryStore::new(),
+        then: parking_lot::Mutex::new(Some((
+            note_name(&key),
+            Bytes::from(super::encode(&record())),
+        ))),
+    });
+    store
+        .inner
+        .insert(note_name(&key), Bytes::from_static(b"unreadable"));
+    let memory = DeviceMemory::new(Arc::clone(&store) as Arc<dyn DataStore>);
+    assert!(
+        memory.load().unwrap().is_empty(),
+        "the unreadable note was read"
+    );
+    assert_eq!(
+        memory.load().unwrap(),
+        vec![record()],
+        "the record saved while the load ran was removed with the unreadable note"
+    );
+}
