@@ -667,7 +667,7 @@ impl Ctx {
             let transports: Vec<_> = devs
                 .iter()
                 .map(|_| ndn_heap::Transport {
-                    sync: engine.app_face(cancel.child_token()),
+                    sync: engine.app_face(cancel.child_token()).connection,
                     node: engine.app_node(cancel.child_token()),
                 })
                 .collect();

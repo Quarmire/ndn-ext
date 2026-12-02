@@ -54,7 +54,7 @@ pub async fn over_face(
 
     // A raw face on the engine; route the group and this node's data prefix to it
     // so the forwarder delivers peers' Sync Interests and fetch Interests here.
-    let face = engine.app_face(cancel.child_token());
+    let face = engine.app_face(cancel.child_token()).connection;
     let _ = face.register_prefix(&group).await;
     let _ = face.register_prefix(ps.data_prefix()).await;
 

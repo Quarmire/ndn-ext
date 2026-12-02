@@ -214,43 +214,25 @@ impl Site {
         }
     }
 
-    /// A node on this forwarder; its face id is the registrant of a ring bound here. With
-    /// `stall`, the node's connection can be told to stop reading its side frames.
+    /// A node on this forwarder; its face id, which `app_face` gives with the connection, is the
+    /// registrant of a ring bound here. With `stall`, the node's connection can be told to stop
+    /// reading its side frames.
     async fn node(
         &self,
         dev: &Dev,
         store: Arc<dyn DataStore>,
         stall: Option<Arc<AtomicBool>>,
     ) -> Party {
-        let sync = self.engine.app_face(self.cancel.child_token());
-        let before = self.engine.faces().face_ids();
-        let (conn, face) = match stall {
-            None => {
-                let node = self.engine.app_node(self.cancel.child_token());
-                let after = self.engine.faces().face_ids();
-                let new: Vec<_> = after
-                    .into_iter()
-                    .filter(|id| !before.contains(id))
-                    .collect();
-                assert_eq!(
-                    new.len(),
-                    1,
-                    "one face for the node's own connection: {new:?}"
-                );
-                (node, new[0])
-            }
-            Some(stall) => {
-                let inner = self.engine.app_face(self.cancel.child_token());
-                let after = self.engine.faces().face_ids();
-                let new: Vec<_> = after
-                    .into_iter()
-                    .filter(|id| !before.contains(id))
-                    .collect();
-                assert_eq!(new.len(), 1);
-                let conn: Arc<dyn Connection> = Arc::new(Stalled { inner, stall });
-                (ndn_app::Node::from_connection(conn), new[0])
-            }
+        let sync = self.engine.app_face(self.cancel.child_token()).connection;
+        let own = self.engine.app_face(self.cancel.child_token());
+        let conn: Arc<dyn Connection> = match stall {
+            None => own.connection,
+            Some(stall) => Arc::new(Stalled {
+                inner: own.connection,
+                stall,
+            }),
         };
+        let (conn, face) = (ndn_app::Node::from_connection(conn), own.id);
         let node = Node::start(
             Transport { sync, node: conn },
             dev.name.clone(),

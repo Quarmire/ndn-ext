@@ -197,7 +197,7 @@ impl Site {
         rt.spawn(async move {
             let node = Node::start(
                 Transport {
-                    sync: engine.app_face(cancel.child_token()),
+                    sync: engine.app_face(cancel.child_token()).connection,
                     node: engine.app_node(cancel.child_token()),
                 },
                 dev.name.clone(),

@@ -39,15 +39,8 @@ async fn engine() -> ForwarderEngine {
 
 /// An app face on `engine` and its id.
 fn app(engine: &ForwarderEngine, cancel: &CancellationToken) -> (Arc<dyn Connection>, FaceId) {
-    let before = engine.faces().face_ids();
-    let conn = engine.app_face(cancel.child_token());
-    let id = engine
-        .faces()
-        .face_ids()
-        .into_iter()
-        .find(|id| !before.contains(id))
-        .expect("the app face is on the engine");
-    (conn, id)
+    let face = engine.app_face(cancel.child_token());
+    (face.connection, face.id)
 }
 
 fn query(token: u64, len: usize) -> Bytes {

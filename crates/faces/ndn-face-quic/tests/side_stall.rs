@@ -75,14 +75,8 @@ async fn an_emitter_held_back_by_a_sink_that_never_reads_is_released_when_its_li
     // The node's own face is the route's source and the link its only sink, kept live for ten
     // minutes (a sink whose `Keep`s keep coming: the 30 s lapse does not end it). The peer
     // holds its end of the link and never reads it.
-    let before = engine.faces().face_ids();
-    let conn: Arc<dyn Connection> = engine.app_face(cancel.child_token());
-    let app_id = engine
-        .faces()
-        .face_ids()
-        .into_iter()
-        .find(|id| !before.contains(id))
-        .expect("the app face is on the engine");
+    let face = engine.app_face(cancel.child_token());
+    let (conn, app_id): (Arc<dyn Connection>, _) = (face.connection, face.id);
     engine
         .side()
         .install(SideId(ROUTE), app_id, link_id, Duration::from_secs(600))

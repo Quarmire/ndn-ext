@@ -190,26 +190,21 @@ impl Site {
         }
     }
 
-    /// A node of `dev` on this forwarder; its face id is the registrant of a ring bound here.
+    /// A node of `dev` on this forwarder; its face id, which `app_face` gives with the
+    /// connection, is the registrant of a ring bound here (no diffing of the face list).
     async fn node(&self, dev: &Dev) -> Party {
         let stop = self.cancel.child_token();
-        let sync = self.engine.app_face(stop.child_token());
-        let before = self.engine.faces().face_ids();
-        let conn = self.engine.app_node(stop.child_token());
-        let new: Vec<_> = self
-            .engine
-            .faces()
-            .face_ids()
-            .into_iter()
-            .filter(|id| !before.contains(id))
-            .collect();
-        assert_eq!(
-            new.len(),
-            1,
-            "one face for the node's own connection: {new:?}"
+        let sync = self.engine.app_face(stop.child_token()).connection;
+        let own = self.engine.app_face(stop.child_token());
+        assert!(
+            self.engine.faces().face_ids().contains(&own.id),
+            "the id is the face's on the engine"
         );
         let node = Node::start(
-            Transport { sync, node: conn },
+            Transport {
+                sync,
+                node: ndn_app::Node::from_connection(own.connection),
+            },
             dev.name.clone(),
             Arc::clone(&dev.keys),
             Arc::clone(&dev.validator),
@@ -222,7 +217,7 @@ impl Site {
             .expect("the engine's app face carries channel frames");
         Party {
             node,
-            face: new[0],
+            face: own.id,
             stop,
         }
     }

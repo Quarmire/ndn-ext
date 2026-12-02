@@ -383,7 +383,7 @@ impl Site {
 
     /// A node on this forwarder; its face id is the registrant of a ring bound here.
     async fn node(&self, dev: &Dev) -> Party {
-        let sync = self.engine.app_face(self.cancel.child_token());
+        let sync = self.engine.app_face(self.cancel.child_token()).connection;
         let before = self.engine.faces().face_ids();
         let conn = self.engine.app_node(self.cancel.child_token());
         let new: Vec<_> = self
