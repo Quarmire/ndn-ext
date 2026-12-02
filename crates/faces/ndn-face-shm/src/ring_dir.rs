@@ -10,8 +10,9 @@
 //! * **Refused, not defaulted.** `XDG_RUNTIME_DIR` unset, empty or relative, or its last component or
 //!   `ndn` or the leaf that is a symlink, is not a directory, is owned by another user, or that group
 //!   or others can open (mode other than `0700`), is a refusal that says what is wrong and what to
-//!   do. A leaf that is not one plain directory name (empty, `.`, `..`, a `/` or a NUL) is refused
-//!   before anything is opened.
+//!   do. A leaf that is not one plain directory name (empty, `.`, `..`, a `/`, a NUL or another
+//!   control character, or over 255 octets) is refused before anything is opened or made, and a
+//!   socket's name is a [`SocketName`], which the same rule checks when it is made.
 //!   (A symlink in the *parent* components of the environment's value, such as `/run -> /var/run`, is
 //!   followed: the directory that is checked is the one that is used.) There is no fallback to `/tmp`:
 //!   the fallback is the weakness this replaces.
@@ -72,8 +73,9 @@ impl RingDir {
     ///
     /// # Errors
     ///
-    /// A `leaf` that is not one plain directory name (empty, `.`, `..`, or with a `/` or a NUL),
-    /// before anything is opened or made; then each refusal of the rules above.
+    /// A `leaf` that is not one plain directory name (empty, `.`, `..`, with a `/`, a NUL or
+    /// another control character, or over 255 octets), before anything is opened or made; then
+    /// each refusal of the rules above.
     pub fn open_in(base: &Path, leaf: &str, create: bool) -> Result<Option<RingDir>, RingDirError> {
         check_leaf(leaf)?;
         if !base.is_absolute() {
@@ -111,22 +113,22 @@ impl RingDir {
 
     /// The path to a socket of this directory that can be bound or connected: through the open
     /// descriptor, so it is the directory that was checked.
-    pub fn socket_path(&self, name: &str) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}/{name}", self.fd.as_raw_fd()))
+    pub fn socket_path(&self, name: &SocketName) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}/{}", self.fd.as_raw_fd(), name.0))
     }
 
     /// The same socket as the environment names it: what a message or a person sees.
-    pub fn shown_path(&self, name: &str) -> PathBuf {
-        self.shown.join(name)
+    pub fn shown_path(&self, name: &SocketName) -> PathBuf {
+        self.shown.join(&name.0)
     }
 
     /// Whether a socket of that name exists in this directory.
-    pub fn has(&self, name: &str) -> bool {
+    pub fn has(&self, name: &SocketName) -> bool {
         std::fs::symlink_metadata(self.socket_path(name)).is_ok()
     }
 
     /// The inode of the socket of that name in this directory, if there is one (not followed).
-    pub fn ino(&self, name: &str) -> Option<u64> {
+    pub fn ino(&self, name: &SocketName) -> Option<u64> {
         use std::os::unix::fs::MetadataExt;
         std::fs::symlink_metadata(self.socket_path(name))
             .ok()
@@ -137,7 +139,7 @@ impl RingDir {
     /// successor bound at the name since (a ring offered again after a crash) is not ours to
     /// unlink. The check and the unlink are two calls; what is left is a window of microseconds in
     /// which a same-user process would have to bind exactly then.
-    pub fn remove_if(&self, name: &str, ino: u64) {
+    pub fn remove_if(&self, name: &SocketName, ino: u64) {
         if self.ino(name) == Some(ino) {
             let _ = std::fs::remove_file(self.socket_path(name));
         }
@@ -145,7 +147,7 @@ impl RingDir {
 
     /// Make the socket `0600`: the directory already keeps others out, this keeps it from being
     /// more than its owner's.
-    pub fn private_socket(&self, name: &str) -> std::io::Result<()> {
+    pub fn private_socket(&self, name: &SocketName) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(
             self.socket_path(name),
@@ -154,16 +156,70 @@ impl RingDir {
     }
 }
 
+/// The name of a socket in a [`RingDir`]: one plain file name, checked when it is made, so every
+/// path built from it stays in the directory that was checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SocketName(String);
+
+impl SocketName {
+    /// # Errors
+    ///
+    /// A name that is not one plain file name: empty, `.`, `..`, with a `/`, a NUL or a control
+    /// character, or longer than 255 octets.
+    pub fn new(name: impl Into<String>) -> Result<SocketName, RingDirError> {
+        let name = name.into();
+        if let Some(fault) = component_fault(&name, "a socket name", "file") {
+            return Err(RingDirError(format!(
+                "{name:?} is not a socket name in $XDG_RUNTIME_DIR/ndn/<leaf>/: {fault}; pass a \
+                 name such as \"0123456789abcdef.sock\""
+            )));
+        }
+        Ok(SocketName(name))
+    }
+
+    /// The name as given.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for SocketName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// The directory under the runtime directory that every leaf lives in.
 const ROOT: &str = "ndn";
 
-/// A leaf is one plain directory name: never empty, `.` or `..`, and with no `/` or NUL, so the
-/// walk stays one component under `ndn/`.
+/// The most octets one file name can have (Linux `NAME_MAX`).
+const NAME_MAX: usize = 255;
+
+/// Why `s` is not one plain path component (`what`, a `kind` name), or `None` when it is: never
+/// empty, `.` or `..`, with no `/`, NUL or control character, and at most [`NAME_MAX`] octets.
+fn component_fault(s: &str, what: &str, kind: &str) -> Option<String> {
+    if s.len() > NAME_MAX {
+        return Some(format!(
+            "it is {} octets long, and {what} can be at most {NAME_MAX} octets",
+            s.len()
+        ));
+    }
+    if s.is_empty() || s == "." || s == ".." || s.contains('/') || s.contains(char::is_control) {
+        return Some(format!(
+            "{what} is one plain {kind} name (not empty, `.` or `..`, with no `/`, NUL or \
+             control character)"
+        ));
+    }
+    None
+}
+
+/// A leaf is one plain directory name, so the walk stays one component under `ndn/`; checked
+/// before anything is opened or made.
 fn check_leaf(leaf: &str) -> Result<(), RingDirError> {
-    if leaf.is_empty() || leaf == "." || leaf == ".." || leaf.contains(['/', '\0']) {
+    if let Some(fault) = component_fault(leaf, "a leaf", "directory") {
         return Err(RingDirError(format!(
-            "{leaf:?} is not a leaf of $XDG_RUNTIME_DIR/ndn/: a leaf is one plain directory name \
-             (not empty, `.` or `..`, with no `/` or NUL); pass a name such as \"{RING_LEAF}\""
+            "{leaf:?} is not a leaf of $XDG_RUNTIME_DIR/ndn/: {fault}; pass a name such as \
+             \"{RING_LEAF}\""
         )));
     }
     Ok(())
@@ -349,7 +405,7 @@ mod tests {
     fn a_leaf_that_is_not_one_plain_component_is_refused_and_nothing_is_made() {
         let s = Scratch::new();
         for leaf in [
-            "", ".", "..", "a/b", "/holder", "holder/", "a\0b", "../ring",
+            "", ".", "..", "a/b", "/holder", "holder/", "a\0b", "../ring", "a\nb", "\u{7f}",
         ] {
             let why = refused(RingDir::open_in(&s.0, leaf, true));
             assert!(
@@ -357,7 +413,37 @@ mod tests {
                 "{leaf:?} is refused saying what a leaf is: {why}"
             );
         }
+        let long = "a".repeat(256);
+        let why = refused(RingDir::open_in(&s.0, &long, true));
+        assert!(
+            why.contains("255 octets"),
+            "a leaf longer than a file name can be is refused saying so: {why}"
+        );
         assert!(!s.0.join("ndn").exists(), "nothing was made for a bad leaf");
+    }
+
+    #[test]
+    fn a_socket_name_that_is_not_one_plain_file_name_is_refused() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "../outside",
+            "a/b",
+            "/x.sock",
+            "a\0b",
+            "a\nb",
+        ] {
+            let why = SocketName::new(name)
+                .expect_err("a name that leaves the directory")
+                .0;
+            assert!(
+                why.contains("one plain file name"),
+                "{name:?} is refused saying what a socket name is: {why}"
+            );
+        }
+        let why = SocketName::new("a".repeat(256)).unwrap_err().0;
+        assert!(why.contains("255 octets"), "{why}");
     }
 
     #[test]
@@ -378,7 +464,7 @@ mod tests {
                 assert_eq!(mode & 0o777, 0o700, "{rel} is 0700, was {mode:o}");
             }
             assert_eq!(
-                dir.shown_path("a.sock"),
+                dir.shown_path(&SocketName::new("a.sock").unwrap()),
                 s.0.join(format!("ndn/{leaf}/a.sock"))
             );
             assert!(RingDir::open_in(&s.0, leaf, false).unwrap().is_some());
@@ -463,7 +549,8 @@ mod tests {
                 .mode(0o700)
                 .create(s.0.join("ndn").join(leaf))
                 .unwrap();
-            let path = dir.socket_path("x.sock");
+            let x = SocketName::new("x.sock").unwrap();
+            let path = dir.socket_path(&x);
             let _l = std::os::unix::net::UnixListener::bind(&path).unwrap();
             assert!(
                 s.0.join("ndn/moved/x.sock").exists(),
@@ -473,13 +560,13 @@ mod tests {
                 !s.0.join("ndn").join(leaf).join("x.sock").exists(),
                 "and not in the directory planted at its name"
             );
-            assert!(dir.has("x.sock"));
+            assert!(dir.has(&x));
             // Only the socket that is still ours is removed: another inode at the name stays.
-            let ino = dir.ino("x.sock").expect("the socket's inode");
-            dir.remove_if("x.sock", ino + 1);
-            assert!(dir.has("x.sock"), "a socket that is not ours was removed");
-            dir.remove_if("x.sock", ino);
-            assert!(!dir.has("x.sock"));
+            let ino = dir.ino(&x).expect("the socket's inode");
+            dir.remove_if(&x, ino + 1);
+            assert!(dir.has(&x), "a socket that is not ours was removed");
+            dir.remove_if(&x, ino);
+            assert!(!dir.has(&x));
         }
     }
 }

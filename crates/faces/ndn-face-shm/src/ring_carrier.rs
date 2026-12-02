@@ -85,7 +85,7 @@ use ndn_transport::{
 };
 
 use crate::ShmError;
-use crate::ring_dir::{RING_LEAF, RingDir, RingDirError};
+use crate::ring_dir::{RING_LEAF, RingDir, RingDirError, SocketName};
 #[cfg(test)]
 use crate::spsc::connect_broadcast_handoff;
 use crate::spsc::{
@@ -398,7 +398,7 @@ fn sha256_parts(parts: &[&[u8]]) -> ShmToken {
 
 /// The name of a ring's control socket inside the ring directory: 64 bits of the hash of its
 /// rendezvous token, which the ring's name gives and its secret is not part of.
-fn socket_name(ring: &Name) -> String {
+fn socket_name(ring: &Name) -> SocketName {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
     let digest = Sha256::digest(rendezvous_token(ring));
@@ -407,7 +407,7 @@ fn socket_name(ring: &Name) -> String {
         let _ = write!(name, "{b:02x}");
     }
     name.push_str(".sock");
-    name
+    SocketName::new(name).expect("16 hex digits and `.sock` are one plain file name")
 }
 
 /// Where a ring named `ring` is served on this host: `$XDG_RUNTIME_DIR/ndn/ring/<hash>.sock`. The
@@ -435,7 +435,10 @@ pub fn sealed_geometry(frame_max: usize) -> (u32, u32) {
 /// (no listener, a crashed writer's) is reclaimed. The probe is bounded (one second): a listener
 /// whose backlog is full is live. The listener does not count the probe's connect-and-close as an
 /// unauthorized attempt. The socket is made `0600`.
-pub fn bind_exclusive(dir: &RingDir, name: &str) -> Result<tokio::net::UnixListener, RingError> {
+pub fn bind_exclusive(
+    dir: &RingDir,
+    name: &SocketName,
+) -> Result<tokio::net::UnixListener, RingError> {
     let path = dir.socket_path(name);
     let listener = match tokio::net::UnixListener::bind(&path) {
         Ok(l) => l,
@@ -477,7 +480,7 @@ enum End {
         /// The ring directory the control socket was bound in, and its name there: the socket is
         /// removed from it when the face ends.
         dir: RingDir,
-        sock: String,
+        sock: SocketName,
         /// The inode of the socket this ring bound: only that one is removed when the face ends.
         ino: Option<u64>,
         /// The capacity this ring holds on its host's budget: returned when the writer drops, not
@@ -695,7 +698,7 @@ impl RingFace {
                 let shown = std::env::var_os("XDG_RUNTIME_DIR")
                     .map_or_else(PathBuf::new, PathBuf::from)
                     .join("ndn/ring")
-                    .join(&sock);
+                    .join(sock.as_str());
                 return Err(RingError::NotHere(shown));
             }
         };

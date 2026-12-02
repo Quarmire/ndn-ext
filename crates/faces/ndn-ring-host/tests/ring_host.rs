@@ -24,7 +24,7 @@ use bytes::Bytes;
 use common::{Forwarder, datagram, eventually, next, ring_name, stream, tag};
 use ndn_engine::side::SideId;
 use ndn_face_shm::ring_carrier::{bind_exclusive, capability_token, control_path, served_here};
-use ndn_face_shm::ring_dir::{RING_LEAF, RingDir};
+use ndn_face_shm::ring_dir::{RING_LEAF, RingDir, SocketName};
 use ndn_face_shm::{RingStats, RingTiming};
 use ndn_heap::{CarrierHost, CarrierRefused, Name, RingItem, RingOffered, RingRefused};
 use ndn_ring_host::{EngineBinding, INGRESS_BASE, RingHost, RingHostConfig};
@@ -157,7 +157,10 @@ async fn an_attach_from_another_host_is_not_here_and_costs_one_connect() {
     let host = host();
     let ring_dir = RingDir::open(RING_LEAF, true).unwrap().unwrap();
     let entries = || {
-        std::fs::read_dir(ring_dir.shown_path("").parent().unwrap())
+        // `ndn/`: the ring directory itself holds the sockets of the tests running beside this.
+        let probe = SocketName::new("probe.sock").unwrap();
+        let ndn = ring_dir.shown_path(&probe);
+        std::fs::read_dir(ndn.parent().and_then(std::path::Path::parent).unwrap())
             .unwrap()
             .count()
     };
@@ -187,7 +190,7 @@ async fn an_attach_from_another_host_is_not_here_and_costs_one_connect() {
     // two seconds of the attach's own retry loop for an owner that is not accepting yet).
     let (stale, _) = ring_name("stale");
     let sock = control_path(&stale).unwrap();
-    let file = sock.file_name().unwrap().to_str().unwrap().to_owned();
+    let file = SocketName::new(sock.file_name().unwrap().to_str().unwrap()).unwrap();
     let listener = bind_exclusive(&ring_dir, &file).unwrap();
     let ino = ring_dir.ino(&file).unwrap();
     drop(listener); // the process died: the file stays, nobody listens
@@ -208,7 +211,7 @@ async fn an_attach_from_another_host_is_not_here_and_costs_one_connect() {
 fn stand_in_owner(ring: &Name, secret: [u8; 32], words: String) -> std::thread::JoinHandle<()> {
     let dir = RingDir::open(RING_LEAF, true).unwrap().unwrap();
     let file = control_path(ring).unwrap();
-    let file = file.file_name().unwrap().to_str().unwrap().to_owned();
+    let file = SocketName::new(file.file_name().unwrap().to_str().unwrap()).unwrap();
     let listener = bind_exclusive(&dir, &file).unwrap().into_std().unwrap();
     let ino = dir.ino(&file).unwrap();
     let token = capability_token(ring, &secret);

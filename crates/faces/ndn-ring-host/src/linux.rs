@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use ndn_engine::side::SideId;
 use ndn_face_shm::ring_carrier::{control_path, served_here};
-use ndn_face_shm::ring_dir::{RING_LEAF, RingDir};
+use ndn_face_shm::ring_dir::{RING_LEAF, RingDir, SocketName};
 use ndn_face_shm::{
     FDS_PER_RING_PLACE, FDS_PER_RING_READER, FDS_PER_RING_WRITER, RingBudget, RingConfig,
     RingError, RingFace,
@@ -385,7 +385,11 @@ async fn listening(ring: &Name) -> bool {
     let Ok(path) = control_path(ring) else {
         return true;
     };
-    let Some(file) = path.file_name().and_then(|f| f.to_str()).map(str::to_owned) else {
+    let Some(file) = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .and_then(|f| SocketName::new(f).ok())
+    else {
         return true;
     };
     let Ok(Some(dir)) = RingDir::open(RING_LEAF, false) else {

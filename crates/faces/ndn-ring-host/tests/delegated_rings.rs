@@ -23,7 +23,7 @@ use bytes::Bytes;
 use common::{Forwarder, datagram, eventually, next, quiet, ring_name, stream, tag};
 use ndn_engine::side::{SideDrop, SideId, SideOutcome};
 use ndn_face_shm::ring_carrier::{bind_exclusive, control_path, served_here};
-use ndn_face_shm::ring_dir::{RING_LEAF, RingDir};
+use ndn_face_shm::ring_dir::{RING_LEAF, RingDir, SocketName};
 use ndn_heap::{CarrierHost, NextStep, RingItem, RingRefused};
 use ndn_ring_host::{EngineBinding, RingHost, RingHostConfig};
 use ndn_transport::FaceId;
@@ -591,7 +591,7 @@ async fn a_relay_attach_never_waits_past_a_second_for_a_silent_owner() {
     let (name, id) = ring_name("relay-silent");
     let dir = RingDir::open(RING_LEAF, true).unwrap().unwrap();
     let file = control_path(&name).unwrap();
-    let file = file.file_name().unwrap().to_str().unwrap().to_owned();
+    let file = SocketName::new(file.file_name().unwrap().to_str().unwrap()).unwrap();
     let _listener = bind_exclusive(&dir, &file).unwrap();
     let ino = dir.ino(&file).unwrap();
     let start = Instant::now();
