@@ -1,5 +1,6 @@
 //! The directory a ring's control socket lives in: `$XDG_RUNTIME_DIR/ndn/ring/` (SHAPES-RING §5.3
-//! item 4, owner-approved).
+//! item 4, owner-approved), and under the same rules any other leaf of `$XDG_RUNTIME_DIR/ndn/`
+//! (ndn-agent's person socket, `ndn/holder/`): one copy of SHAPES-RING §13.7's checks.
 //!
 //! A ring's control socket is where a reader proves the ring's secret and is handed its descriptors.
 //! It used to be a world-visible path under `/tmp`; it is now a path inside a directory only its
@@ -7,12 +8,14 @@
 //! socket in it.
 //!
 //! * **Refused, not defaulted.** `XDG_RUNTIME_DIR` unset, empty or relative, or its last component or
-//!   `ndn` or `ring` that is a symlink, is not a directory, is owned by another user, or that group or
-//!   others can open (mode other than `0700`), is a refusal that says what is wrong and what to do.
+//!   `ndn` or the leaf that is a symlink, is not a directory, is owned by another user, or that group
+//!   or others can open (mode other than `0700`), is a refusal that says what is wrong and what to
+//!   do. A leaf that is not one plain directory name (empty, `.`, `..`, a `/` or a NUL) is refused
+//!   before anything is opened.
 //!   (A symlink in the *parent* components of the environment's value, such as `/run -> /var/run`, is
 //!   followed: the directory that is checked is the one that is used.) There is no fallback to `/tmp`:
 //!   the fallback is the weakness this replaces.
-//! * **Created if absent.** `ndn/` and `ndn/ring/` are made `0700` when the owner offers a ring.
+//! * **Created if absent.** `ndn/` and the leaf are made `0700` when the owner offers a socket.
 //! * **No race between the check and the use.** Each directory is opened with `O_NOFOLLOW`
 //!   (`openat` from the one before, so no path is walked twice) and checked with `fstat` **on the
 //!   descriptor**; the socket is then bound and connected through `/proc/self/fd/<fd>/<name>`, which
@@ -37,34 +40,42 @@ pub struct RingDir {
     shown: PathBuf,
 }
 
-const COMPONENTS: [&str; 2] = ["ndn", "ring"];
+/// The leaf of the ring sockets: `$XDG_RUNTIME_DIR/ndn/ring/`.
+pub const RING_LEAF: &str = "ring";
 
 impl RingDir {
-    /// Open `$XDG_RUNTIME_DIR/ndn/ring/`, creating `ndn/` and `ring/` (mode `0700`) when `create`.
-    /// `Ok(None)` when it does not exist and is not to be created.
-    pub fn open(create: bool) -> Result<Option<RingDir>, RingDirError> {
-        Self::open_with(std::env::var_os("XDG_RUNTIME_DIR"), create)
+    /// Open `$XDG_RUNTIME_DIR/ndn/<leaf>/`, creating `ndn/` and the leaf (mode `0700`) when
+    /// `create`. `Ok(None)` when it does not exist and is not to be created. The ring sockets use
+    /// [`RING_LEAF`]; another leaf (ndn-agent's `holder`) gets the same checks.
+    pub fn open(leaf: &str, create: bool) -> Result<Option<RingDir>, RingDirError> {
+        Self::open_with(std::env::var_os("XDG_RUNTIME_DIR"), leaf, create)
     }
 
     /// [`open`](Self::open) with the value of `XDG_RUNTIME_DIR` given (`None`: unset).
     pub fn open_with(
         base: Option<std::ffi::OsString>,
+        leaf: &str,
         create: bool,
     ) -> Result<Option<RingDir>, RingDirError> {
         let Some(base) = base.filter(|v| !v.is_empty()) else {
-            return Err(RingDirError(
-                "XDG_RUNTIME_DIR is not set: a ring's control socket lives in \
-                 $XDG_RUNTIME_DIR/ndn/ring/, a directory only you can open, which your login \
-                 session provides. Start this process from a login session (systemd-logind sets it \
-                 to /run/user/<uid>), or set XDG_RUNTIME_DIR to a directory you own with mode 0700"
-                    .to_owned(),
-            ));
+            return Err(RingDirError(format!(
+                "XDG_RUNTIME_DIR is not set: this socket lives in $XDG_RUNTIME_DIR/ndn/{leaf}/, a \
+                 directory only you can open, which your login session provides. Start this \
+                 process from a login session (systemd-logind sets it to /run/user/<uid>), or set \
+                 XDG_RUNTIME_DIR to a directory you own with mode 0700"
+            )));
         };
-        Self::open_in(Path::new(&base), create)
+        Self::open_in(Path::new(&base), leaf, create)
     }
 
     /// [`open`](Self::open) under the runtime directory `base` instead of the environment's.
-    pub fn open_in(base: &Path, create: bool) -> Result<Option<RingDir>, RingDirError> {
+    ///
+    /// # Errors
+    ///
+    /// A `leaf` that is not one plain directory name (empty, `.`, `..`, or with a `/` or a NUL),
+    /// before anything is opened or made; then each refusal of the rules above.
+    pub fn open_in(base: &Path, leaf: &str, create: bool) -> Result<Option<RingDir>, RingDirError> {
+        check_leaf(leaf)?;
         if !base.is_absolute() {
             return Err(RingDirError(format!(
                 "XDG_RUNTIME_DIR is {base:?}, which is not an absolute path: set it to the absolute \
@@ -80,7 +91,7 @@ impl RingDir {
                 ))
             })?;
         check_private(&dir, &shown, "XDG_RUNTIME_DIR")?;
-        for comp in COMPONENTS {
+        for comp in [ROOT, leaf] {
             shown.push(comp);
             let opened = loop {
                 match open_dir(dir.as_raw_fd(), OsStr::new(comp), &shown, comp)? {
@@ -141,6 +152,21 @@ impl RingDir {
             std::fs::Permissions::from_mode(0o600),
         )
     }
+}
+
+/// The directory under the runtime directory that every leaf lives in.
+const ROOT: &str = "ndn";
+
+/// A leaf is one plain directory name: never empty, `.` or `..`, and with no `/` or NUL, so the
+/// walk stays one component under `ndn/`.
+fn check_leaf(leaf: &str) -> Result<(), RingDirError> {
+    if leaf.is_empty() || leaf == "." || leaf == ".." || leaf.contains(['/', '\0']) {
+        return Err(RingDirError(format!(
+            "{leaf:?} is not a leaf of $XDG_RUNTIME_DIR/ndn/: a leaf is one plain directory name \
+             (not empty, `.` or `..`, with no `/` or NUL); pass a name such as \"{RING_LEAF}\""
+        )));
+    }
+    Ok(())
 }
 
 /// `openat(dir, name, O_NOFOLLOW | O_DIRECTORY)`: `Ok(None)` when it does not exist.
@@ -292,122 +318,168 @@ mod tests {
         }
     }
 
+    /// Every rule holds for the ring's leaf and for another one (ndn-agent's `holder`).
+    const LEAVES: [&str; 2] = [RING_LEAF, "holder"];
+
     #[test]
     fn an_unset_or_empty_runtime_dir_is_refused_saying_what_to_set() {
-        for v in [None, Some(std::ffi::OsString::new())] {
-            let why = refused(RingDir::open_with(v, true));
-            assert!(
-                why.contains("XDG_RUNTIME_DIR is not set")
-                    && why.contains("systemd-logind")
-                    && why.contains("mode 0700"),
-                "the refusal says why and what to do: {why}"
-            );
+        for leaf in LEAVES {
+            for v in [None, Some(std::ffi::OsString::new())] {
+                let why = refused(RingDir::open_with(v, leaf, true));
+                assert!(
+                    why.contains("XDG_RUNTIME_DIR is not set")
+                        && why.contains(&format!("$XDG_RUNTIME_DIR/ndn/{leaf}/"))
+                        && why.contains("systemd-logind")
+                        && why.contains("mode 0700"),
+                    "the refusal says why and what to do: {why}"
+                );
+            }
         }
     }
 
     #[test]
     fn a_relative_runtime_dir_is_refused() {
-        let why = refused(RingDir::open_in(Path::new("run/user/1000"), true));
-        assert!(why.contains("not an absolute path"), "{why}");
+        for leaf in LEAVES {
+            let why = refused(RingDir::open_in(Path::new("run/user/1000"), leaf, true));
+            assert!(why.contains("not an absolute path"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_leaf_that_is_not_one_plain_component_is_refused_and_nothing_is_made() {
+        let s = Scratch::new();
+        for leaf in [
+            "", ".", "..", "a/b", "/holder", "holder/", "a\0b", "../ring",
+        ] {
+            let why = refused(RingDir::open_in(&s.0, leaf, true));
+            assert!(
+                why.contains("one plain directory name"),
+                "{leaf:?} is refused saying what a leaf is: {why}"
+            );
+        }
+        assert!(!s.0.join("ndn").exists(), "nothing was made for a bad leaf");
     }
 
     #[test]
     fn the_directories_are_made_0700_when_absent_and_not_made_for_a_reader() {
-        let s = Scratch::new();
-        assert!(
-            RingDir::open_in(&s.0, false).unwrap().is_none(),
-            "a reader makes nothing"
-        );
-        assert!(!s.0.join("ndn").exists());
-        let dir = RingDir::open_in(&s.0, true).unwrap().unwrap();
-        for rel in ["ndn", "ndn/ring"] {
-            let mode = std::fs::metadata(s.0.join(rel))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o700, "{rel} is 0700, was {mode:o}");
+        for leaf in LEAVES {
+            let s = Scratch::new();
+            assert!(
+                RingDir::open_in(&s.0, leaf, false).unwrap().is_none(),
+                "a reader makes nothing"
+            );
+            assert!(!s.0.join("ndn").exists());
+            let dir = RingDir::open_in(&s.0, leaf, true).unwrap().unwrap();
+            for rel in ["ndn".to_owned(), format!("ndn/{leaf}")] {
+                let mode = std::fs::metadata(s.0.join(&rel))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o700, "{rel} is 0700, was {mode:o}");
+            }
+            assert_eq!(
+                dir.shown_path("a.sock"),
+                s.0.join(format!("ndn/{leaf}/a.sock"))
+            );
+            assert!(RingDir::open_in(&s.0, leaf, false).unwrap().is_some());
         }
-        assert_eq!(dir.shown_path("a.sock"), s.0.join("ndn/ring/a.sock"));
-        assert!(RingDir::open_in(&s.0, false).unwrap().is_some());
     }
 
     #[test]
     fn a_runtime_dir_that_is_a_symlink_is_refused() {
-        let s = Scratch::new();
-        let real = s.0.join("real");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&real)
-            .unwrap();
-        let link = s.0.join("link");
-        symlink(&real, &link).unwrap();
-        let why = refused(RingDir::open_in(&link, true));
-        assert!(
-            why.contains("symbolic link") && why.contains("Replace the link"),
-            "{why}"
-        );
+        for leaf in LEAVES {
+            let s = Scratch::new();
+            let real = s.0.join("real");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&real)
+                .unwrap();
+            let link = s.0.join("link");
+            symlink(&real, &link).unwrap();
+            let why = refused(RingDir::open_in(&link, leaf, true));
+            assert!(
+                why.contains("symbolic link") && why.contains("Replace the link"),
+                "{why}"
+            );
+        }
     }
 
     #[test]
     fn a_ring_directory_that_is_a_symlink_is_refused_not_followed() {
-        let s = Scratch::new();
-        // `ndn` is a link to a directory an attacker (or a mistake) made: it is not followed.
-        let elsewhere = s.0.join("elsewhere");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&elsewhere)
-            .unwrap();
-        symlink(&elsewhere, s.0.join("ndn")).unwrap();
-        let why = refused(RingDir::open_in(&s.0, true));
-        assert!(why.contains("symbolic link"), "{why}");
-        assert!(
-            !elsewhere.join("ring").exists(),
-            "nothing was created through the link"
-        );
+        for leaf in LEAVES {
+            let s = Scratch::new();
+            // `ndn` is a link to a directory an attacker (or a mistake) made: it is not followed.
+            let elsewhere = s.0.join("elsewhere");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&elsewhere)
+                .unwrap();
+            symlink(&elsewhere, s.0.join("ndn")).unwrap();
+            let why = refused(RingDir::open_in(&s.0, leaf, true));
+            assert!(why.contains("symbolic link"), "{why}");
+            assert!(
+                !elsewhere.join(leaf).exists(),
+                "nothing was created through the link"
+            );
+            // The leaf itself as a link is refused the same way.
+            std::fs::remove_file(s.0.join("ndn")).unwrap();
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(s.0.join("ndn"))
+                .unwrap();
+            symlink(&elsewhere, s.0.join("ndn").join(leaf)).unwrap();
+            let why = refused(RingDir::open_in(&s.0, leaf, true));
+            assert!(why.contains("symbolic link"), "{leaf}: {why}");
+        }
     }
 
     #[test]
     fn a_directory_that_group_or_others_can_open_is_refused_with_the_chmod_to_run() {
-        for (rel, mode) in [("", 0o755), ("ndn", 0o750), ("ndn/ring", 0o701)] {
-            let s = Scratch::new();
-            RingDir::open_in(&s.0, true).unwrap().unwrap();
-            s.mode(rel, mode);
-            let why = refused(RingDir::open_in(&s.0, true));
-            assert!(
-                why.contains(&format!("has mode {mode:04o}")) && why.contains("chmod 700"),
-                "{rel:?} at {mode:o}: {why}"
-            );
-            // Put back, so the scratch can be removed.
-            s.mode(rel, 0o700);
+        for leaf in LEAVES {
+            let leaf_rel = format!("ndn/{leaf}");
+            for (rel, mode) in [("", 0o755), ("ndn", 0o750), (leaf_rel.as_str(), 0o701)] {
+                let s = Scratch::new();
+                RingDir::open_in(&s.0, leaf, true).unwrap().unwrap();
+                s.mode(rel, mode);
+                let why = refused(RingDir::open_in(&s.0, leaf, true));
+                assert!(
+                    why.contains(&format!("has mode {mode:04o}")) && why.contains("chmod 700"),
+                    "{rel:?} at {mode:o}: {why}"
+                );
+                // Put back, so the scratch can be removed.
+                s.mode(rel, 0o700);
+            }
         }
     }
 
     #[test]
     fn a_socket_path_is_the_directory_that_was_checked_whatever_happens_to_its_name() {
-        let s = Scratch::new();
-        let dir = RingDir::open_in(&s.0, true).unwrap().unwrap();
-        // Someone moves the checked directory away and plants another at its name.
-        std::fs::rename(s.0.join("ndn/ring"), s.0.join("ndn/moved")).unwrap();
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(s.0.join("ndn/ring"))
-            .unwrap();
-        let path = dir.socket_path("x.sock");
-        let _l = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        assert!(
-            s.0.join("ndn/moved/x.sock").exists(),
-            "the socket is in the directory that was checked"
-        );
-        assert!(
-            !s.0.join("ndn/ring/x.sock").exists(),
-            "and not in the directory planted at its name"
-        );
-        assert!(dir.has("x.sock"));
-        // Only the socket that is still ours is removed: another inode at the name stays.
-        let ino = dir.ino("x.sock").expect("the socket's inode");
-        dir.remove_if("x.sock", ino + 1);
-        assert!(dir.has("x.sock"), "a socket that is not ours was removed");
-        dir.remove_if("x.sock", ino);
-        assert!(!dir.has("x.sock"));
+        for leaf in LEAVES {
+            let s = Scratch::new();
+            let dir = RingDir::open_in(&s.0, leaf, true).unwrap().unwrap();
+            // Someone moves the checked directory away and plants another at its name.
+            std::fs::rename(s.0.join("ndn").join(leaf), s.0.join("ndn/moved")).unwrap();
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(s.0.join("ndn").join(leaf))
+                .unwrap();
+            let path = dir.socket_path("x.sock");
+            let _l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            assert!(
+                s.0.join("ndn/moved/x.sock").exists(),
+                "the socket is in the directory that was checked"
+            );
+            assert!(
+                !s.0.join("ndn").join(leaf).join("x.sock").exists(),
+                "and not in the directory planted at its name"
+            );
+            assert!(dir.has("x.sock"));
+            // Only the socket that is still ours is removed: another inode at the name stays.
+            let ino = dir.ino("x.sock").expect("the socket's inode");
+            dir.remove_if("x.sock", ino + 1);
+            assert!(dir.has("x.sock"), "a socket that is not ours was removed");
+            dir.remove_if("x.sock", ino);
+            assert!(!dir.has("x.sock"));
+        }
     }
 }

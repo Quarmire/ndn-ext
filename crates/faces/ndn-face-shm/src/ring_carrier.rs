@@ -85,7 +85,7 @@ use ndn_transport::{
 };
 
 use crate::ShmError;
-use crate::ring_dir::{RingDir, RingDirError};
+use crate::ring_dir::{RING_LEAF, RingDir, RingDirError};
 #[cfg(test)]
 use crate::spsc::connect_broadcast_handoff;
 use crate::spsc::{
@@ -414,14 +414,14 @@ fn socket_name(ring: &Name) -> String {
 /// directory is made (`0700`) if it is absent. [`RuntimeDir`](RingError::RuntimeDir) when it
 /// cannot be made safe.
 pub fn control_path(ring: &Name) -> Result<PathBuf, RingError> {
-    let dir = RingDir::open(true)?.expect("created when absent");
+    let dir = RingDir::open(RING_LEAF, true)?.expect("created when absent");
     Ok(dir.shown_path(&socket_name(ring)))
 }
 
 /// Whether a ring named `ring` is served on this host now: its control socket exists (a stale
 /// one, left by a crashed writer, exists too and refuses the attach). Nothing is created.
 pub fn served_here(ring: &Name) -> Result<bool, RingError> {
-    Ok(RingDir::open(false)?.is_some_and(|dir| dir.has(&socket_name(ring))))
+    Ok(RingDir::open(RING_LEAF, false)?.is_some_and(|dir| dir.has(&socket_name(ring))))
 }
 
 /// The ring's geometry for frames of at most `frame_max` octets: [`RING_SLOTS`] slots of
@@ -586,7 +586,7 @@ impl RingFace {
             });
         }
         let (capacity, slot_size) = sealed_geometry(frame_max);
-        let dir = RingDir::open(true)?.expect("created when absent");
+        let dir = RingDir::open(RING_LEAF, true)?.expect("created when absent");
         let lease = config
             .budget
             .reserve(BroadcastWriter::capacity_bytes(capacity, slot_size) as u64)?;
@@ -687,7 +687,7 @@ impl RingFace {
         witness: bool,
     ) -> Result<Self, RingError> {
         let sock = socket_name(ring);
-        let dir = match RingDir::open(false)? {
+        let dir = match RingDir::open(RING_LEAF, false)? {
             Some(dir) if dir.has(&sock) => dir,
             Some(dir) => return Err(RingError::NotHere(dir.shown_path(&sock))),
             // No ring has ever been offered here: the directory is not made for a reader.

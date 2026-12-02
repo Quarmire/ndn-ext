@@ -24,7 +24,7 @@ use bytes::Bytes;
 use common::{Forwarder, datagram, eventually, next, ring_name, stream, tag};
 use ndn_engine::side::SideId;
 use ndn_face_shm::ring_carrier::{bind_exclusive, capability_token, control_path, served_here};
-use ndn_face_shm::ring_dir::RingDir;
+use ndn_face_shm::ring_dir::{RING_LEAF, RingDir};
 use ndn_face_shm::{RingStats, RingTiming};
 use ndn_heap::{CarrierHost, CarrierRefused, Name, RingItem, RingOffered, RingRefused};
 use ndn_ring_host::{EngineBinding, INGRESS_BASE, RingHost, RingHostConfig};
@@ -155,7 +155,7 @@ async fn closing_the_host_ends_its_rings_whoever_still_holds_their_carriers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_attach_from_another_host_is_not_here_and_costs_one_connect() {
     let host = host();
-    let ring_dir = RingDir::open(true).unwrap().unwrap();
+    let ring_dir = RingDir::open(RING_LEAF, true).unwrap().unwrap();
     let entries = || {
         std::fs::read_dir(ring_dir.shown_path("").parent().unwrap())
             .unwrap()
@@ -206,7 +206,7 @@ async fn an_attach_from_another_host_is_not_here_and_costs_one_connect() {
 /// A stand-in owner of `ring`'s control socket for a reader of another user: the real mutual
 /// authentication, then the refusal the real owner writes (`REFUSAL 0xEE`, a length, the words).
 fn stand_in_owner(ring: &Name, secret: [u8; 32], words: String) -> std::thread::JoinHandle<()> {
-    let dir = RingDir::open(true).unwrap().unwrap();
+    let dir = RingDir::open(RING_LEAF, true).unwrap().unwrap();
     let file = control_path(ring).unwrap();
     let file = file.file_name().unwrap().to_str().unwrap().to_owned();
     let listener = bind_exclusive(&dir, &file).unwrap().into_std().unwrap();
