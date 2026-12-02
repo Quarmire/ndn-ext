@@ -12,7 +12,9 @@ classification = "extension"
 ndn-security = { workspace = true }
 base64       = { workspace = true }
 zeroize      = "1"
-keyring      = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+# `vendored`: libdbus is built from source, so a build needs no system headers
+# (a default ndn-fwd build has a keychain).
+keyring      = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "vendored"] }
 
 # Locked vs refused vs unreachable is told from the platform's own error.
 [target.'cfg(target_os = "linux")'.dependencies]
