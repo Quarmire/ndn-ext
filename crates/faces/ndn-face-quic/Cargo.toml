@@ -50,6 +50,8 @@ ndn-app       = { workspace = true }
 ndn-namespace = { workspace = true }
 ndn-sync      = { workspace = true }
 tokio-util    = { workspace = true }
+# tests/lineage.rs: the largest introduction ask (`ndn-invite`'s wire) across a link.
+ndn-invite    = { workspace = true }
 
 [[example]]
 name = "carrier_bench"
