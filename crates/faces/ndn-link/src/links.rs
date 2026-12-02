@@ -1309,29 +1309,29 @@ impl Links {
                 "link down: {why}"
             );
             let ended = teardown.run();
-            if let Some(links) = weak.upgrade() {
-                if let Some(ended) = ended {
-                    if ended.kind == PathKind::Direct && watched.datagrams() > 0 {
-                        links.direct.carried(fingerprint);
+            if let Some(links) = weak.upgrade()
+                && let Some(ended) = ended
+            {
+                if ended.kind == PathKind::Direct && watched.datagrams() > 0 {
+                    links.direct.carried(fingerprint);
+                }
+                links.maybe_asleep(fingerprint, &ended, watched.peer_reachability(), &why);
+                if ended.last {
+                    links.watch_down(
+                        fingerprint,
+                        ended.identities.first().map(|i| i.device.clone()),
+                        ended.peer,
+                        direction,
+                        &why,
+                    );
+                }
+                if ended.last {
+                    for id in &ended.identities {
+                        links.announce_presence(&id.namespace);
                     }
-                    links.maybe_asleep(fingerprint, &ended, watched.peer_reachability(), &why);
-                    if ended.last {
-                        links.watch_down(
-                            fingerprint,
-                            ended.identities.first().map(|i| i.device.clone()),
-                            ended.peer,
-                            direction,
-                            &why,
-                        );
-                    }
-                    if ended.last {
-                        for id in &ended.identities {
-                            links.announce_presence(&id.namespace);
-                        }
-                    }
-                    if ended.peer.is_some_and(|p| links.peers.is_relay(p)) {
-                        links.reselect_relays();
-                    }
+                }
+                if ended.peer.is_some_and(|p| links.peers.is_relay(p)) {
+                    links.reselect_relays();
                 }
             }
         });
