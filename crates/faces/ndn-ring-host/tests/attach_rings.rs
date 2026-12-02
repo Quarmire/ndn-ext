@@ -39,7 +39,9 @@ use ndn_heap::attach::auth::{
 };
 use ndn_heap::attach::holder::Dispatcher;
 use ndn_heap::attach::limits::{DelegateLimits, DispatcherLimits, Rate};
-use ndn_heap::attach::link::{AttachLink, CloseWhy, ClosedFuture, Peer, RecvFuture, SendFuture};
+use ndn_heap::attach::link::{
+    AttachLink, CloseWhy, ClosedFuture, Peer, RecvFuture, SendFuture, TrySend,
+};
 use ndn_heap::attach::node::{AttachedConfig, AttachedNode};
 use ndn_heap::attach::test_kit::pair_with;
 use ndn_heap::attach::wire::{ChanOpen, ChanState, CkptSign, Record, Secret};
@@ -341,6 +343,10 @@ impl AttachLink for Counted {
         self.inner.send(record)
     }
 
+    fn try_send(&self, record: Bytes) -> Result<(), TrySend> {
+        self.inner.try_send(record)
+    }
+
     fn send_with_blob(&self, record: Bytes, blob: Bytes) -> SendFuture<'_> {
         self.inner.send_with_blob(record, blob)
     }
@@ -544,7 +550,7 @@ impl Rig {
         let holder_end = Counted::new(Arc::new(holder_end));
         let dispatcher = Arc::clone(&self.h.dispatcher);
         let link: Arc<dyn AttachLink> = Arc::clone(&holder_end) as Arc<dyn AttachLink>;
-        tokio::spawn(async move { dispatcher.run(link).await });
+        tokio::spawn(async move { dispatcher.run(link, None).await });
         let app_end: Arc<dyn AttachLink> = Arc::new(app_end);
         let node = AttachedNode::new(
             Arc::clone(&app_end),
@@ -1304,7 +1310,7 @@ async fn hostile(rig: &Rig, witness: bool) -> Hostile {
     let (holder_end, app_end) = pair_with(peer_of("hostile"), peer_of("the-holder"));
     let dispatcher = Arc::clone(&rig.h.dispatcher);
     let held: Arc<dyn AttachLink> = Arc::new(holder_end);
-    tokio::spawn(async move { dispatcher.run(held).await });
+    tokio::spawn(async move { dispatcher.run(held, None).await });
     let link: Arc<dyn AttachLink> = Arc::new(app_end);
     let host = Arc::new(RingHost::new(RingHostConfig::default(), None));
     let (ring, _) = common::ring_name("hostile");
@@ -1807,7 +1813,7 @@ async fn a_holder_that_dies_ends_the_apps_channels_in_a_second_and_the_new_holde
     let (holder_end, app_end) = pair_with(peer_of("app-a"), peer_of("the-holder"));
     let dispatcher = Arc::clone(&rig.h.dispatcher);
     let link: Arc<dyn AttachLink> = Arc::new(holder_end);
-    tokio::spawn(async move { dispatcher.run(link).await });
+    tokio::spawn(async move { dispatcher.run(link, None).await });
     a.node
         .rebind(Arc::new(app_end))
         .await
