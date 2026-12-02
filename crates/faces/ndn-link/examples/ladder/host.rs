@@ -28,10 +28,9 @@ use ndn_security::cert_name::{DEFAULT_ISSUER, SELF_ISSUER, new_cert_name};
 use ndn_security::self_certifying::Genesis;
 use ndn_security::{
     Certificate, Keyring, ScopedContext, SecurityManager, SecurityProfile, SignedTrustContext,
-    Validator, anchor_fingerprint, encode_cert_data,
+    Validator, encode_cert_data,
 };
 use ndn_sync::DataStore;
-use ndn_trust_envelope::TrustEnvelope;
 use tokio_util::sync::CancellationToken;
 
 /// The layer's crate, as the report names it.
@@ -91,41 +90,22 @@ impl Core {
         publisher.spawn(&self.engine, cancel, &tokio_util::task::TaskTracker::new());
     }
 
-    async fn adopt(&self, link: &TrustEnvelope) -> Result<(), String> {
-        let TrustEnvelope::Anchor {
-            namespace: Some(ns),
-            fingerprint: Some(fingerprint),
-            ..
-        } = link
-        else {
-            return Err("not an anchor link naming its namespace and fingerprint".into());
-        };
-        let ns: Name = ns
-            .parse()
-            .map_err(|_| format!("the anchor link names {ns}, which is no name"))?;
-        let keyring = self.validator.keyring();
-        match keyring
-            .contexts()
-            .into_iter()
-            .find(|c| *c.namespace() == ns)
-        {
-            Some(held)
-                if held
-                    .anchors()
-                    .iter()
-                    .any(|a| anchor_fingerprint(a.value()) == *fingerprint) =>
-            {
-                Ok(())
-            }
-            Some(_) => Err(format!(
-                "this device trusts {ns} under another anchor than the link's"
-            )),
-            None => {
-                ndn_cert::adopt_anchor_envelope(keyring, link).map_err(|e| e.to_string())?;
-                sync_group::carry(&self.engine, &ns);
-                Ok(())
-            }
-        }
+    /// Another person from an introduction (`ndn_cert::adopt_introduced`): a self-certifying
+    /// namespace checked against its name from the lineage the introduction carried. The bench
+    /// keeps nothing on disk, so no offline-genesis mark outlives the process to confirm.
+    async fn adopt(&self, adoption: &ndn_invite::Adoption) -> Result<(), String> {
+        let link =
+            ndn_cert::AnchorLink::from_envelope(adoption.link()).map_err(|e| e.to_string())?;
+        let lineage = adoption
+            .lineage()
+            .iter()
+            .map(|wire| Data::decode(wire.clone()).map_err(|e| format!("{e:?}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        ndn_cert::adopt_introduced(self.validator.keyring(), &link, &lineage)
+            .await
+            .map_err(|e| e.to_string())?;
+        sync_group::carry(&self.engine, &link.namespace);
+        Ok(())
     }
 
     /// A member of a folder whose namespace this device holds no context of: fetched by name and
@@ -222,6 +202,25 @@ impl ContextStore for Own {
     fn stored_cut_manifests(&self, _namespace: &Name) -> Result<Vec<Bytes>, String> {
         Ok(Vec::new())
     }
+    fn mark_offline_genesis(&self, namespace: &Name) -> Result<String, String> {
+        Err(format!(
+            "{namespace}'s offline genesis is not marked here: the bench keeps nothing on disk"
+        ))
+    }
+    fn offline_genesis_marks(&self) -> Result<Vec<Name>, String> {
+        Ok(Vec::new())
+    }
+    fn clear_offline_genesis(&self, _namespace: &Name) -> Result<(), String> {
+        Ok(())
+    }
+    fn forget(&self, namespace: &Name) -> Result<Option<String>, String> {
+        Err(format!(
+            "{namespace} is not forgotten here: a device keeps only its person's own trust context"
+        ))
+    }
+    fn unfinished_forgets(&self) -> Result<Vec<Name>, String> {
+        Ok(Vec::new())
+    }
 }
 
 // ---- the introductions ------------------------------------------------------------------------------------------------
@@ -233,12 +232,16 @@ struct Intro {
 }
 
 impl ndn_invite::Host for Intro {
-    fn anchor(&self) -> Option<Bytes> {
-        Some(self.core.anchor.clone())
+    fn anchor(&self) -> Option<ndn_invite::Anchor> {
+        // Its genesis, version 1: no version before it.
+        Some(ndn_invite::Anchor {
+            context: self.core.anchor.clone(),
+            lineage: Vec::new(),
+        })
     }
 
-    fn adopt<'a>(&'a self, link: &'a TrustEnvelope) -> ndn_invite::Adopting<'a> {
-        Box::pin(self.core.adopt(link))
+    fn adopt<'a>(&'a self, adoption: &'a ndn_invite::Adoption) -> ndn_invite::Adopting<'a> {
+        Box::pin(self.core.adopt(adoption))
     }
 
     fn link_hint(&self) -> Option<ndn_invite::LinkHint> {

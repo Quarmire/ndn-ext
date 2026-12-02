@@ -29,10 +29,10 @@ use ndn_invite::{
     InviteConfig, InviteError, Invites, Joined, LinkHint, Offer, Role,
 };
 use ndn_link::{
-    ConfiguredEndpoints, EngineFaces, FaceSink, HostCandidates, LinkDetail, LinkHints,
-    LinkReliability, LinkSetup, LinkTrust, Links, Quotas, RelayService, ServePolicy,
+    ConfiguredEndpoints, FaceSink, HostCandidates, LinkDetail, LinkHints, LinkReliability,
+    LinkSetup, LinkTrust, Links, Quotas, RelayService, ServePolicy,
 };
-use ndn_packet::{Data, Name};
+use ndn_packet::Name;
 use ndn_security::self_certifying::Genesis;
 use ndn_security::sync_group;
 use ndn_security::{
@@ -40,26 +40,41 @@ use ndn_security::{
     Validator,
 };
 use ndn_sync::{DataStore, MemoryStore};
-use ndn_trust_envelope::TrustEnvelope;
 use tokio_util::sync::CancellationToken;
 
 pub mod context;
 pub mod recording;
 pub use recording::Recording;
 
-/// The people of this test who are named by their key: their genesis and
-/// their newest signed context, as the network would give them by name.
-static DIRECTORY: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<Name, (Bytes, Bytes)>>,
-> = std::sync::LazyLock::new(Default::default);
-
-/// The device certificates of the test's people, by namespace.
+/// The certificates of the test's people, by namespace: each device's, and
+/// the CA's above them. The harness hands them to the validator of a device
+/// that adopts the person for a space (`Adopter::adopt_scoped`) in place of
+/// fetching them: what the layer is tested for is the trust context, which
+/// is fetched by name. Open question (R11Finish): a member's device fetching
+/// another member's CA certificate through the inviter is not carried (the
+/// inviter's link drops the held-copy Interest).
 static CERTIFICATES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<Name, Vec<Certificate>>>,
 > = std::sync::LazyLock::new(Default::default);
 
-fn directory_entry(ns: &Name) -> Option<(Bytes, Bytes)> {
-    DIRECTORY.lock().unwrap().get(ns).cloned()
+/// The secret source of a person made in the test: its root is a plain file
+/// (`RootStoreChoice::File`), so no secret is ever asked.
+struct NoSecrets;
+
+#[async_trait::async_trait]
+impl ndn_namespace::root::SecretSource for NoSecrets {
+    async fn secret(
+        &self,
+        request: &ndn_namespace::root::SecretRequest,
+    ) -> Result<ndn_cert::RootSecret, ndn_namespace::root::RootError> {
+        Err(ndn_namespace::root::RootError::new(
+            ndn_namespace::code::SECRET_UNAVAILABLE,
+            format!(
+                "the test's root is a plain file and asks no {}",
+                request.kind.as_str()
+            ),
+        ))
+    }
 }
 
 pub const VALIDITY_MS: u64 = 365 * 24 * 3600 * 1000;
@@ -80,9 +95,12 @@ pub struct Person {
     /// The genesis of a person named by their key.
     pub genesis: Option<Arc<Genesis>>,
     /// The certificates above a device's: the CA's and the root's, for a
-    /// person made as `ndn-cert` makes a namespace ([`Person::with_ca`]); a
-    /// device's chain is its certificate and these.
+    /// person made as `ndn-cert` makes a namespace ([`Person::with_ca`],
+    /// [`Person::self_certifying`]); a device's chain is its certificate and
+    /// these.
     pub chain: Vec<Certificate>,
+    /// The PIB `root::init` made the person in, kept for the test's length.
+    _pib: Option<Arc<tempfile::TempDir>>,
 }
 
 impl Person {
@@ -108,6 +126,7 @@ impl Person {
             signed,
             genesis: None,
             chain: Vec::new(),
+            _pib: None,
         }
     }
 
@@ -161,36 +180,61 @@ impl Person {
             signed,
             genesis: None,
             chain: vec![ca_cert, anchor],
+            _pib: None,
         }
     }
 
-    /// A person named by their key, `/user/<0xA1: SHA-256 of the key>`,
-    /// whose root key is the Ed25519 secret `seed`: their genesis is what
-    /// another person's device adopts them from, by name alone, and their
-    /// context at version 2 follows from it.
+    /// A person named by their key, `/user/<0xA1: SHA-256 of the key>`, made
+    /// as a person makes their namespace: by `ndn_namespace::root::init` in a
+    /// PIB of their own, the root key the Ed25519 secret `seed`. Its context is
+    /// at version 2, after its genesis; the CA the root certified certifies
+    /// each device. No other device is handed anything of the person: another
+    /// person's device adopts them only from what an introduction carries, or
+    /// by name over the network.
     pub async fn self_certifying(seed: [u8; 32]) -> Person {
-        let ns = ndn_cert::GenesisKey::from_seed(seed).namespace();
-        let authority = SecurityManager::new();
-        let issuer = authority
-            .generate_ed25519_from_seed(ns.clone().append("KEY").append("ns"), &seed)
-            .unwrap();
-        let signer = authority.get_signer_sync(&issuer).unwrap();
-        let first = ndn_cert::sign_genesis(signer.as_ref()).await.unwrap();
-        let ctx = SignedTrustContext::hierarchical(ns.clone()).with_version(2);
-        assert!(ctx.add_anchor(first.root().clone()));
-        let signed = ctx.sign_into_data(signer.as_ref()).unwrap();
-        DIRECTORY.lock().unwrap().insert(
-            ns.clone(),
-            (first.data().raw().clone(), signed.raw().clone()),
-        );
+        let pib = Arc::new(tempfile::tempdir().unwrap());
+        let made = ndn_namespace::root::init::init(
+            ndn_namespace::root::init::InitRequest {
+                pib_dir: pib.path().to_path_buf(),
+                namespace: ndn_namespace::root::init::InitNamespace::SelfCertifying {
+                    key: ndn_cert::GenesisKey::from_seed(seed).offline(),
+                    given: None,
+                },
+                device: "root".into(),
+                force: false,
+                stated: ndn_cert::PolicyInput::default(),
+                root: ndn_namespace::root::init::RootStoreChoice::File,
+                keeper: None,
+                key_store: Some(ndn_security::KeyStore::File),
+            },
+            &NoSecrets,
+        )
+        .await
+        .unwrap();
+        assert!(made.self_certifying);
+        let made = made.persisted;
+        let ns = made.init.context.namespace().clone();
+        let authority = SecurityManager::from_pib(
+            &ndn_security::FilePib::open(pib.path(), None).unwrap(),
+            &ns.clone().append("CA"),
+        )
+        .unwrap();
+        assert_eq!(made.init.context.version(), 2);
+        CERTIFICATES
+            .lock()
+            .unwrap()
+            .entry(ns.clone())
+            .or_default()
+            .push(made.ca_cert.clone());
         Person {
             ns,
             authority,
-            issuer,
-            ctx: Arc::new(ctx),
-            signed: signed.raw().clone(),
-            genesis: Some(Arc::new(first)),
-            chain: Vec::new(),
+            issuer: made.ca_key,
+            signed: made.init.context_data.raw().clone(),
+            ctx: made.init.context,
+            genesis: made.init.genesis.map(Arc::new),
+            chain: vec![made.ca_cert, made.init.anchor],
+            _pib: Some(pib),
         }
     }
 
@@ -359,61 +403,32 @@ fn trust(person: &Person, cert: &Certificate) -> (Arc<Validator>, Arc<Trust>) {
 }
 
 /// A host's introducer: its person's signed context, adoption into its
-/// validator and forwarder, a link hint and a dial through its links, and
-/// the grants and departures its device makes and ends forwarded to them.
+/// validator and forwarder as a real host adopts (`ndn_namespace::keep`, over
+/// the device's `Participant`: kept in a directory of the device's own), a link
+/// hint and a dial through its links, and the grants and departures its
+/// device makes and ends forwarded to them.
 struct Host {
-    anchor: Bytes,
+    anchor: ndn_invite::Anchor,
     validator: Arc<Validator>,
     engine: ForwarderEngine,
+    participant: Arc<ndn_namespace::Participant>,
     hints: OnceLock<LinkHints>,
     links: OnceLock<Arc<Links>>,
-    /// `adopt_scoped` fetches the namespace's context by name through the
-    /// engine (as ndf's host does) and makes no FIB entry of its own.
-    by_name: bool,
 }
 
 impl InviteHost for Host {
-    fn anchor(&self) -> Option<Bytes> {
+    fn anchor(&self) -> Option<ndn_invite::Anchor> {
         Some(self.anchor.clone())
     }
 
-    fn adopt<'a>(&'a self, link: &'a TrustEnvelope) -> Adopting<'a> {
+    fn adopt<'a>(&'a self, adoption: &'a ndn_invite::Adoption) -> Adopting<'a> {
         Box::pin(async move {
-            let TrustEnvelope::Anchor {
-                namespace: Some(ns),
-                context_data: Some(data),
-                ..
-            } = link
-            else {
-                return Err("not an inline anchor link".into());
-            };
-            let ns: Name = ns.parse().map_err(|_| "no name".to_string())?;
-            let data = Data::decode(data.clone()).map_err(|e| format!("{e:?}"))?;
-            let (ctx, _) = SignedTrustContext::open_received(&data)
+            let link =
+                ndn_cert::AnchorLink::from_envelope(adoption.link()).map_err(|e| e.to_string())?;
+            ndn_namespace::keep::adopt_introduced(&self.participant, &link, adoption.lineage())
                 .await
-                .map_err(|e| e.to_string())?;
-            if self.validator.keyring().held(&ns).is_none() {
-                match directory_entry(&ns) {
-                    // A person named by their key enters a keyring from
-                    // the genesis their name hashes.
-                    Some((first, _)) => {
-                        let first = Genesis::open_received(
-                            &Data::decode(first).map_err(|e| format!("{e:?}"))?,
-                        )
-                        .await
-                        .map_err(|e| e.to_string())?;
-                        self.validator
-                            .keyring()
-                            .adopt_genesis(&first, Arc::new(ctx))
-                            .map_err(|refused| refused.to_string())?;
-                    }
-                    None => self
-                        .validator
-                        .adopt_context(Arc::new(ctx))
-                        .map_err(|refused| refused.to_string())?,
-                }
-            }
-            ndn_namespace::sync_group::carry(&self.engine, &ns);
+                .map_err(|refused| refused.reason)?;
+            ndn_namespace::sync_group::carry(&self.engine, &link.namespace);
             Ok(())
         })
     }
@@ -472,58 +487,22 @@ impl Adopter for Host {
         namespace: &'a Name,
         held: Option<&'a ndn_security::ScopedContext>,
     ) -> Scoping<'a> {
+        // As ndf's host does: the namespace's context fetched by name through
+        // the engine, over the routes the links installed; no FIB entry of its
+        // own.
         Box::pin(async move {
-            if self.by_name {
-                let scoped = ndn_identity::adopt_scoped_via_engine(&self.engine, namespace, held)
-                    .await
-                    .map_err(|e| {
-                        tracing::warn!(
-                            target: "face.quic",
-                            "adopting {namespace} by name through the engine failed: {e}"
-                        );
-                        e.to_string()
-                    })?;
-                // The strategy of the namespace's group, not a route: what
-                // routes toward the namespace is the links' business.
-                ndn_namespace::sync_group::carry(&self.engine, namespace);
-                for cert in CERTIFICATES
-                    .lock()
-                    .unwrap()
-                    .get(namespace)
-                    .cloned()
-                    .unwrap_or_default()
-                {
-                    self.validator.cert_cache().insert(cert);
-                }
-                tracing::info!(
-                    target: "face.quic",
-                    "adopted {namespace} by name through the engine"
-                );
-                return Ok(scoped);
-            }
-            // The fetch of the genesis by name is the host's, over the
-            // network; the harness's network is the directory of the test's
-            // people. What the layer adopts is checked here as a fetched one
-            // is: the genesis the name hashes, the newest from it, adopted
-            // into no keyring.
-            let (first, newest) = directory_entry(namespace)
-                .ok_or_else(|| format!("{namespace} is no person of this test's directory"))?;
-            let first = Genesis::open_received(&Data::decode(first).map_err(|e| format!("{e:?}"))?)
+            let scoped = ndn_identity::adopt_scoped_via_engine(&self.engine, namespace, held)
                 .await
-                .map_err(|e| e.to_string())?;
-            let newest = Data::decode(newest).map_err(|e| format!("{e:?}"))?;
-            let (context, _) = SignedTrustContext::open_received(&newest)
-                .await
-                .map_err(|e| e.to_string())?;
-            let scoped = ndn_security::ScopedContext::new(first, Arc::new(context))
-                .and_then(|scoped| scoped.with_data(&newest))
-                .map_err(|e| e.to_string())?;
-            // As the contract says, the host carries the namespace's sync
-            // group and routes it over its links (to the inviter), where the
-            // other writer's notices come from.
+                .map_err(|e| {
+                    tracing::warn!(
+                        target: "face.quic",
+                        "adopting {namespace} by name through the engine failed: {e}"
+                    );
+                    e.to_string()
+                })?;
+            // The strategy of the namespace's group, not a route: what
+            // routes toward the namespace is the links' business.
             ndn_namespace::sync_group::carry(&self.engine, namespace);
-            // And the certificates of that person's devices, which a host
-            // fetches by name for its validator (here: from the directory).
             for cert in CERTIFICATES
                 .lock()
                 .unwrap()
@@ -533,18 +512,10 @@ impl Adopter for Host {
             {
                 self.validator.cert_cache().insert(cert);
             }
-            if let Some(links) = self.links.get() {
-                let faces: Vec<_> = links
-                    .report()
-                    .links
-                    .iter()
-                    .flat_map(|l| l.paths.iter().map(|p| p.face))
-                    .collect();
-                for face in faces {
-                    EngineFaces(self.engine.clone())
-                        .add_routes(face, &ndn_link::group_routes([namespace], 0));
-                }
-            }
+            tracing::info!(
+                target: "face.quic",
+                "adopted {namespace} by name through the engine"
+            );
             Ok(scoped)
         })
     }
@@ -594,12 +565,6 @@ pub struct Setup {
     /// How long a departure mark its device makes lasts: zero, no mark (a
     /// person let go is not told, as before round 7).
     pub departure_for: Duration,
-    /// Its host serves its own self-certifying namespace's trust context and
-    /// certificate by name on its engine, and adopts the namespaces of other
-    /// writers by name through its engine
-    /// (`ndn_identity::adopt_scoped_via_engine`), not from the test's
-    /// directory and with no route of its own.
-    pub scoped_by_name: bool,
     /// Its data layer's sync connection tells no routes
     /// (`Connection::routes` is `None`): it announces its groups only by
     /// its period, never because a face came up.
@@ -621,7 +586,6 @@ impl Setup {
             serve: ServePolicy::Own,
             grant_for: None,
             departure_for: IntroPolicy::new().departure_for,
-            scoped_by_name: false,
             sync_tells_no_routes: false,
             reliability: LinkReliability::default(),
             cert_ms: VALIDITY_MS,
@@ -683,7 +647,9 @@ impl Embedded {
     }
 }
 
-/// What a device keeps across its runs: its keys, trust, store and anchor.
+/// What a device keeps across its runs: its keys, trust, store and anchor,
+/// the trust contexts it adopted (a directory of its own) and its namespace's
+/// genesis, which it serves by name when the namespace is self-certifying.
 #[derive(Clone)]
 struct Kept {
     parts: Parts,
@@ -692,6 +658,8 @@ struct Kept {
     store: Arc<dyn DataStore>,
     anchor: Bytes,
     ns: Name,
+    contexts: Arc<tempfile::TempDir>,
+    genesis: Option<Bytes>,
 }
 
 pub async fn embedded(person: &Person, device: &str, setup: Setup) -> Embedded {
@@ -717,6 +685,8 @@ pub async fn embedded_on(
             store,
             anchor: person.signed.clone(),
             ns: person.ns.clone(),
+            contexts: Arc::new(tempfile::tempdir().unwrap()),
+            genesis: person.genesis.as_ref().map(|g| g.data().raw().clone()),
         },
         setup,
     )
@@ -794,6 +764,8 @@ async fn boot(kept: Kept, setup: Setup) -> Embedded {
         store,
         anchor,
         ns,
+        contexts,
+        genesis,
     } = kept.clone();
     let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
         .security_profile(SecurityProfile::Disabled)
@@ -837,13 +809,30 @@ async fn boot(kept: Kept, setup: Setup) -> Embedded {
         &tokio_util::task::TaskTracker::new(),
     );
     let hints = LinkHints::new(Arc::clone(&links));
+    let participant = Arc::new(ndn_namespace::Participant::new(
+        ndn_namespace::ParticipantParts {
+            engine: engine.clone(),
+            keyring: Arc::clone(validator.keyring()),
+            store: Arc::new(ndn_namespace::PibContextStore::new(contexts.path())),
+            publisher: None,
+            own_certs: None,
+            sync: None,
+            cas: Vec::new(),
+            words: ndn_namespace::HostWords::default(),
+        },
+    ));
     let host = Arc::new(Host {
-        anchor,
+        // A self-certifying namespace's lineage: its genesis, before the
+        // version 2 the person holds.
+        anchor: ndn_invite::Anchor {
+            context: anchor.clone(),
+            lineage: genesis.iter().cloned().collect(),
+        },
         validator: Arc::clone(&validator),
         engine: engine.clone(),
+        participant,
         hints: OnceLock::new(),
         links: OnceLock::new(),
-        by_name: setup.scoped_by_name,
     });
     let _ = host.hints.set(hints.clone());
     let _ = host.links.set(Arc::clone(&links));
@@ -885,17 +874,18 @@ async fn boot(kept: Kept, setup: Setup) -> Embedded {
     )
     .unwrap();
     hints.serve(&invites);
-    let serving = match directory_entry(&ns).filter(|_| setup.scoped_by_name) {
-        Some((genesis, newest)) => Some(context::serve_own_context(
+    // A self-certifying person's device serves its namespace's context by
+    // name, as a daemon does: what another writer's host adopts it from.
+    let serving = genesis.map(|genesis| {
+        context::serve_own_context(
             &engine,
             &validator,
             &cancel,
             genesis,
-            newest,
+            anchor,
             kept.trust.chain.clone(),
-        )),
-        None => None,
-    };
+        )
+    });
     let stop = cancel.clone().drop_guard();
     Embedded {
         node,

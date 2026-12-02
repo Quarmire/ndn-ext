@@ -991,25 +991,20 @@ fn fib_cost(on: &Embedded, prefix: &Name, face: FaceId) -> Option<u32> {
 /// record, and toward nothing else: not his own namespace, not Ann's, not a
 /// name no record lists; Carol's, symmetrically, toward Bob's; Ann's none (no
 /// folder was joined by her). Carol writes and Bob reads it. A record without
-/// Carol takes the route at the next notification. With `by_name`, Bob's and
-/// Carol's hosts serve their own namespace's context on their engines and
-/// adopt each other's self-certifying namespace **by name through their own
-/// engines** (`adopt_scoped_via_engine`: the trust context is an Interest
-/// that crosses Bob's forwarder, the link to Ann, Ann's forwarder and her
-/// link to Carol): the test hands them no context and makes no FIB entry, so
-/// each hop has the route the links installed or the Interest dies there
-/// ("no route for …").
-async fn g11(faulty: bool, by_name: bool) {
+/// Carol takes the route at the next notification. Bob's and Carol's hosts
+/// serve their own namespace's context on their engines and adopt each
+/// other's self-certifying namespace **by name through their own engines**
+/// (`adopt_scoped_via_engine`: the trust context is an Interest that crosses
+/// Bob's forwarder, the link to Ann, Ann's forwarder and her link to Carol):
+/// the test hands them no context and makes no FIB entry, so each hop has the
+/// route the links installed or the Interest dies there ("no route for …").
+async fn g11(faulty: bool) {
     let alice = Person::new("/alice").await;
     let bobs = Person::self_certifying([0xb2; 32]).await;
     let carols = Person::self_certifying([0xc2; 32]).await;
-    let named = Setup {
-        scoped_by_name: by_name,
-        ..Setup::dialer()
-    };
     let ann = embedded(&alice, common::ANN, Setup::inviter()).await;
-    let bob = embedded(&bobs, &bobs.device("phone"), named.clone()).await;
-    let carol = embedded(&carols, &carols.device("phone"), named).await;
+    let bob = embedded(&bobs, &bobs.device("phone"), Setup::dialer()).await;
+    let carol = embedded(&carols, &carols.device("phone"), Setup::dialer()).await;
     let folder = n(common::FOLDER);
     if faulty {
         inject(&[&ann, &bob, &carol]);
@@ -1051,15 +1046,12 @@ async fn g11(faulty: bool, by_name: bool) {
         "bob's FIB: {:?}",
         routed_over(&bob, ann.key)
     );
-    // (Without the test host's own group routes, which are cost 0 on the same
-    // entry, the sync group has the joiner's route.)
-    if by_name {
-        assert_eq!(
-            fib_cost(&bob, &sync_group(&carols.ns), face_of(&bob, ann.key)),
-            Some(JOINED_ROUTE_COST),
-            "bob's FIB does not route Carol's sync group over his link to Ann"
-        );
-    }
+    // The sync group has the joiner's route.
+    assert_eq!(
+        fib_cost(&bob, &sync_group(&carols.ns), face_of(&bob, ann.key)),
+        Some(JOINED_ROUTE_COST),
+        "bob's FIB does not route Carol's sync group over his link to Ann"
+    );
     // Ann's grant link to Carol routes Carol's public names outside her
     // devices (the trust context), so Ann's forwarder can relay Bob's fetch.
     until(
@@ -1122,33 +1114,21 @@ fn inject(devices: &[&Embedded]) {
     let _ = devices;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn g11_bob_is_routed_carols_namespace_and_reads_carol_through_ann() {
-    g11(false, false).await;
-}
-
-/// G11 with the conformance's FAULTY profile on every link (drops,
-/// duplicates, forgeries, delays, reordering): the routes are the same.
-#[cfg(feature = "fault-injection")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn g11_faulty_bob_is_routed_carols_namespace_and_reads_carol_through_ann() {
-    g11(true, false).await;
-}
-
 /// G11 as ndf's host does it: Bob adopts Carol's namespace by name through his
 /// own engine, over the route his links installed toward her namespace and
 /// the one Ann's link to Carol gives her forwarder for the namespace's trust
 /// context.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn g11_bob_fetches_carols_context_by_name_through_the_joiners_route_and_anns() {
-    g11(false, true).await;
+    g11(false).await;
 }
 
-/// The same under the conformance's FAULTY profile.
+/// G11 with the conformance's FAULTY profile on every link (drops,
+/// duplicates, forgeries, delays, reordering): the routes are the same.
 #[cfg(feature = "fault-injection")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn g11_faulty_bob_fetches_carols_context_by_name_through_the_joiners_route_and_anns() {
-    g11(true, true).await;
+    g11(true).await;
 }
 
 /// A link that goes down loses the route with its face, and the link made
@@ -1320,13 +1300,9 @@ async fn a_reader_joiner_is_routed_the_namespace_and_not_the_group_until_a_recor
     let alice = Person::new("/alice").await;
     let bobs = Person::self_certifying([0xb2; 32]).await;
     let carols = Person::self_certifying([0xc2; 32]).await;
-    let named = Setup {
-        scoped_by_name: true,
-        ..Setup::dialer()
-    };
     let ann = embedded(&alice, common::ANN, Setup::inviter()).await;
-    let bob = embedded(&bobs, &bobs.device("phone"), named.clone()).await;
-    let carol = embedded(&carols, &carols.device("phone"), named).await;
+    let bob = embedded(&bobs, &bobs.device("phone"), Setup::dialer()).await;
+    let carol = embedded(&carols, &carols.device("phone"), Setup::dialer()).await;
     let folder = n(common::FOLDER);
     let group = sync_group(&carols.ns);
     invited(&ann, &bob, Role::Reader).await;
@@ -1368,4 +1344,45 @@ async fn a_reader_joiner_is_routed_the_namespace_and_not_the_group_until_a_recor
     })
     .await;
     assert_eq!(bob.sink.ever_joined(), vec![carols.ns.clone()]);
+}
+
+/// R11 (TO-NDN-WORKSPACE-6): two people, each made by `ndn_namespace::root::init`
+/// (self-certifying, CA-issued device certificates), strangers to each other:
+/// neither device holds the other's namespace, nothing routes either namespace,
+/// and the only link between the devices is the one Bob dials by Ann's code (an
+/// introduction link, which carries the introduction's names and nothing else).
+/// Ann's device adopts Bob from what his ask carries, and Bob's adopts Ann from
+/// what her answer carries, each checked against the self-certifying name; Bob
+/// joins, writes, and Ann reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_self_certifying_stranger_joins_over_the_introduction_link_alone() {
+    let annes = Person::self_certifying([0xa3; 32]).await;
+    let bobs = Person::self_certifying([0xb3; 32]).await;
+    let ann = embedded(&annes, &annes.device("desk"), Setup::inviter()).await;
+    let bob = embedded(&bobs, &bobs.device("phone"), Setup::dialer()).await;
+    assert!(ann.validator.keyring().held(&bobs.ns).is_none());
+    assert!(bob.validator.keyring().held(&annes.ns).is_none());
+    assert!(bob.links.report().links.is_empty() && ann.links.report().links.is_empty());
+
+    let folder = n(&format!("{}/32=data/notebook", annes.ns));
+    common::shared(&ann, &folder).await;
+    let code = common::offer_of(&ann, &folder, Role::Writer).await;
+    let joined = common::joins(&bob, &code.link, Duration::from_secs(30))
+        .await
+        .unwrap_or_else(|e| panic!("the join failed: {e} ({:?})", e.next()));
+    assert_eq!(joined.role, Role::Writer);
+    assert!(ann.validator.keyring().held(&bobs.ns).is_some());
+    assert!(bob.validator.keyring().held(&annes.ns).is_some());
+    assert_eq!(
+        bob.links.report().links.len(),
+        1,
+        "bob has a link other than the one to ann"
+    );
+
+    let written = folder.clone().append("from-bob");
+    puts(&bob, &written, text("bob writes"), LONG).await;
+    until("ann reads bob's note", LONG, async || {
+        reads(&ann, &written, "bob writes").await
+    })
+    .await;
 }

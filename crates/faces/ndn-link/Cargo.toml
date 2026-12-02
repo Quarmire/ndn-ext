@@ -69,6 +69,9 @@ ndn-sync   = { workspace = true, features = ["store-fjall"] }
 # tests/common: the test host's `#[async_trait]` impls.
 async-trait = { workspace = true }
 ndn-namespace = { workspace = true }
+# tests/common: a self-certifying person is made by `ndn_namespace::root::init` in a PIB of its
+# own, and each device keeps the trust contexts it adopts in a directory of its own.
+tempfile = "3"
 ndn-trust-envelope = { workspace = true }
 # tests/joiner.rs: a host adopts another writer's namespace by name through its engine.
 ndn-identity = { path = "../../../../ndn-rs/crates/security/ndn-identity" }

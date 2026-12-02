@@ -76,6 +76,30 @@ impl ContextStore for FirstVersion {
     fn stored_cut_manifests(&self, _namespace: &Name) -> Result<Vec<Bytes>, String> {
         Ok(Vec::new())
     }
+
+    fn mark_offline_genesis(&self, namespace: &Name) -> Result<String, String> {
+        Err(format!(
+            "{namespace}'s offline genesis is not marked here: the test keeps its own namespace only"
+        ))
+    }
+
+    fn offline_genesis_marks(&self) -> Result<Vec<Name>, String> {
+        Ok(Vec::new())
+    }
+
+    fn clear_offline_genesis(&self, _namespace: &Name) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn forget(&self, namespace: &Name) -> Result<Option<String>, String> {
+        Err(format!(
+            "{namespace} is not forgotten here: the test publishes the versions it holds"
+        ))
+    }
+
+    fn unfinished_forgets(&self) -> Result<Vec<Name>, String> {
+        Ok(Vec::new())
+    }
 }
 
 /// What a device serves for its self-certifying namespace `ns`: `genesis` and

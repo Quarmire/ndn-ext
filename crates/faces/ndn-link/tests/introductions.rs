@@ -239,17 +239,20 @@ struct Host {
 }
 
 impl InviteHost for Host {
-    fn anchor(&self) -> Option<Bytes> {
-        Some(self.anchor.clone())
+    fn anchor(&self) -> Option<ndn_invite::Anchor> {
+        Some(ndn_invite::Anchor {
+            context: self.anchor.clone(),
+            lineage: Vec::new(),
+        })
     }
 
-    fn adopt<'a>(&'a self, link: &'a TrustEnvelope) -> Adopting<'a> {
+    fn adopt<'a>(&'a self, adoption: &'a ndn_invite::Adoption) -> Adopting<'a> {
         Box::pin(async move {
             let TrustEnvelope::Anchor {
                 namespace: Some(ns),
                 context_data: Some(data),
                 ..
-            } = link
+            } = adoption.link()
             else {
                 return Err("not an inline anchor link".into());
             };
