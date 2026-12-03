@@ -124,13 +124,25 @@ pub trait Introductions: Send + Sync {
     }
 }
 
-/// The pairing codes a device running its namespace's CA has open (ndn-rs pairing.md §5): the
+/// The pairing codes a device running its namespace's CA makes (ndn-rs pairing.md §5): the
 /// other condition, beside an open offer, under which it takes a stranger's first contact
-/// (§8.6). The host gives it to [`Links::set_pairing_codes`]; for a host running
-/// `ndn_namespace::ca_host` it is the CA's `Pairing`.
+/// (§8.6) and admits an enrollment link at its CA (§8.1). The host gives it to
+/// [`Links::set_pairing_codes`]; for a host running `ndn_namespace::ca_host` it is the CA's
+/// `Pairing`.
 pub trait PairingCodes: Send + Sync {
     /// The prefixes `<ns>/CA/32=hint` of the CAs with a code open now; empty when none is.
     fn open_hints(&self) -> Vec<Name>;
+
+    /// The exact record names `<ns>/CA/32=hint/<T>` of every code the CA still lists, open or
+    /// ended (used, expired, withdrawn) within its store's retention: a first contact may ask
+    /// for these and nothing wider, so the signed record saying a code ended reaches its
+    /// joiner. `T` derives one-way from the code's secret, so only a code holder can name it.
+    fn listed_hints(&self) -> Vec<Name>;
+
+    /// Whether the device of link key `peer` has a pairing request at `ns`'s CA, made from a
+    /// code, still pending within that code's life: what keeps its enrollment link at the CA
+    /// up after the code was used, until it fetched the decision.
+    fn has_pending_from_code(&self, ns: &Name, peer: &KeyFingerprint) -> bool;
 }
 
 #[cfg(feature = "engine")]
@@ -138,10 +150,19 @@ impl PairingCodes for ndn_namespace::pair::ca::Pairing {
     fn open_hints(&self) -> Vec<Name> {
         self.open_hint_prefix().into_iter().collect()
     }
+
+    fn listed_hints(&self) -> Vec<Name> {
+        ndn_namespace::pair::ca::Pairing::listed_hints(self)
+    }
+
+    fn has_pending_from_code(&self, ns: &Name, peer: &KeyFingerprint) -> bool {
+        self.hint_prefix().is_some_and(|hints| hints.has_prefix(ns))
+            && ndn_namespace::pair::ca::Pairing::has_pending_from_code(self, &peer.0)
+    }
 }
 
-/// The introduction surface open while an offer **or** a pairing code is: it carries what the
-/// offers carry and, while a code is open, its record's names, nothing more (§8.6).
+/// The introduction surface open while an offer is open **or** a code is listed: it carries
+/// what the offers carry and the exact record names of the listed codes, nothing more (§8.6).
 struct OffersOrCodes {
     offers: Option<Arc<dyn Introductions>>,
     codes: Arc<dyn PairingCodes>,
@@ -149,16 +170,13 @@ struct OffersOrCodes {
 
 impl OffersOrCodes {
     fn code_carries(&self, name: &Name) -> bool {
-        self.codes
-            .open_hints()
-            .iter()
-            .any(|hint| name.has_prefix(hint))
+        self.codes.listed_hints().iter().any(|hint| hint == name)
     }
 }
 
 impl Introductions for OffersOrCodes {
     fn open(&self) -> bool {
-        self.offers.as_ref().is_some_and(|o| o.open()) || !self.codes.open_hints().is_empty()
+        self.offers.as_ref().is_some_and(|o| o.open()) || !self.codes.listed_hints().is_empty()
     }
 
     fn carries(&self, name: &Name) -> bool {
@@ -223,10 +241,11 @@ impl Links {
         *self.introductions.lock() = Some(surface);
     }
 
-    /// This device runs its namespace's CA and makes pairing codes: while one is open
-    /// ([`PairingCodes::open_hints`]) it takes introduction links from devices it does not know,
-    /// as while an offer is open, carrying the code's record (`<ns>/CA/32=hint/…`) besides what
-    /// open offers carry. Call it once, on the device that makes codes.
+    /// This device runs its namespace's CA and makes pairing codes: while one is listed
+    /// ([`PairingCodes::listed_hints`], open or ended) it takes introduction links from devices
+    /// it does not know, as while an offer is open, carrying exactly the listed codes' records
+    /// (`<ns>/CA/32=hint/<T>`) besides what open offers carry. Call it once, on the device that
+    /// makes codes.
     pub fn set_pairing_codes(&self, codes: Arc<dyn PairingCodes>) {
         *self.pairing_codes.lock() = Some(codes);
     }
@@ -289,6 +308,7 @@ impl Links {
             grant: None,
             follows: Vec::new(),
             ca: Vec::new(),
+            end: Arc::default(),
         })
     }
 
@@ -1047,12 +1067,22 @@ mod tests {
         assert!(joiner.links.report().links.is_empty());
     }
 
-    /// A CA device's open pairing codes: the record prefixes it names.
-    struct Codes(Mutex<Vec<Name>>);
+    /// A CA device's pairing codes: the record prefixes of the open ones, the record names of
+    /// the listed ones (open or ended).
+    struct Codes {
+        open: Mutex<Vec<Name>>,
+        listed: Mutex<Vec<Name>>,
+    }
 
     impl PairingCodes for Codes {
         fn open_hints(&self) -> Vec<Name> {
-            self.0.lock().clone()
+            self.open.lock().clone()
+        }
+        fn listed_hints(&self) -> Vec<Name> {
+            self.listed.lock().clone()
+        }
+        fn has_pending_from_code(&self, _: &Name, _: &KeyFingerprint) -> bool {
+            false
         }
     }
 
@@ -1064,7 +1094,10 @@ mod tests {
     async fn same_lan_code_via_intro_surface_union() {
         let cancel = CancellationToken::new();
         let laptop = party(11, true, false, &cancel);
-        let codes = Arc::new(Codes(Mutex::new(vec![n("/home/CA/32=hint")])));
+        let codes = Arc::new(Codes {
+            open: Mutex::new(vec![n("/home/CA/32=hint")]),
+            listed: Mutex::new(vec![n("/home/CA/32=hint/t")]),
+        });
         laptop
             .links
             .set_pairing_codes(Arc::clone(&codes) as Arc<dyn PairingCodes>);
@@ -1081,6 +1114,9 @@ mod tests {
             "/home/CA/INFO",
             "/home/CA/32=intro/x",
             "/intro/offer",
+            "/home/CA/32=hint/other",
+            "/home/CA/32=hint/t/more",
+            "/home/CA/32=hint",
         ] {
             assert!(!surface.carries(&n(refused)), "{refused} is not carried");
         }
@@ -1105,8 +1141,10 @@ mod tests {
         })
         .await;
 
-        // The code is used: no offer and no code open, a stranger is refused.
-        codes.0.lock().clear();
+        // The code ended and the CA no longer lists it: no offer and no code, a stranger is
+        // refused.
+        codes.open.lock().clear();
+        codes.listed.lock().clear();
         assert!(laptop.links.introduction_surface().is_none());
         let other = party(13, false, false, &cancel);
         other
@@ -1115,5 +1153,46 @@ mod tests {
             .await
             .expect_err("no code is open: a stranger is refused");
         assert!(other.links.report().links.is_empty());
+    }
+
+    /// R25: a code that ended (used, expired, withdrawn) but that the CA still lists keeps the
+    /// first contact for exactly its record name, so the signed record saying why it ended
+    /// reaches the joiner; no other name of the CA is carried.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ended_listed_code_admits_a_first_contact_for_its_record_alone() {
+        let cancel = CancellationToken::new();
+        let laptop = party(14, true, false, &cancel);
+        let codes = Arc::new(Codes {
+            open: Mutex::new(Vec::new()),
+            listed: Mutex::new(vec![n("/home/CA/32=hint/ended")]),
+        });
+        laptop
+            .links
+            .set_pairing_codes(Arc::clone(&codes) as Arc<dyn PairingCodes>);
+        let surface = laptop
+            .links
+            .introduction_surface()
+            .expect("an ended code is still listed: the surface is open for its record");
+        assert!(surface.carries(&n("/home/CA/32=hint/ended")));
+        for refused in [
+            "/home/CA/32=hint/other",
+            "/home/CA/32=hint/ended/more",
+            "/home/CA/NEW",
+            "/home/KEY/k",
+        ] {
+            assert!(!surface.carries(&n(refused)), "{refused} is not carried");
+        }
+        let phone = party(15, false, false, &cancel);
+        let proved = phone
+            .links
+            .dial_first(
+                n("/home/CA"),
+                laptop.addr.unwrap(),
+                Duration::from_secs(10),
+                vec![n("/home/CA/32=hint")],
+            )
+            .await
+            .unwrap_or_else(|e| panic!("the ended code's record is reachable: {e:?}"));
+        assert_eq!(proved, laptop.key);
     }
 }

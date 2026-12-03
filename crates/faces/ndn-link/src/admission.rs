@@ -260,6 +260,48 @@ pub(crate) struct Admitted {
     /// holds on this link ([`CaHolding`]): routed toward it on a full link
     /// of an identified device of that namespace, and on no other link.
     pub(crate) ca: Vec<CaHolding>,
+    /// What closes the link from its own scope once the reason it was admitted for is gone
+    /// (an enrollment link at this device's CA, §8.1): bound to the link once it is up.
+    pub(crate) end: Arc<LinkEnd>,
+}
+
+/// Closes a link from inside its scope: the scope finds, at a packet, that what admitted the
+/// link no longer holds, drops the packet and ends the link
+/// ([`end`](Self::end)). The link's handle is bound once the link is up
+/// ([`bind`](Self::bind)); an end found before that closes it at once when bound.
+#[derive(Default)]
+pub(crate) struct LinkEnd {
+    handle: std::sync::OnceLock<ndn_face_quic::LinkHandle>,
+    ended: std::sync::atomic::AtomicBool,
+    why: std::sync::OnceLock<String>,
+}
+
+impl LinkEnd {
+    /// The link is up: its handle closes it at [`end`](Self::end), or now if it has ended.
+    pub(crate) fn bind(&self, handle: ndn_face_quic::LinkHandle) {
+        let _ = self.handle.set(handle);
+        if self.is_ended() {
+            self.close();
+        }
+    }
+
+    /// Ends the link, telling the peer `why` (once; later ends add nothing).
+    pub(crate) fn end(&self, why: impl FnOnce() -> String) {
+        if !self.ended.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let _ = self.why.set(why());
+            self.close();
+        }
+    }
+
+    pub(crate) fn is_ended(&self) -> bool {
+        self.ended.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn close(&self) {
+        if let (Some(handle), Some(why)) = (self.handle.get(), self.why.get()) {
+            handle.close(CloseReason::NotServed, why);
+        }
+    }
 }
 
 impl Admitted {
@@ -367,16 +409,16 @@ impl Judge<'_> {
         )
     }
 
-    /// The namespaces this relay admits enrollment links for: held ones
+    /// The namespaces this relay admits the enrollment link of key `peer` for: held ones
     /// whose link policy allows them and whose trust context names a CA
     /// endpoint, where this device holds a certificate of a role the policy
-    /// lets relay, or runs the namespace's CA and has a pairing code of it
-    /// open ([`PairingCodes::open_hints`](crate::introduce::PairingCodes)):
+    /// lets relay, or runs the namespace's CA and a pairing code of it is open
+    /// or `peer` has a request from a code pending there ([`ca_admits`]):
     /// that enrollment then ends at its CA ([`Self::relays_enrollment`]).
     /// `Err`: why none, for the refusal
     /// ([`NO_ENROLLMENT_LINK`](code::NO_ENROLLMENT_LINK), one cause per
     /// namespace).
-    fn enrollment_namespaces(&self) -> Result<Vec<Name>, LinkDetail> {
+    fn enrollment_namespaces(&self, peer: &KeyFingerprint) -> Result<Vec<Name>, LinkDetail> {
         let mut namespaces = Vec::new();
         let mut why_not = Vec::new();
         let runs_ca: Vec<Name> = self
@@ -413,17 +455,17 @@ impl Judge<'_> {
             }
             match self.own_role_in(ns) {
                 Some(role) if policy.allows_relay(role.as_str()) => namespaces.push(ns.clone()),
-                _ if runs_ca.contains(ns) && self.has_open_code(ns) => namespaces.push(ns.clone()),
+                _ if runs_ca.contains(ns)
+                    && self
+                        .pairing_codes
+                        .as_deref()
+                        .is_some_and(|codes| ca_admits(codes, ns, peer)) =>
+                {
+                    namespaces.push(ns.clone())
+                }
                 _ if runs_ca.contains(ns) => why_not.push(
-                    LinkDetail::new(
-                        code::ENROLLMENT_CA_NO_OPEN_CODE,
-                        format!(
-                            "this device runs {ns}'s CA but has no pairing code of it open, and \
-                             its role may not relay; make a pairing code on it, or enroll over a \
-                             relay of {ns}"
-                        ),
-                    )
-                    .with("namespace", ns),
+                    LinkDetail::new(code::ENROLLMENT_CA_NO_OPEN_CODE, no_open_code_text(ns))
+                        .with("namespace", ns),
                 ),
                 Some(role) => why_not.push(
                     LinkDetail::new(
@@ -477,13 +519,6 @@ impl Judge<'_> {
             (Some(ctx), Some(role)) => ctx.link_policy().allows_relay(role.as_str()),
             _ => false,
         }
-    }
-
-    /// Whether a pairing code of `ns`'s CA is open on this device.
-    fn has_open_code(&self, ns: &Name) -> bool {
-        self.pairing_codes
-            .as_ref()
-            .is_some_and(|codes| codes.open_hints().iter().any(|hint| hint.has_prefix(ns)))
     }
 
     /// The introduction surface of this device while an offer is open
@@ -1354,24 +1389,34 @@ impl Judge<'_> {
             },
             Some(Enrollment::Relay(namespaces, introductions)) => {
                 let keyring = Arc::clone(self.keyring());
-                let scoped = namespaces.clone();
                 let introduced = introductions.clone();
                 // A namespace this device does not relay enrollments in (it was
-                // admitted as its CA's device, with a code open): the peer's
-                // Interests reach only its CA, under the CA endpoints or hinted
-                // toward them (the issued certificate's fetch). Nothing of it
-                // goes on through this device's routes.
+                // admitted as its CA's device, with a code open or a request of
+                // the peer's from a code pending): the peer's Interests reach only
+                // its CA, under the CA endpoints or hinted toward them (the issued
+                // certificate's fetch), and only while that still holds, judged at
+                // every packet. Nothing of it goes on through this device's routes.
                 let (relayed, at_ca): (Vec<Name>, Vec<Name>) = namespaces
                     .iter()
                     .cloned()
                     .partition(|ns| self.relays_enrollment(ns));
-                let interests_in = (!at_ca.is_empty()).then(|| {
+                let at_ca = Arc::new(AtCa {
+                    ends_link: relayed.is_empty(),
+                    namespaces: at_ca,
+                    codes: self.pairing_codes.clone(),
+                    peer: admitted.fingerprint,
+                    end: Arc::clone(&admitted.end),
+                });
+                let relayed = Arc::new(relayed);
+                let interests_in = (!at_ca.namespaces.is_empty()).then(|| {
                     let keyring = Arc::clone(self.keyring());
                     let introduced = introductions.clone();
+                    let relayed = Arc::clone(&relayed);
+                    let at_ca = Arc::clone(&at_ca);
                     ndn_face_quic::InterestsIn {
                         names: Box::new(move |name: &Name| {
                             in_enrollment(&keyring, &relayed, name, true)
-                                || at_ca_endpoint(&keyring, &at_ca, name)
+                                || at_ca.carries(|ns| at_ca_endpoint(&keyring, ns, name))
                                 || introduced.as_ref().is_some_and(|s| s.0.carries(name))
                         }),
                         by_hint: true,
@@ -1385,7 +1430,8 @@ impl Judge<'_> {
                         receives: Carries::Interests,
                         sends: Carries::Answers,
                         names: Box::new(move |name: &Name| {
-                            in_enrollment(&keyring, &scoped, name, true)
+                            in_enrollment(&keyring, &relayed, name, true)
+                                || at_ca.carries(|ns| in_enrollment(&keyring, ns, name, true))
                                 || introduced.as_ref().is_some_and(|s| s.0.carries(name))
                         }),
                         rate: ENROLLMENT_INTERESTS,
@@ -1573,6 +1619,7 @@ fn decide_identified(
         grant: None,
         follows: Vec::new(),
         ca: Vec::new(),
+        end: Arc::default(),
     };
 
     if let Some(p) = &config {
@@ -1711,7 +1758,7 @@ fn decide_identified(
         Err(why) if !key_expected => {
             // A device this relay does not know may enroll over it.
             let no_enrollment_link = if unasked {
-                match judge.enrollment_namespaces() {
+                match judge.enrollment_namespaces(&fingerprint) {
                     Ok(namespaces) => {
                         return Ok(admitted(
                             Vec::new(),
@@ -1929,6 +1976,7 @@ fn serve(
                         grant: None,
                         follows: Vec::new(),
                         ca: Vec::new(),
+                        end: Arc::default(),
                     });
                 }
                 GrantOutcome::No(Some(detail)) => {
@@ -1948,7 +1996,7 @@ fn serve(
             if refusal.reason == CloseReason::NotServed
                 && foreign
                 && unasked
-                && let Ok(namespaces) = judge.enrollment_namespaces()
+                && let Ok(namespaces) = judge.enrollment_namespaces(&fingerprint)
             {
                 refusal.detail.append(
                     ". ",
@@ -1981,6 +2029,7 @@ fn serve(
         grant,
         follows: Vec::new(),
         ca: Vec::new(),
+        end: Arc::default(),
     };
     for (i, (id, quota)) in served.into_iter().enumerate() {
         admitted.identities.push(id);
@@ -2176,6 +2225,70 @@ pub(crate) fn in_enrollment(
             || ctx.is_some_and(|c| c.ca_endpoints().iter().any(|ca| name.has_prefix(ca)))
             || is_key_or_certificate_name(&name.components()[ns.len()..])
     })
+}
+
+/// Whether this device, running `ns`'s CA with a role that may not relay, admits the
+/// enrollment link of key `peer` at its CA: a pairing code of `ns` is open, or `peer` has a
+/// pairing request there made from a code, still pending within that code's life (§8.1).
+pub(crate) fn ca_admits(
+    codes: &dyn crate::introduce::PairingCodes,
+    ns: &Name,
+    peer: &KeyFingerprint,
+) -> bool {
+    codes.open_hints().iter().any(|hint| hint.has_prefix(ns))
+        || codes.has_pending_from_code(ns, peer)
+}
+
+/// Why a device running the CA of `ns` (one namespace or a list) takes no enrollment link of
+/// a peer at it, and what to do (`enrollment-ca-no-open-code`).
+fn no_open_code_text(ns: impl std::fmt::Display) -> String {
+    format!(
+        "this device runs {ns}'s CA but has no pairing code of it open and no pairing request \
+         of yours from a code pending, and its role may not relay; make a pairing code on it and \
+         pair again, or enroll over a relay of {ns}"
+    )
+}
+
+/// The namespaces of an enrollment link this device admitted only as their CA's device
+/// (§8.1): carried while [`ca_admits`] still holds, judged at every packet. Once it holds for
+/// none and the link relays no other namespace, the link is closed.
+struct AtCa {
+    namespaces: Vec<Name>,
+    /// The link relays no namespace besides these: it ends with them.
+    ends_link: bool,
+    codes: Option<Arc<dyn crate::introduce::PairingCodes>>,
+    peer: KeyFingerprint,
+    end: Arc<LinkEnd>,
+}
+
+impl AtCa {
+    /// Whether `within` takes the packet for one of the namespaces that still admit the peer;
+    /// with none left (and nothing else relayed) the link is ended.
+    fn carries(&self, within: impl Fn(&[Name]) -> bool) -> bool {
+        let mut held = false;
+        for ns in &self.namespaces {
+            if self
+                .codes
+                .as_deref()
+                .is_some_and(|codes| ca_admits(codes, ns, &self.peer))
+            {
+                held = true;
+                if within(std::slice::from_ref(ns)) {
+                    return true;
+                }
+            }
+        }
+        if !held && self.ends_link && !self.namespaces.is_empty() {
+            self.end.end(|| {
+                format!(
+                    "{}: {}",
+                    code::ENROLLMENT_CA_NO_OPEN_CODE,
+                    no_open_code_text(list(&self.namespaces))
+                )
+            });
+        }
+        false
+    }
 }
 
 /// Whether `name` is under a CA endpoint the held context of one of
@@ -3051,6 +3164,7 @@ mod tests {
             grant: None,
             follows: Vec::new(),
             ca: Vec::new(),
+            end: Arc::default(),
         };
         assert!(!judge.admission_for(&unidentified).channel.carry);
     }
@@ -3936,21 +4050,53 @@ mod tests {
         }
     }
 
-    /// Pairing codes open on `/<ns>/CA/32=hint` for each of `namespaces`.
-    struct Codes(Vec<Name>);
+    /// Pairing codes open on `/<ns>/CA/32=hint` for each namespace of `open`, and the pairing
+    /// requests made from a code still pending, by namespace and the requesting link key.
+    #[derive(Default)]
+    struct Codes {
+        open: parking_lot::Mutex<Vec<Name>>,
+        pending: parking_lot::Mutex<Vec<(Name, KeyFingerprint)>>,
+    }
+
+    impl Codes {
+        fn open(namespaces: &[&str]) -> Arc<Self> {
+            let codes = Self::default();
+            *codes.open.lock() = namespaces.iter().map(|ns| n(ns)).collect();
+            Arc::new(codes)
+        }
+    }
 
     impl crate::introduce::PairingCodes for Codes {
         fn open_hints(&self) -> Vec<Name> {
-            self.0
+            self.open
+                .lock()
                 .iter()
                 .map(|ns| n(&format!("{ns}/CA/32=hint")))
                 .collect()
+        }
+        fn listed_hints(&self) -> Vec<Name> {
+            self.open
+                .lock()
+                .iter()
+                .map(|ns| n(&format!("{ns}/CA/32=hint/t")))
+                .collect()
+        }
+        fn has_pending_from_code(&self, ns: &Name, peer: &KeyFingerprint) -> bool {
+            self.pending
+                .lock()
+                .iter()
+                .any(|(n, k)| n == ns && k == peer)
         }
     }
 
     /// The admin device `/a/admin/laptop` running A's CA, with pairing codes
     /// open for `codes`.
     async fn ca_device(codes: &[&str]) -> World {
+        ca_device_with(Codes::open(codes)).await
+    }
+
+    /// The admin device `/a/admin/laptop` running A's CA, making the pairing codes `codes`.
+    async fn ca_device_with(codes: Arc<Codes>) -> World {
         let a = namespace("/a", 10).await;
         let keyring = Arc::new(Keyring::new());
         keyring.adopt(Arc::new(a.context())).unwrap();
@@ -3965,8 +4111,85 @@ mod tests {
             Vec::new(),
             ServePolicy::Own,
         );
-        world.pairing_codes = Some(Arc::new(Codes(codes.iter().map(|c| n(c)).collect())));
+        world.pairing_codes = Some(codes);
         world
+    }
+
+    /// R28: an enrollment link a CA device whose role may not relay admitted while a code was
+    /// open lives no longer than the code: once it is withdrawn, the peer's next Interest (for
+    /// the CA, a key, the trust context) is dropped and the link is closed.
+    #[tokio::test]
+    async fn a_ca_device_enrollment_link_ends_with_its_last_code() {
+        let codes = Codes::open(&["/a"]);
+        let world = ca_device_with(Arc::clone(&codes)).await;
+        let judge = world.judge();
+        let admitted =
+            decide_identified(&judge, THEIRS, Err(Unidentified::NoCertificate), None, None)
+                .unwrap();
+        let scope = judge.scoped_admission(&admitted).scope.unwrap();
+        let within = scope.interests_in.as_ref().unwrap();
+        assert!((within.names)(&n("/a/CA/NEW")));
+        assert!(!admitted.end.is_ended());
+
+        codes.open.lock().clear();
+        for name in [
+            "/a/CA/NEW",
+            "/a/CA/32=hint/t",
+            "/a/KEY/root",
+            "/a/admin/laptop/KEY/k",
+        ] {
+            assert!(
+                !((scope.names)(&n(name)) && (within.names)(&n(name))),
+                "{name} is dropped once no code is open"
+            );
+        }
+        assert!(
+            admitted.end.is_ended(),
+            "the enrollment link is closed once no code is open"
+        );
+        let refusal =
+            decide_identified(&judge, THEIRS, Err(Unidentified::NoCertificate), None, None)
+                .err()
+                .expect("no code open, no request pending: no enrollment link");
+        assert!(
+            no_enrollment_causes(&refusal)
+                .iter()
+                .any(|d| d.is(code::ENROLLMENT_CA_NO_OPEN_CODE))
+        );
+    }
+
+    /// R28: a joiner whose pairing request, made from a code, is still pending after the code
+    /// was used keeps reaching the CA for its decision: admitted with no code open, its link
+    /// carries its CA's names until the request is no longer pending. The pending request of
+    /// another key admits nobody else.
+    #[tokio::test]
+    async fn a_joiner_pending_from_a_used_code_still_fetches_its_decision() {
+        let codes = Arc::new(Codes::default());
+        codes.pending.lock().push((n("/a"), THEIRS));
+        let world = ca_device_with(Arc::clone(&codes)).await;
+        let judge = world.judge();
+        let admitted =
+            decide_identified(&judge, THEIRS, Err(Unidentified::NoCertificate), None, None)
+                .expect("its request is pending: its enrollment link is admitted");
+        let scope = judge.scoped_admission(&admitted).scope.unwrap();
+        let within = scope.interests_in.as_ref().unwrap();
+        for name in ["/a/CA/NEW", "/a/CA/CHALLENGE/abc"] {
+            assert!(
+                (scope.names)(&n(name)) && (within.names)(&n(name)),
+                "{name}"
+            );
+        }
+        assert!(!admitted.end.is_ended());
+
+        let other = KeyFingerprint([9; 32]);
+        assert!(
+            decide_identified(&judge, other, Err(Unidentified::NoCertificate), None, None).is_err(),
+            "another key's pending request admits nobody else"
+        );
+
+        codes.pending.lock().clear();
+        assert!(!(within.names)(&n("/a/CA/CHALLENGE/abc")));
+        assert!(admitted.end.is_ended());
     }
 
     /// The causes of a refusal's `no-enrollment-link`.

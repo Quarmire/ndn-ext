@@ -1045,6 +1045,7 @@ impl Links {
         let peer = admitted.peer.and_then(|i| self.peers.get(i));
         let face_id = self.faces.alloc_face_id();
         let link = hs.admit(face_id, MESSAGE_DEADLINE, admission).await?;
+        admitted.end.bind(link.handle.clone());
         let reliability = self.reliable(&admitted, peer.as_deref());
         let link_service: Arc<dyn ndn_transport::LinkService> = if reliability {
             Arc::new(LpLinkService::with_reliability(

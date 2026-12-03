@@ -325,6 +325,7 @@ mod tests {
             grant: None,
             follows: Vec::new(),
             ca: Vec::new(),
+            end: std::sync::Arc::default(),
         }
     }
 
