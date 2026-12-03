@@ -651,7 +651,9 @@ async fn a_saturated_room_eventfd_does_not_slow_the_writer_to_its_backstop() {
 /// writer is rewriting. Every frame it is handed is whole and in order. On x86 a torn copy
 /// cannot be shown by the old code (TSO hides the reordering): the fences make the property hold on
 /// weakly ordered CPUs by construction, and this test is the guard against a regression of the
-/// seqlock's re-check.
+/// seqlock's re-check. The run ends when the reader has checked `FRAMES` frames, never after a
+/// wall-clock time: how many frames a lapped reader gets through in a second depends on the
+/// machine's load, not on the seqlock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_reader_is_never_handed_a_torn_frame_while_the_writer_rewrites_the_lane() {
     let timing = RingTiming {
@@ -664,6 +666,7 @@ async fn a_reader_is_never_handed_a_torn_frame_while_the_writer_rewrites_the_lan
     let r = Arc::new(attach(&w));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     const LEN: usize = 4096;
+    const FRAMES: u64 = 2_000;
     let writer = {
         let (w, stop) = (Arc::clone(&w), Arc::clone(&stop));
         std::thread::spawn(move || {
@@ -681,10 +684,10 @@ async fn a_reader_is_never_handed_a_torn_frame_while_the_writer_rewrites_the_lan
         })
     };
     let reader = {
-        let (r, stop) = (Arc::clone(&r), Arc::clone(&stop));
+        let r = Arc::clone(&r);
         std::thread::spawn(move || {
             let (mut frames, mut gaps, mut last) = (0u64, 0u64, None::<u64>);
-            while !stop.load(Ordering::Relaxed) {
+            while frames < FRAMES {
                 match r.try_recv_stream() {
                     Some(StreamItem::Frame(f)) => {
                         assert_eq!(f.len(), LEN, "a frame of the wrong length: torn");
@@ -710,15 +713,10 @@ async fn a_reader_is_never_handed_a_torn_frame_while_the_writer_rewrites_the_lan
             (frames, gaps)
         })
     };
-    std::thread::sleep(Duration::from_millis(1_000));
+    let (frames, gaps) = reader.join().unwrap();
     stop.store(true, Ordering::Relaxed);
     let written = writer.join().unwrap();
-    let (frames, gaps) = reader.join().unwrap();
     eprintln!("seqlock stress: {written} frames written, {frames} read, {gaps} gaps");
-    assert!(
-        frames > 1_000,
-        "the reader read only {frames} frames: the test did not run"
-    );
 }
 
 /// A cursor ahead of the ring is clamped to the tail: it tells the writer its owner has read

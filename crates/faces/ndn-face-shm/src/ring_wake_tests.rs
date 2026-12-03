@@ -759,8 +759,13 @@ fn a_reader_that_traffic_has_left_is_near_idle_over_a_quiet_second() {
             .unwrap();
         rt.block_on(async move {
             let r = BroadcastReader::from_fds(fds).unwrap();
-            for _ in 0..300 {
-                r.recv().await.expect("a frame");
+            // Until the last frame: a reader the writer laps (a loaded machine) loses some of the
+            // 300 to the ring, and a count of 300 would then wait for frames never published.
+            loop {
+                let f = r.recv().await.expect("a frame");
+                if u32::from_le_bytes(f[8..12].try_into().unwrap()) == 299 {
+                    break;
+                }
             }
             let (cpu0, parks0) = (thread_cpu_ns(), r.parks());
             let quiet = tokio::time::timeout(Duration::from_secs(1), r.recv()).await;
