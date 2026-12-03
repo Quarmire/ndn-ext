@@ -1065,28 +1065,38 @@ unsafe fn ring_push_batch(
     to_push
 }
 
-/// A ring whose cursors say something no correct producer and consumer can have
-/// written: more unread slots than the ring has. Either cursor lives in memory the
-/// peer can write, so a peer that sets the tail (or the head) far off — `head + 2^31` —
-/// would otherwise make the consumer pop garbage slots forever.
+/// A ring holding something no correct producer and consumer can have written: more
+/// unread slots than the ring has, or a record longer than its slot. The cursors and the
+/// slots live in memory the peer can write, so a peer that sets the tail (or the head) far
+/// off — `head + 2^31` — would otherwise make the consumer pop garbage slots forever, and
+/// one that writes a length over the slot would hand up a packet it never sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RingCorrupt {
-    head: u32,
-    tail: u32,
-    capacity: u32,
+enum RingCorrupt {
+    Cursors { head: u32, tail: u32, capacity: u32 },
+    Length { len: u32, slot_size: u32 },
 }
 
 impl std::fmt::Display for RingCorrupt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the ring's read cursor is {} and its write cursor {}: {} unread slots in a ring of \
-             {}, which no correct peer writes — the peer corrupted the ring (or is hostile), so \
-             the face is closed; restart the peer and let it reconnect",
-            self.head,
-            self.tail,
-            self.tail.wrapping_sub(self.head),
-            self.capacity,
+        match *self {
+            RingCorrupt::Cursors {
+                head,
+                tail,
+                capacity,
+            } => write!(
+                f,
+                "the ring's read cursor is {head} and its write cursor {tail}: {} unread slots \
+                 in a ring of {capacity}",
+                tail.wrapping_sub(head),
+            )?,
+            RingCorrupt::Length { len, slot_size } => write!(
+                f,
+                "a record in the ring says its length is {len} octets but its slot holds {slot_size}"
+            )?,
+        }
+        f.write_str(
+            ", which no correct peer writes — the peer corrupted the ring (or is hostile), so the \
+             face is closed; restart the peer and let it reconnect",
         )
     }
 }
@@ -1097,7 +1107,7 @@ impl std::fmt::Display for RingCorrupt {
 fn ring_unread(h: u32, t: u32, capacity: u32) -> Result<u32, RingCorrupt> {
     let n = t.wrapping_sub(h);
     if n > capacity {
-        return Err(RingCorrupt {
+        return Err(RingCorrupt::Cursors {
             head: h,
             tail: t,
             capacity,
@@ -1106,7 +1116,18 @@ fn ring_unread(h: u32, t: u32, capacity: u32) -> Result<u32, RingCorrupt> {
     Ok(n)
 }
 
-/// `Ok(None)` if empty; `Err` if the cursors are out of range (see [`RingCorrupt`]).
+/// The payload length a slot's record word gives, or why it cannot be believed: a length
+/// over the slot is one the peer wrote, refused rather than cut to the slot.
+fn record_len(word: u32, slot_size: u32) -> Result<usize, RingCorrupt> {
+    let len = word & RECORD_LEN_MAX;
+    if len > slot_size {
+        return Err(RingCorrupt::Length { len, slot_size });
+    }
+    Ok(len as usize)
+}
+
+/// `Ok(None)` if empty; `Err` if the cursors or the head record's length are out of range
+/// (see [`RingCorrupt`]).
 ///
 /// # Safety
 /// Same as [`ring_push`].
@@ -1131,7 +1152,7 @@ unsafe fn ring_pop(
     let slot = unsafe { base.add(ring_off + idx * slot_stride(slot_size)) };
 
     let word = unsafe { (slot as *const u32).read_unaligned() };
-    let len = ((word & RECORD_LEN_MAX) as usize).min(slot_size as usize);
+    let len = record_len(word, slot_size)?;
     let data = unsafe { Bytes::copy_from_slice(std::slice::from_raw_parts(slot.add(4), len)) };
 
     head_a.store(h.wrapping_add(1), Ordering::Release);
@@ -1143,7 +1164,8 @@ unsafe fn ring_pop(
 /// [`ring_pop`]). The borrow is confined to `f`'s execution and head is advanced
 /// only after `f` returns, so the single producer cannot overwrite the slot
 /// mid-read (it cannot reuse this index until head passes it). `Ok(None)` if empty,
-/// and then the closure is left in the `Option` untouched; `Err` if the cursors are out of range.
+/// and then the closure is left in the `Option` untouched; `Err` if the cursors or the head
+/// record's length are out of range.
 /// With `refuse_flags`, a head record whose user flags are not 0 is left in place, `f`
 /// untouched, and `Ok(Some(Err(flags)))` says so (an NDN path closes its face on it).
 ///
@@ -1181,7 +1203,7 @@ unsafe fn ring_peek_consume<R, F: FnOnce(&[u8]) -> R>(
     if refuse_flags && flags != 0 {
         return Ok(Some(Err(flags)));
     }
-    let len = ((word & RECORD_LEN_MAX) as usize).min(slot_size as usize);
+    let len = record_len(word, slot_size)?;
     let out = {
         let view = unsafe { std::slice::from_raw_parts(slot.add(4), len) };
         (f.take().expect("a consume closure is called once"))(view)
@@ -4269,6 +4291,29 @@ mod tests {
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         assert!(flags >= 0, "F_GETFD: {}", std::io::Error::last_os_error());
         flags & libc::FD_CLOEXEC != 0
+    }
+
+    /// A record's length word lives in memory the peer writes: one longer than the slot is
+    /// refused as a corrupt ring (the face closes and says why), never cut to the slot and
+    /// delivered as a packet the peer did not send — in both the copying and borrowing pop.
+    #[test]
+    fn a_length_word_over_the_slot_is_a_corrupt_ring() {
+        let (capacity, slot_size) = (4u32, 64u32);
+        let words = (16 + capacity as usize * slot_stride(slot_size)) / 4;
+        let mut mem = vec![0u32; words];
+        let base = mem.as_mut_ptr() as *mut u8;
+        unsafe {
+            assert!(ring_push(base, 16, 0, 4, capacity, slot_size, b"hello", 0));
+            (base.add(16) as *mut u32).write_unaligned(slot_size + 1);
+            let popped = ring_pop(base, 16, 0, 4, capacity, slot_size);
+            let why = popped
+                .expect_err("a length over the slot is refused")
+                .to_string();
+            assert!(why.contains("length") && why.contains("restart"), "{why}");
+            let mut f = Some(|_: &[u8]| ());
+            let peeked = ring_peek_consume(base, 16, 0, 4, capacity, slot_size, false, &mut f);
+            assert!(peeked.is_err(), "the borrowing pop refuses it too");
+        }
     }
 
     /// The post-receive step that non-Linux targets rely on (they have no `MSG_CMSG_CLOEXEC`):
