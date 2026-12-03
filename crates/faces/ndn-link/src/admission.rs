@@ -2236,7 +2236,7 @@ pub(crate) fn ca_admits(
     ns: &Name,
     peer: &KeyFingerprint,
 ) -> bool {
-    codes.code_open_for(ns) || codes.code_request_for(ns, peer).is_some()
+    codes.code_open_for(ns) || !codes.code_requests_for(ns, peer).is_empty()
 }
 
 /// Why a device running the CA of `ns` (one namespace or a list) takes no enrollment link of
@@ -2291,21 +2291,22 @@ impl AtCa {
                     Filter::Scope => in_enrollment(&self.keyring, ns_only, name, true),
                     Filter::Interests => at_ca_endpoint(&self.keyring, ns_only, name),
                 }
-            } else if let Some(request) = codes.code_request_for(ns, &self.peer) {
-                held = true;
-                name.has_prefix(&request.status)
-                    || name.has_prefix(&request.new)
-                    || name.has_prefix(&request.challenge)
-                    // The CA's own key and certificates: what validates the issued one.
-                    || under_ca_key(&self.keyring, ns, name)
-                    || match filter {
-                        Filter::Scope => name.has_prefix(&request.key),
-                        // A hint delegation toward the CA: the Interest's name itself is
-                        // judged by the scope's names, which take the requested key's alone.
-                        Filter::Interests => at_ca_endpoint(&self.keyring, ns_only, name),
-                    }
             } else {
-                false
+                let requests = codes.code_requests_for(ns, &self.peer);
+                held |= !requests.is_empty();
+                requests.iter().any(|request| {
+                    name.has_prefix(&request.status)
+                        || name.has_prefix(&request.new)
+                        || name.has_prefix(&request.challenge)
+                        // The CA's own key and certificates: what validates the issued one.
+                        || under_ca_key(&self.keyring, ns, name)
+                        || match filter {
+                            Filter::Scope => name.has_prefix(&request.key),
+                            // A hint delegation toward the CA: the Interest's name itself is
+                            // judged by the scope's names, which take the requested key's alone.
+                            Filter::Interests => at_ca_endpoint(&self.keyring, ns_only, name),
+                        }
+                })
             };
             if carried {
                 return true;
@@ -4135,16 +4136,17 @@ mod tests {
         fn any_listed(&self) -> bool {
             !self.open.lock().is_empty()
         }
-        fn code_request_for(
+        fn code_requests_for(
             &self,
             ns: &Name,
             peer: &KeyFingerprint,
-        ) -> Option<crate::introduce::CodeRequest> {
+        ) -> Vec<crate::introduce::CodeRequest> {
             self.requests
                 .lock()
                 .iter()
-                .find(|(n, k, _)| n == ns && k == peer)
+                .filter(|(n, k, _)| n == ns && k == peer)
                 .map(|(_, _, r)| r.clone())
+                .collect()
         }
     }
 

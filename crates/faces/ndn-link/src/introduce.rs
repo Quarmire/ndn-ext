@@ -145,11 +145,12 @@ pub trait PairingCodes: Send + Sync {
     /// surface is open.
     fn any_listed(&self) -> bool;
 
-    /// The pairing request at `ns`'s CA (`ns` equal to its namespace) made from a code whose
-    /// joiner named, in its signed challenge, the link key `peer` as its own: while it is
-    /// pending (until the code's expiry) or decided and its decision still kept. What the
-    /// enrollment link of `peer` at the CA then carries ([`CodeRequest`]).
-    fn code_request_for(&self, ns: &Name, peer: &KeyFingerprint) -> Option<CodeRequest>;
+    /// Every pairing request at `ns`'s CA (`ns` equal to its namespace) made from a code whose
+    /// joiner named, in its challenge, the link key `peer` as its own: while it is pending
+    /// (until the code's expiry) or decided and its decision still kept. A device that paired
+    /// again holds several; the enrollment link of `peer` at the CA then carries what any of
+    /// them allows ([`CodeRequest`]).
+    fn code_requests_for(&self, ns: &Name, peer: &KeyFingerprint) -> Vec<CodeRequest>;
 }
 
 /// What a joiner whose request a code made still needs of the CA after the code was used
@@ -181,13 +182,16 @@ impl PairingCodes for ndn_namespace::pair::ca::Pairing {
         ndn_namespace::pair::ca::Pairing::any_listed(self)
     }
 
-    fn code_request_for(&self, ns: &Name, peer: &KeyFingerprint) -> Option<CodeRequest> {
-        ndn_namespace::pair::ca::Pairing::code_request_for(self, ns, &peer.0).map(|r| CodeRequest {
-            status: r.status,
-            key: r.key,
-            new: r.new,
-            challenge: r.challenge,
-        })
+    fn code_requests_for(&self, ns: &Name, peer: &KeyFingerprint) -> Vec<CodeRequest> {
+        ndn_namespace::pair::ca::Pairing::code_requests_for(self, ns, &peer.0)
+            .into_iter()
+            .map(|r| CodeRequest {
+                status: r.status,
+                key: r.key,
+                new: r.new,
+                challenge: r.challenge,
+            })
+            .collect()
     }
 }
 
@@ -272,7 +276,7 @@ impl Links {
     }
 
     /// This device runs its namespace's CA and makes pairing codes: while one is listed
-    /// ([`PairingCodes::listed_hints`], open or ended) it takes introduction links from devices
+    /// ([`PairingCodes::lists_hint`], open or ended) it takes introduction links from devices
     /// it does not know, as while an offer is open, carrying exactly the listed codes' records
     /// (`<ns>/CA/32=hint/<T>`) besides what open offers carry. Call it once, on the device that
     /// makes codes.
@@ -1114,8 +1118,8 @@ mod tests {
         fn any_listed(&self) -> bool {
             !self.listed.lock().is_empty()
         }
-        fn code_request_for(&self, _: &Name, _: &KeyFingerprint) -> Option<CodeRequest> {
-            None
+        fn code_requests_for(&self, _: &Name, _: &KeyFingerprint) -> Vec<CodeRequest> {
+            Vec::new()
         }
     }
 
