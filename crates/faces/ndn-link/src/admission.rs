@@ -2262,11 +2262,11 @@ enum Filter {
 /// The namespaces of an enrollment link this device admitted only as their CA's device
 /// (§8.1), judged at every packet. While a code of the namespace is open the link carries its
 /// enrollment at the CA; while only requests of the peer a code made are kept, it carries what
-/// any of them allows: each one's status and, unless it is denied, the NDNCERT exchange its
-/// polls run (`<ns>/CA/NEW`, `<ns>/CA/CHALLENGE/…`, which the CA judges itself), the CA's own
-/// key and certificates, and the certificate of the key it requested, fetched hinted toward
-/// the CA. Once neither holds for any of them and the link relays no other namespace, the
-/// link is closed.
+/// any of them allows: each one's status and the CA's own key and certificates (what validates
+/// that status, approved or denied), and, unless it is denied, the NDNCERT exchange its polls
+/// run (`<ns>/CA/NEW`, `<ns>/CA/CHALLENGE/…`, which the CA judges itself) and the certificate
+/// of the key it requested, fetched hinted toward the CA. Once neither holds for any of them
+/// and the link relays no other namespace, the link is closed.
 struct AtCa {
     namespaces: Vec<Name>,
     /// The link relays no namespace besides these: it ends with them.
@@ -2298,12 +2298,12 @@ impl AtCa {
                 held |= !requests.is_empty();
                 requests.iter().any(|request| {
                     name.has_prefix(&request.status)
+                        // The CA's own key and certificates: what validates the status answer
+                        // (approved or denied) and the issued certificate.
+                        || under_ca_key(&self.keyring, ns, name)
                         || request.poll.as_ref().is_some_and(|poll| {
                             name.has_prefix(&poll.new)
                                 || name.has_prefix(&poll.challenge)
-                                // The CA's own key and certificates: what validates the issued
-                                // one.
-                                || under_ca_key(&self.keyring, ns, name)
                                 || match filter {
                                     Filter::Scope => name.has_prefix(&poll.key),
                                     // A hint delegation toward the CA: the Interest's name itself
@@ -4290,17 +4290,27 @@ mod tests {
             "another key's request admits nobody else"
         );
 
-        // Denied: its status alone, no exchange, CA key or certificate.
+        // Denied: its status and the CA's certificates that validate it, no exchange and no
+        // certificate of the requested key.
         codes.requests.lock()[0].2.poll = None;
         assert!(carried("/a/CA/STATUS/r1", &[]));
-        for name in [
-            "/a/CA/NEW/params",
-            "/a/CA/CHALLENGE/s1",
-            "/a/CA/KEY/ca/NA/v=1",
+        assert!(
+            carried("/a/CA/KEY/ca/NA/v=1", &[]),
+            "the status answer's signer"
+        );
+        for (name, hint) in [
+            ("/a/CA/NEW/params", &[][..]),
+            ("/a/CA/CHALLENGE/s1", &[][..]),
+            ("/a/CA/STATUS/r2", &[][..]),
+            ("/a/CA/INFO", &[][..]),
+            ("/a/KEY/root", &[][..]),
+            ("/a/member/phone/KEY/k1/NDNCERT/v=1", &["/a/CA"][..]),
         ] {
-            assert!(!carried(name, &[]), "{name} is not carried once denied");
+            assert!(
+                !carried(name, hint),
+                "{name} hinted {hint:?} is not carried once denied"
+            );
         }
-        assert!(!carried("/a/member/phone/KEY/k1/NDNCERT/v=1", &["/a/CA"]));
 
         codes.requests.lock().clear();
         assert!(!carried("/a/CA/STATUS/r1", &[]));

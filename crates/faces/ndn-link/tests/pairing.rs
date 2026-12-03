@@ -404,10 +404,11 @@ impl PairLinks for RealPairLinks {
 }
 
 /// The admin laptop makes a member code naming its own link socket; the phone pairs by it,
-/// the person approves the six digits on the laptop, and the phone ends `Enrolled` in
-/// `/home/bob`, its certificate fetched over the enrollment link its request keeps.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_home_network_code_pairs_a_phone_over_real_links_to_enrolled() {
+/// and the person decides the six digits on the laptop with `decision`: what the phone's join
+/// ends with, over the enrollment link its request keeps.
+async fn pair_and_decide(
+    decision: ndn_cert::Decision,
+) -> Result<Joined, ndn_cert::report::TrustRefusal> {
     let cancel = CancellationToken::new();
     common::log_to_file();
     let laptop_dir = tempfile::tempdir().unwrap();
@@ -456,7 +457,7 @@ async fn a_home_network_code_pairs_a_phone_over_real_links_to_enrolled() {
         &cancel,
     );
     let store = laptop.host.approvals().expect("approvals").clone();
-    let approving = async {
+    let deciding = async {
         let shown = tokio::time::timeout(Duration::from_secs(60), shown_rx.recv())
             .await
             .ok()
@@ -471,20 +472,51 @@ async fn a_home_network_code_pairs_a_phone_over_real_links_to_enrolled() {
             std::slice::from_ref(&store),
             || Ok(Vec::new()),
             &shown.code,
-            ndn_cert::Decision::Approve,
+            decision,
             "uid 1000 (bob)",
         )
         .await
-        .expect("the person approves on the laptop");
+        .expect("the person decides on the laptop");
     };
     let (joined, ()) = tokio::time::timeout(Duration::from_secs(120), async {
-        tokio::join!(joining, approving)
+        tokio::join!(joining, deciding)
     })
     .await
     .expect("the pairing ends within two minutes");
-    match joined {
+    cancel.cancel();
+    joined
+}
+
+/// The person approves: the phone ends `Enrolled` in `/home/bob`, its certificate fetched over
+/// the enrollment link its request keeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_home_network_code_pairs_a_phone_over_real_links_to_enrolled() {
+    match pair_and_decide(ndn_cert::Decision::Approve).await {
         Ok(Joined::Enrolled { namespace, .. }) => assert_eq!(namespace, n("/home/bob")),
         other => panic!("the phone is not enrolled: {other:?}"),
     }
-    cancel.cancel();
+}
+
+/// The person denies: the phone ends `request-denied` with the person's reason, the status
+/// answer validated by the CA's certificate its decided link still carries (ndn-link.md §8.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_denied_phone_hears_its_denial_and_reason_over_real_links() {
+    let reason = "not one of ours";
+    match pair_and_decide(ndn_cert::Decision::Deny {
+        reason: reason.into(),
+    })
+    .await
+    {
+        Err(refusal) => {
+            assert!(
+                refusal.is(ndn_cert::report::code::REQUEST_DENIED),
+                "{refusal:?}"
+            );
+            assert!(
+                refusal.param("error").is_some_and(|e| e.contains(reason)),
+                "the person's reason reaches the phone: {refusal:?}"
+            );
+        }
+        other => panic!("the phone is not told it was denied: {other:?}"),
+    }
 }
