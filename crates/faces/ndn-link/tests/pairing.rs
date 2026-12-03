@@ -213,6 +213,8 @@ struct Laptop {
     host: CaHost,
     links: Arc<Links>,
     p: Participant,
+    /// `/home/bob`'s CA certificate then its anchor: the issuers a device of it shows.
+    issuers: Vec<Bytes>,
     _shutdown: ShutdownHandle,
 }
 
@@ -268,10 +270,11 @@ async fn laptop(dir: &Path, cancel: &CancellationToken) -> Laptop {
         })
         .into_iter()
         .collect();
-    let chain = [&made.device_cert, &made.ca_cert, &made.init.anchor]
+    let chain: Vec<Bytes> = [&made.device_cert, &made.ca_cert, &made.init.anchor]
         .iter()
         .map(|c| c.data_wire().unwrap())
         .collect();
+    let issuers = chain[1..].to_vec();
     let signer = pib.get_signer(&made.device_key).unwrap();
     let key: Arc<dyn LinkKeySource> = Arc::new(LinkKey::from_signer(signer).unwrap());
     let links = links(
@@ -300,6 +303,7 @@ async fn laptop(dir: &Path, cancel: &CancellationToken) -> Laptop {
         host,
         links,
         p,
+        issuers,
         _shutdown: shutdown,
     }
 }
@@ -403,29 +407,26 @@ impl PairLinks for RealPairLinks {
     }
 }
 
-/// The admin laptop makes a member code naming its own link socket; the phone pairs by it,
-/// and the person decides the six digits on the laptop with `decision`: what the phone's join
-/// ends with, over the enrollment link its request keeps.
-async fn pair_and_decide(
+/// The laptop makes a `role` code for `device` whose first contact and relay is `own` (a
+/// device's link hint); `joiner` pairs by it, and the person decides the six digits on the
+/// laptop with `decision`, the approval showing the requested role: what the join ends with,
+/// over the enrollment link its request keeps.
+async fn pair(
+    laptop: &Laptop,
+    joiner: &Phone,
+    role: Role,
+    device: &str,
+    own: ndn_invite::LinkHint,
     decision: ndn_cert::Decision,
+    cancel: &CancellationToken,
 ) -> Result<Joined, ndn_cert::report::TrustRefusal> {
-    let cancel = CancellationToken::new();
-    common::log_to_file();
-    let laptop_dir = tempfile::tempdir().unwrap();
-    let phone_dir = tempfile::tempdir().unwrap();
-    let laptop = laptop(laptop_dir.path(), &cancel).await;
-    let phone = phone(phone_dir.path(), &cancel).await;
-
-    let own = LinkHints::new(Arc::clone(&laptop.links))
-        .hint()
-        .expect("the laptop listens: it has a link hint");
     let made = laptop
         .host
         .pairing()
         .make(
             &PairRequest {
-                role: Some(Role::Member),
-                device: Some("phone".into()),
+                role: Some(role),
+                device: Some(device.into()),
                 created_by: "uid 1000 (bob)".into(),
                 own: Some(own),
                 ..PairRequest::default()
@@ -434,10 +435,11 @@ async fn pair_and_decide(
         )
         .await
         .expect("a code is made");
+    assert_eq!(made.role, role);
 
     let host = RealPairLinks {
-        hints: LinkHints::new(Arc::clone(&phone.links)),
-        links: Arc::clone(&phone.links),
+        hints: LinkHints::new(Arc::clone(&joiner.links)),
+        links: Arc::clone(&joiner.links),
     };
     let (shown_tx, mut shown_rx) = tokio::sync::mpsc::unbounded_channel();
     let on_code = move |pending: &PendingEnrollInfo| {
@@ -448,13 +450,13 @@ async fn pair_and_decide(
         device: None,
     };
     let joining = join(
-        &phone.p,
-        &phone.vault,
+        &joiner.p,
+        &joiner.vault,
         &host,
         &SystemResolver,
         &request,
         &on_code,
-        &cancel,
+        cancel,
     );
     let store = laptop.host.approvals().expect("approvals").clone();
     let deciding = async {
@@ -462,10 +464,18 @@ async fn pair_and_decide(
             .await
             .ok()
             .flatten()
-            .expect("the phone shows the six digits");
+            .expect("the joiner shows the six digits");
         assert!(
             !laptop.host.pairing().code_open_for(&n("/home/bob")),
             "the code is used once redeemed: the decision travels over the request's own link"
+        );
+        let asked = store
+            .find_pending(&shown.code)
+            .expect("the request is pending at the laptop");
+        assert_eq!(
+            asked.role.as_deref(),
+            Some(role.as_str()),
+            "the approval shows the requested role"
         );
         ndn_namespace::approver::decide(
             &laptop.p,
@@ -483,8 +493,151 @@ async fn pair_and_decide(
     })
     .await
     .expect("the pairing ends within two minutes");
+    joined
+}
+
+/// The admin laptop makes a member code naming its own link socket; the phone pairs by it.
+async fn pair_and_decide(
+    decision: ndn_cert::Decision,
+) -> Result<Joined, ndn_cert::report::TrustRefusal> {
+    let cancel = CancellationToken::new();
+    common::log_to_file();
+    let laptop_dir = tempfile::tempdir().unwrap();
+    let phone_dir = tempfile::tempdir().unwrap();
+    let laptop = laptop(laptop_dir.path(), &cancel).await;
+    let phone = phone(phone_dir.path(), &cancel).await;
+    let own = LinkHints::new(Arc::clone(&laptop.links))
+        .hint()
+        .expect("the laptop listens: it has a link hint");
+    let joined = pair(
+        &laptop,
+        &phone,
+        Role::Member,
+        "phone",
+        own,
+        decision,
+        &cancel,
+    )
+    .await;
     cancel.cancel();
     joined
+}
+
+/// The node a node code enrolled, as its daemon runs it: links on its enrolled key showing its
+/// certificate and the namespace's issuers, listening, with the context it adopted, linked to
+/// the laptop.
+async fn relay_of(
+    laptop: &Laptop,
+    node: &Phone,
+    key: &Name,
+    cancel: &CancellationToken,
+) -> (Arc<Links>, ShutdownHandle) {
+    let pib = node.vault.pib().unwrap();
+    let signer = pib.get_signer(key).unwrap();
+    let cert = node
+        .vault
+        .issued_certificate(key)
+        .unwrap()
+        .expect("the node keeps its issued certificate");
+    let mut chain = vec![cert];
+    chain.extend(laptop.issuers.iter().cloned());
+    let (engine, shutdown, _) = engine().await;
+    let links = links(
+        &engine,
+        Arc::new(LinkKey::from_signer(signer).unwrap()),
+        Trust {
+            keyring: Arc::clone(node.p.keyring()),
+            chain,
+            ca_keys: Vec::new(),
+        },
+        true,
+        cancel,
+    );
+    let to = LinkHints::new(Arc::clone(&laptop.links)).hint().unwrap();
+    links
+        .dial_by_key(
+            KeyFingerprint(to.key),
+            Some(n("/home/bob/admin/desk")),
+            to.candidates.iter().map(|c| c.addr).collect(),
+            Duration::from_secs(20),
+            vec![n("/home/bob")],
+        )
+        .await
+        .expect("the node links to the laptop");
+    (links, shutdown)
+}
+
+/// R32: a node code enrols `/home/bob/node/relay`, which then relays as any node does: a phone
+/// whose code's first contact and relay is that node pairs through it over real links, never
+/// dialling the laptop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_paired_by_a_node_code_relays_a_phones_pairing_over_real_links() {
+    let cancel = CancellationToken::new();
+    common::log_to_file();
+    let laptop_dir = tempfile::tempdir().unwrap();
+    let node_dir = tempfile::tempdir().unwrap();
+    let phone_dir = tempfile::tempdir().unwrap();
+    let laptop = laptop(laptop_dir.path(), &cancel).await;
+    let node = phone(node_dir.path(), &cancel).await;
+    let laptop_hint = LinkHints::new(Arc::clone(&laptop.links)).hint().unwrap();
+
+    let key = match pair(
+        &laptop,
+        &node,
+        Role::Node,
+        "relay",
+        laptop_hint.clone(),
+        ndn_cert::Decision::Approve,
+        &cancel,
+    )
+    .await
+    {
+        Ok(Joined::Enrolled { identity, key, .. }) => {
+            assert_eq!(identity, n("/home/bob/node/relay"));
+            key
+        }
+        other => panic!("the node is not enrolled by its node code: {other:?}"),
+    };
+
+    let (relay, _relay_shutdown) = relay_of(&laptop, &node, &key, &cancel).await;
+    let relay_hint = LinkHints::new(Arc::clone(&relay)).hint().unwrap();
+    let phone = phone(phone_dir.path(), &cancel).await;
+    match pair(
+        &laptop,
+        &phone,
+        Role::Member,
+        "phone",
+        relay_hint,
+        ndn_cert::Decision::Approve,
+        &cancel,
+    )
+    .await
+    {
+        Ok(Joined::Enrolled { identity, .. }) => assert_eq!(identity, n("/home/bob/member/phone")),
+        other => panic!("the phone is not enrolled through the node: {other:?}"),
+    }
+    assert!(
+        !phone
+            .links
+            .report()
+            .links
+            .iter()
+            .any(|l| l.key == Some(KeyFingerprint(laptop_hint.key))),
+        "the phone paired through the node, never linking the laptop"
+    );
+    let phone_key = phone
+        .links
+        .key_fingerprint()
+        .expect("the phone links with a key");
+    assert!(
+        relay
+            .report()
+            .links
+            .iter()
+            .any(|l| l.key == Some(phone_key)),
+        "the node carries the phone's link"
+    );
+    cancel.cancel();
 }
 
 /// The person approves: the phone ends `Enrolled` in `/home/bob`, its certificate fetched over
