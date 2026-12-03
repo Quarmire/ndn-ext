@@ -84,12 +84,17 @@ fn check_magic(magic: u64) -> Result<(), ShmError> {
     }
 }
 
-/// Default slots per ring (~4.4 MiB per face with the default slot size).
+/// Default slots per ring.
 pub const DEFAULT_CAPACITY: u32 = 256;
 
-/// Default slot payload size (~8.75 KiB); larger segments negotiate via
-/// the `faces/create` `mtu` parameter.
-pub const DEFAULT_SLOT_SIZE: u32 = 8960;
+/// Default slot payload size: [`MAX_FRAME_SIZE`](ndn_transport::tlv_codec::MAX_FRAME_SIZE), the
+/// longest packet the app's unix socket carries, so a ring carries every packet that socket
+/// does and an app's plane never decides what reaches the forwarder (a packet past it is refused
+/// as [`PacketTooLarge`](crate::ShmError::PacketTooLarge), as the socket refuses it). A ring
+/// pair is 32 MiB of address space; a slot's pages are backed only as far as packets reach into
+/// it, so a face that carries short packets holds little more memory than with short slots.
+/// Larger segments negotiate via the `faces/create` `mtu` parameter.
+pub const DEFAULT_SLOT_SIZE: u32 = ndn_transport::tlv_codec::MAX_FRAME_SIZE as u32;
 
 /// Target per-face SHM ring budget; capacity scales inversely with slot
 /// size so large-slot faces don't blow up memory.
@@ -155,7 +160,7 @@ pub const CHANNEL_RECORD_HEAD: usize = 9;
 /// holds in memory); past it the forwarder drops a datagram frame for this face and counts it.
 pub const DATAGRAM_LANE_CAPACITY: u32 = 512;
 /// See [`DATAGRAM_LANE_CAPACITY`].
-pub const DATAGRAM_LANE_SLOT: u32 = DEFAULT_SLOT_SIZE;
+pub const DATAGRAM_LANE_SLOT: u32 = 8960;
 
 /// Slots of the **stream lane** (each direction) and its slot size: a stream frame is at most
 /// 128 KiB, so a message of 64 KiB is one frame, and the lane holds at most
