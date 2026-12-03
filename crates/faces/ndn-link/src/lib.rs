@@ -383,7 +383,7 @@ pub use hints::LinkHints;
 pub use host::{
     ConfiguredEndpoints, FaceSink, LinkTrust, OwnMembership, PathCandidate, PathSource, Route,
 };
-pub use introduce::{Introductions, PairingCodes};
+pub use introduce::{CodeRequest, Introductions, PairingCodes};
 pub use joined::JoinedRoutes;
 pub use links::{LinkSetup, Links, ShutdownRefused};
 pub use memory::{

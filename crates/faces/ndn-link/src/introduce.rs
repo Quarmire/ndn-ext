@@ -130,34 +130,64 @@ pub trait Introductions: Send + Sync {
 /// [`Links::set_pairing_codes`]; for a host running `ndn_namespace::ca_host` it is the CA's
 /// `Pairing`.
 pub trait PairingCodes: Send + Sync {
-    /// The prefixes `<ns>/CA/32=hint` of the CAs with a code open now; empty when none is.
-    fn open_hints(&self) -> Vec<Name>;
+    /// Whether a code of `ns`'s CA (`ns` equal to its namespace) is open now: neither used,
+    /// withdrawn nor past its signed expiry.
+    fn code_open_for(&self, ns: &Name) -> bool;
 
-    /// The exact record names `<ns>/CA/32=hint/<T>` of every code the CA still lists, open or
-    /// ended (used, expired, withdrawn) within its store's retention: a first contact may ask
-    /// for these and nothing wider, so the signed record saying a code ended reaches its
-    /// joiner. `T` derives one-way from the code's secret, so only a code holder can name it.
-    fn listed_hints(&self) -> Vec<Name>;
+    /// Whether `name` is exactly the record name `<ns>/CA/32=hint/<T>` of a code the CA still
+    /// lists, open or ended (used, expired, withdrawn) within its store's retention: a first
+    /// contact may ask for these and nothing wider, so the signed record saying a code ended
+    /// reaches its joiner. `T` derives one-way from the code's secret, so only a code holder
+    /// can name it.
+    fn lists_hint(&self, name: &Name) -> bool;
 
-    /// Whether the device of link key `peer` has a pairing request at `ns`'s CA, made from a
-    /// code, still pending within that code's life: what keeps its enrollment link at the CA
-    /// up after the code was used, until it fetched the decision.
-    fn has_pending_from_code(&self, ns: &Name, peer: &KeyFingerprint) -> bool;
+    /// Whether the CA lists any code ([`lists_hint`](Self::lists_hint)): the first-contact
+    /// surface is open.
+    fn any_listed(&self) -> bool;
+
+    /// The pairing request at `ns`'s CA (`ns` equal to its namespace) made from a code whose
+    /// joiner named, in its signed challenge, the link key `peer` as its own: while it is
+    /// pending (until the code's expiry) or decided and its decision still kept. What the
+    /// enrollment link of `peer` at the CA then carries ([`CodeRequest`]).
+    fn code_request_for(&self, ns: &Name, peer: &KeyFingerprint) -> Option<CodeRequest>;
+}
+
+/// What a joiner whose request a code made still needs of the CA after the code was used
+/// (ndn-link §8.1): its request's status and the certificate of the key it requested.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeRequest {
+    /// `<ns>/CA/STATUS/<request id>`: the decision's name.
+    pub status: Name,
+    /// The requested key `<ns>/<role>/<device>/KEY/<id>`: its certificates are under it.
+    pub key: Name,
+    /// `<ns>/CA/NEW`: each poll of the request opens a fresh NDNCERT session, which the CA
+    /// judges itself (nothing opens without a live code token or approval for that key).
+    pub new: Name,
+    /// `<ns>/CA/CHALLENGE`: the prefix those sessions' challenge rounds are under.
+    pub challenge: Name,
 }
 
 #[cfg(feature = "engine")]
 impl PairingCodes for ndn_namespace::pair::ca::Pairing {
-    fn open_hints(&self) -> Vec<Name> {
-        self.open_hint_prefix().into_iter().collect()
+    fn code_open_for(&self, ns: &Name) -> bool {
+        ndn_namespace::pair::ca::Pairing::code_open_for(self, ns)
     }
 
-    fn listed_hints(&self) -> Vec<Name> {
-        ndn_namespace::pair::ca::Pairing::listed_hints(self)
+    fn lists_hint(&self, name: &Name) -> bool {
+        ndn_namespace::pair::ca::Pairing::lists_hint(self, name)
     }
 
-    fn has_pending_from_code(&self, ns: &Name, peer: &KeyFingerprint) -> bool {
-        self.hint_prefix().is_some_and(|hints| hints.has_prefix(ns))
-            && ndn_namespace::pair::ca::Pairing::has_pending_from_code(self, &peer.0)
+    fn any_listed(&self) -> bool {
+        ndn_namespace::pair::ca::Pairing::any_listed(self)
+    }
+
+    fn code_request_for(&self, ns: &Name, peer: &KeyFingerprint) -> Option<CodeRequest> {
+        ndn_namespace::pair::ca::Pairing::code_request_for(self, ns, &peer.0).map(|r| CodeRequest {
+            status: r.status,
+            key: r.key,
+            new: r.new,
+            challenge: r.challenge,
+        })
     }
 }
 
@@ -170,13 +200,13 @@ struct OffersOrCodes {
 
 impl OffersOrCodes {
     fn code_carries(&self, name: &Name) -> bool {
-        self.codes.listed_hints().iter().any(|hint| hint == name)
+        self.codes.lists_hint(name)
     }
 }
 
 impl Introductions for OffersOrCodes {
     fn open(&self) -> bool {
-        self.offers.as_ref().is_some_and(|o| o.open()) || !self.codes.listed_hints().is_empty()
+        self.offers.as_ref().is_some_and(|o| o.open()) || self.codes.any_listed()
     }
 
     fn carries(&self, name: &Name) -> bool {
@@ -1067,22 +1097,25 @@ mod tests {
         assert!(joiner.links.report().links.is_empty());
     }
 
-    /// A CA device's pairing codes: the record prefixes of the open ones, the record names of
-    /// the listed ones (open or ended).
+    /// A CA device's pairing codes: the namespaces with one open, the record names of the
+    /// listed ones (open or ended).
     struct Codes {
         open: Mutex<Vec<Name>>,
         listed: Mutex<Vec<Name>>,
     }
 
     impl PairingCodes for Codes {
-        fn open_hints(&self) -> Vec<Name> {
-            self.open.lock().clone()
+        fn code_open_for(&self, ns: &Name) -> bool {
+            self.open.lock().contains(ns)
         }
-        fn listed_hints(&self) -> Vec<Name> {
-            self.listed.lock().clone()
+        fn lists_hint(&self, name: &Name) -> bool {
+            self.listed.lock().contains(name)
         }
-        fn has_pending_from_code(&self, _: &Name, _: &KeyFingerprint) -> bool {
-            false
+        fn any_listed(&self) -> bool {
+            !self.listed.lock().is_empty()
+        }
+        fn code_request_for(&self, _: &Name, _: &KeyFingerprint) -> Option<CodeRequest> {
+            None
         }
     }
 
@@ -1095,7 +1128,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let laptop = party(11, true, false, &cancel);
         let codes = Arc::new(Codes {
-            open: Mutex::new(vec![n("/home/CA/32=hint")]),
+            open: Mutex::new(vec![n("/home")]),
             listed: Mutex::new(vec![n("/home/CA/32=hint/t")]),
         });
         laptop

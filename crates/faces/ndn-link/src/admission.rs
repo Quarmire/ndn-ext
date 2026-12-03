@@ -1403,6 +1403,7 @@ impl Judge<'_> {
                 let at_ca = Arc::new(AtCa {
                     ends_link: relayed.is_empty(),
                     namespaces: at_ca,
+                    keyring: Arc::clone(self.keyring()),
                     codes: self.pairing_codes.clone(),
                     peer: admitted.fingerprint,
                     end: Arc::clone(&admitted.end),
@@ -1416,7 +1417,7 @@ impl Judge<'_> {
                     ndn_face_quic::InterestsIn {
                         names: Box::new(move |name: &Name| {
                             in_enrollment(&keyring, &relayed, name, true)
-                                || at_ca.carries(|ns| at_ca_endpoint(&keyring, ns, name))
+                                || at_ca.carries(name, Filter::Interests)
                                 || introduced.as_ref().is_some_and(|s| s.0.carries(name))
                         }),
                         by_hint: true,
@@ -1431,7 +1432,7 @@ impl Judge<'_> {
                         sends: Carries::Answers,
                         names: Box::new(move |name: &Name| {
                             in_enrollment(&keyring, &relayed, name, true)
-                                || at_ca.carries(|ns| in_enrollment(&keyring, ns, name, true))
+                                || at_ca.carries(name, Filter::Scope)
                                 || introduced.as_ref().is_some_and(|s| s.0.carries(name))
                         }),
                         rate: ENROLLMENT_INTERESTS,
@@ -2228,15 +2229,14 @@ pub(crate) fn in_enrollment(
 }
 
 /// Whether this device, running `ns`'s CA with a role that may not relay, admits the
-/// enrollment link of key `peer` at its CA: a pairing code of `ns` is open, or `peer` has a
-/// pairing request there made from a code, still pending within that code's life (§8.1).
+/// enrollment link of key `peer` at its CA: a pairing code of `ns` is open, or the CA keeps a
+/// request a code made whose joiner named `peer` as its link key (§8.1).
 pub(crate) fn ca_admits(
     codes: &dyn crate::introduce::PairingCodes,
     ns: &Name,
     peer: &KeyFingerprint,
 ) -> bool {
-    codes.open_hints().iter().any(|hint| hint.has_prefix(ns))
-        || codes.has_pending_from_code(ns, peer)
+    codes.code_open_for(ns) || codes.code_request_for(ns, peer).is_some()
 }
 
 /// Why a device running the CA of `ns` (one namespace or a list) takes no enrollment link of
@@ -2249,36 +2249,77 @@ fn no_open_code_text(ns: impl std::fmt::Display) -> String {
     )
 }
 
+/// Which of a scope's filters asks [`AtCa::carries`].
+#[derive(Clone, Copy)]
+enum Filter {
+    /// The scope's names: what crosses the link either way.
+    Scope,
+    /// The peer's Interests (`LinkScope::interests_in`), by name or by every delegation of
+    /// their ForwardingHint.
+    Interests,
+}
+
 /// The namespaces of an enrollment link this device admitted only as their CA's device
-/// (§8.1): carried while [`ca_admits`] still holds, judged at every packet. Once it holds for
-/// none and the link relays no other namespace, the link is closed.
+/// (§8.1), judged at every packet. While a code of the namespace is open the link carries its
+/// enrollment at the CA; while only the peer's request a code made is kept, it carries that
+/// request's status and the certificate of the key it requested, fetched hinted toward the CA,
+/// and nothing else. Once neither holds for any of them and the link relays no other
+/// namespace, the link is closed.
 struct AtCa {
     namespaces: Vec<Name>,
     /// The link relays no namespace besides these: it ends with them.
     ends_link: bool,
+    keyring: Arc<Keyring>,
     codes: Option<Arc<dyn crate::introduce::PairingCodes>>,
     peer: KeyFingerprint,
     end: Arc<LinkEnd>,
 }
 
 impl AtCa {
-    /// Whether `within` takes the packet for one of the namespaces that still admit the peer;
-    /// with none left (and nothing else relayed) the link is ended.
-    fn carries(&self, within: impl Fn(&[Name]) -> bool) -> bool {
+    /// Whether `filter` takes `name` for one of the namespaces that still admit the peer; with
+    /// none left (and nothing else relayed) the link is ended.
+    fn carries(&self, name: &Name, filter: Filter) -> bool {
+        let Some(codes) = self.codes.as_deref() else {
+            return self.none_left();
+        };
         let mut held = false;
         for ns in &self.namespaces {
-            if self
-                .codes
-                .as_deref()
-                .is_some_and(|codes| ca_admits(codes, ns, &self.peer))
-            {
+            let ns_only = std::slice::from_ref(ns);
+            let carried = if codes.code_open_for(ns) {
                 held = true;
-                if within(std::slice::from_ref(ns)) {
-                    return true;
+                match filter {
+                    Filter::Scope => in_enrollment(&self.keyring, ns_only, name, true),
+                    Filter::Interests => at_ca_endpoint(&self.keyring, ns_only, name),
                 }
+            } else if let Some(request) = codes.code_request_for(ns, &self.peer) {
+                held = true;
+                name.has_prefix(&request.status)
+                    || name.has_prefix(&request.new)
+                    || name.has_prefix(&request.challenge)
+                    // The CA's own key and certificates: what validates the issued one.
+                    || under_ca_key(&self.keyring, ns, name)
+                    || match filter {
+                        Filter::Scope => name.has_prefix(&request.key),
+                        // A hint delegation toward the CA: the Interest's name itself is
+                        // judged by the scope's names, which take the requested key's alone.
+                        Filter::Interests => at_ca_endpoint(&self.keyring, ns_only, name),
+                    }
+            } else {
+                false
+            };
+            if carried {
+                return true;
             }
         }
-        if !held && self.ends_link && !self.namespaces.is_empty() {
+        if !held {
+            return self.none_left();
+        }
+        false
+    }
+
+    /// No namespace of the link admits the peer any more: end the link when it relays none.
+    fn none_left(&self) -> bool {
+        if self.ends_link && !self.namespaces.is_empty() {
             self.end.end(|| {
                 format!(
                     "{}: {}",
@@ -2289,6 +2330,20 @@ impl AtCa {
         }
         false
     }
+}
+
+/// Whether `name` is under `<endpoint>/KEY` of a CA endpoint `ns`'s held context lists: the CA's
+/// own key and certificate names.
+fn under_ca_key(keyring: &Keyring, ns: &Name, name: &Name) -> bool {
+    let ctx = keyring.context_for(ns);
+    ctx.namespace() == ns
+        && ctx.ca_endpoints().iter().any(|ca| {
+            name.has_prefix(ca)
+                && name
+                    .components()
+                    .get(ca.len())
+                    .is_some_and(|c| c.value.as_ref() == b"KEY")
+        })
 }
 
 /// Whether `name` is under a CA endpoint the held context of one of
@@ -4050,12 +4105,13 @@ mod tests {
         }
     }
 
-    /// Pairing codes open on `/<ns>/CA/32=hint` for each namespace of `open`, and the pairing
-    /// requests made from a code still pending, by namespace and the requesting link key.
+    /// Pairing codes open for each namespace of `open` (each listing the record
+    /// `<ns>/CA/32=hint/t`), and the requests made from a code the CA still keeps, by
+    /// namespace and the link key their joiner named.
     #[derive(Default)]
     struct Codes {
         open: parking_lot::Mutex<Vec<Name>>,
-        pending: parking_lot::Mutex<Vec<(Name, KeyFingerprint)>>,
+        requests: parking_lot::Mutex<Vec<(Name, KeyFingerprint, crate::introduce::CodeRequest)>>,
     }
 
     impl Codes {
@@ -4067,25 +4123,28 @@ mod tests {
     }
 
     impl crate::introduce::PairingCodes for Codes {
-        fn open_hints(&self) -> Vec<Name> {
+        fn code_open_for(&self, ns: &Name) -> bool {
+            self.open.lock().contains(ns)
+        }
+        fn lists_hint(&self, name: &Name) -> bool {
             self.open
                 .lock()
                 .iter()
-                .map(|ns| n(&format!("{ns}/CA/32=hint")))
-                .collect()
+                .any(|ns| *name == n(&format!("{ns}/CA/32=hint/t")))
         }
-        fn listed_hints(&self) -> Vec<Name> {
-            self.open
+        fn any_listed(&self) -> bool {
+            !self.open.lock().is_empty()
+        }
+        fn code_request_for(
+            &self,
+            ns: &Name,
+            peer: &KeyFingerprint,
+        ) -> Option<crate::introduce::CodeRequest> {
+            self.requests
                 .lock()
                 .iter()
-                .map(|ns| n(&format!("{ns}/CA/32=hint/t")))
-                .collect()
-        }
-        fn has_pending_from_code(&self, ns: &Name, peer: &KeyFingerprint) -> bool {
-            self.pending
-                .lock()
-                .iter()
-                .any(|(n, k)| n == ns && k == peer)
+                .find(|(n, k, _)| n == ns && k == peer)
+                .map(|(_, _, r)| r.clone())
         }
     }
 
@@ -4158,25 +4217,57 @@ mod tests {
         );
     }
 
-    /// R28: a joiner whose pairing request, made from a code, is still pending after the code
-    /// was used keeps reaching the CA for its decision: admitted with no code open, its link
-    /// carries its CA's names until the request is no longer pending. The pending request of
-    /// another key admits nobody else.
+    /// R28, L2: a joiner whose request a code made is still kept after the code was used keeps
+    /// its enrollment link at the CA for that request alone: its status, and the certificate of
+    /// the key it requested fetched hinted toward the CA. No NDNCERT exchange, record, other
+    /// status or other key crosses it; another key's request admits nobody; once the CA keeps
+    /// the request no more the link is closed.
     #[tokio::test]
-    async fn a_joiner_pending_from_a_used_code_still_fetches_its_decision() {
+    async fn a_joiner_whose_code_was_used_fetches_only_its_own_decision() {
         let codes = Arc::new(Codes::default());
-        codes.pending.lock().push((n("/a"), THEIRS));
+        codes.requests.lock().push((
+            n("/a"),
+            THEIRS,
+            crate::introduce::CodeRequest {
+                status: n("/a/CA/STATUS/r1"),
+                new: n("/a/CA/NEW"),
+                challenge: n("/a/CA/CHALLENGE"),
+                key: n("/a/member/phone/KEY/k1"),
+            },
+        ));
         let world = ca_device_with(Arc::clone(&codes)).await;
         let judge = world.judge();
         let admitted =
             decide_identified(&judge, THEIRS, Err(Unidentified::NoCertificate), None, None)
-                .expect("its request is pending: its enrollment link is admitted");
+                .expect("its request is kept: its enrollment link is admitted");
         let scope = judge.scoped_admission(&admitted).scope.unwrap();
         let within = scope.interests_in.as_ref().unwrap();
-        for name in ["/a/CA/NEW", "/a/CA/CHALLENGE/abc"] {
+        assert!(within.by_hint);
+        // An Interest of `name`, hinted toward `hint` (none: empty), is carried.
+        let carried = |name: &str, hint: &[&str]| {
+            let name = n(name);
+            (scope.names)(&name)
+                && ((within.names)(&name)
+                    || (!hint.is_empty() && hint.iter().all(|d| (within.names)(&n(d)))))
+        };
+        assert!(carried("/a/CA/STATUS/r1", &[]));
+        assert!(carried("/a/CA/STATUS/r1/v=2", &[]));
+        assert!(carried("/a/CA/NEW/params", &[]));
+        assert!(carried("/a/CA/CHALLENGE/s1/round2", &[]));
+        assert!(carried("/a/CA/KEY/ca/NA/v=1", &[]));
+        assert!(carried("/a/member/phone/KEY/k1/NDNCERT/v=1", &["/a/CA"]));
+        for (name, hint) in [
+            ("/a/member/phone/KEY/k1/NDNCERT/v=1", &[][..]),
+            ("/a/CA/INFO", &[][..]),
+            ("/a/CA/PROBE", &[][..]),
+            ("/a/CA/32=hint/t", &[][..]),
+            ("/a/CA/STATUS/r2", &[][..]),
+            ("/a/KEY/root", &["/a/CA"][..]),
+            ("/a/member/other/KEY/k2/NDNCERT/v=1", &["/a/CA"][..]),
+        ] {
             assert!(
-                (scope.names)(&n(name)) && (within.names)(&n(name)),
-                "{name}"
+                !carried(name, hint),
+                "{name} hinted {hint:?} is not carried"
             );
         }
         assert!(!admitted.end.is_ended());
@@ -4184,11 +4275,11 @@ mod tests {
         let other = KeyFingerprint([9; 32]);
         assert!(
             decide_identified(&judge, other, Err(Unidentified::NoCertificate), None, None).is_err(),
-            "another key's pending request admits nobody else"
+            "another key's request admits nobody else"
         );
 
-        codes.pending.lock().clear();
-        assert!(!(within.names)(&n("/a/CA/CHALLENGE/abc")));
+        codes.requests.lock().clear();
+        assert!(!carried("/a/CA/STATUS/r1", &[]));
         assert!(admitted.end.is_ended());
     }
 

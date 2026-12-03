@@ -1,0 +1,490 @@
+//! A pairing code made on one network, end to end over real links (ndn-rs pairing.md §6.1,
+//! ndn-link §8.1, §8.6): the admin laptop runs `/home/bob`'s CA, makes a member code naming its
+//! own link socket; a phone with an empty PIB dials it first by the code, adopts the namespace,
+//! dials the laptop by key for its enrollment, asks, and the person approves on the laptop. The
+//! code is used the moment the phone redeems it, so the phone fetches its decision and its
+//! certificate over an enrollment link that the CA keeps for the phone's own request alone: the
+//! one whose signed challenge named the phone's link key.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use ndn_cert::roles::Role;
+use ndn_cert::{ApprovalPolicy, NamespacePolicies, NewRootStore, PolicyInput, RequestStore};
+use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
+use ndn_face_quic::{KeyFingerprint, LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
+use ndn_link::{
+    ConfiguredEndpoints, EngineFaces, HostCandidates, LinkHints, LinkSetup, LinkTrust, Links,
+    OwnMembership, PairingCodes,
+};
+use ndn_namespace::ca_host::{CaHost, CaHostConfig, CaKey, PreparedCa, RoleLifetimes};
+use ndn_namespace::pair::ca::{PairRequest, PairingPolicy, SystemResolver};
+use ndn_namespace::pair::join::{
+    Dialing, FirstDialing, JoinRequest, Joined, PairLinks, RelayDial, join,
+};
+use ndn_namespace::{
+    Activation, KeyVault, Participant, ParticipantParts, PendingEnrollInfo, PibContextStore,
+};
+use ndn_packet::{Data, Name};
+use ndn_security::keeper::KeyStore;
+use ndn_security::{
+    Certificate, FilePib, KeyUnavailable, Keyring, PibError, SecurityManager, SecurityProfile,
+    Signer,
+};
+use tokio_util::sync::CancellationToken;
+
+mod common;
+
+fn n(s: &str) -> Name {
+    s.parse().unwrap()
+}
+
+const DAYS: u64 = 24 * 3600;
+
+/// A device's keys in a PIB of its own, as a host keeps them.
+struct Vault {
+    root: PathBuf,
+}
+
+impl Vault {
+    fn pib(&self) -> Result<FilePib, String> {
+        FilePib::create(&self.root, None, KeyStore::File).map_err(|e| e.to_string())
+    }
+}
+
+impl KeyVault for Vault {
+    fn location(&self) -> String {
+        self.root.display().to_string()
+    }
+    fn default_identity(&self) -> Result<Option<Name>, String> {
+        Ok(self.pib()?.get_default_identity().ok().flatten())
+    }
+    fn request_store(&self) -> Result<RequestStore, String> {
+        RequestStore::open(self.root.join("requests")).map_err(|e| e.to_string())
+    }
+    fn generate(&self, key: &Name) -> Result<Arc<dyn Signer>, String> {
+        Ok(Arc::new(
+            self.pib()?
+                .generate_ed25519(key)
+                .map_err(|e| e.to_string())?,
+        ))
+    }
+    fn keep_pending(&self, _: &Name) -> Result<(), String> {
+        Ok(())
+    }
+    fn signer(&self, key: &Name) -> Result<Arc<dyn Signer>, KeyUnavailable> {
+        self.pib()
+            .map_err(KeyUnavailable::Unreadable)?
+            .get_signer(key)
+            .map_err(|e| KeyUnavailable::Gone(e.to_string()))
+    }
+    fn discard(&self, key: &Name) -> Result<(), String> {
+        self.pib()?.delete_key(key).map_err(|e| e.to_string())
+    }
+    fn store_certificate(&self, key: &Name, cert: &Data) -> Result<(), String> {
+        self.pib()?
+            .store_issued_cert(key, cert.raw())
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+    fn make_default(&self, identity: &Name) -> Result<(), String> {
+        self.pib()?
+            .set_default_identity(identity)
+            .map_err(|e| e.to_string())
+    }
+    fn keep_issuers(&self, issuers: &[Data]) -> Result<(), String> {
+        ndn_cert::issuers::keep_issuer_certs(&self.root, issuers)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+    fn issuers(&self) -> Vec<Bytes> {
+        ndn_cert::issuers::stored_issuer_certs(&self.root)
+    }
+    fn keys(&self) -> Result<Vec<Name>, String> {
+        match FilePib::open(&self.root, None) {
+            Ok(pib) => pib.list_keys().map_err(|e| e.to_string()),
+            Err(PibError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    fn certificate(&self, key: &Name) -> Option<Certificate> {
+        FilePib::open(&self.root, None).ok()?.get_cert(key).ok()
+    }
+    fn issued_certificate(&self, key: &Name) -> Result<Option<Bytes>, String> {
+        self.pib()?.get_issued_cert(key).map_err(|e| e.to_string())
+    }
+    fn activate(&self, _: &Name, _: &Name, _: Arc<dyn Signer>, first: bool) -> Activation {
+        Activation {
+            signing_now: true,
+            node_identity: first,
+            at_next_start: Vec::new(),
+        }
+    }
+}
+
+/// A device's trust data for its links: its keyring, the chain it shows, the CA keys it runs.
+struct Trust {
+    keyring: Arc<Keyring>,
+    chain: Vec<Bytes>,
+    ca_keys: Vec<OwnMembership>,
+}
+
+impl LinkTrust for Trust {
+    fn keyring(&self) -> &Arc<Keyring> {
+        &self.keyring
+    }
+    fn own_chain(&self) -> Vec<Bytes> {
+        self.chain.clone()
+    }
+    fn own_ca_keys(&self) -> Vec<OwnMembership> {
+        self.ca_keys.clone()
+    }
+    fn known_certificate(&self, _: &Name) -> Option<Certificate> {
+        None
+    }
+    fn known_certificate_of_key(&self, _: &KeyFingerprint) -> Option<Certificate> {
+        None
+    }
+}
+
+/// An engine with a security manager of its own, the content store off (every fetch reaches
+/// its producer).
+async fn engine() -> (ForwarderEngine, ShutdownHandle, Arc<SecurityManager>) {
+    let mgr = Arc::new(SecurityManager::new());
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .security_profile(SecurityProfile::Disabled)
+        .security(Arc::clone(&mgr))
+        .build()
+        .await
+        .expect("engine builds");
+    engine.cs().set_admit(false);
+    engine.cs().set_serve(false);
+    (engine, shutdown, mgr)
+}
+
+/// Links on `engine` with link key `key`, listening on loopback when `listen`.
+fn links(
+    engine: &ForwarderEngine,
+    key: Arc<dyn LinkKeySource>,
+    trust: Trust,
+    listen: bool,
+    cancel: &CancellationToken,
+) -> Arc<Links> {
+    let transport = LinkTransportConfig::default();
+    let socket = listen.then(|| {
+        Arc::new(
+            LinkEndpoint::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                Arc::clone(&key),
+                &transport,
+                true,
+            )
+            .unwrap(),
+        )
+    });
+    Links::start(
+        LinkSetup {
+            peers: Vec::new(),
+            key,
+            trust: Arc::new(trust),
+            faces: Arc::new(EngineFaces(engine.clone())),
+            paths: Arc::new(ConfiguredEndpoints),
+            candidates: vec![Arc::new(HostCandidates {
+                include_local: true,
+            })],
+            socket,
+            transport,
+            relays: Default::default(),
+            service: Default::default(),
+            direct: Default::default(),
+            reliability: Default::default(),
+        },
+        cancel.clone(),
+        &tokio_util::task::TaskTracker::new(),
+    )
+}
+
+/// Bob's admin laptop: `/home/bob`'s root and CA (confirming every member), serving on its
+/// engine, its links on its admin device's key giving them the CA's pairing codes.
+struct Laptop {
+    host: CaHost,
+    links: Arc<Links>,
+    p: Participant,
+    _shutdown: ShutdownHandle,
+}
+
+async fn laptop(dir: &Path, cancel: &CancellationToken) -> Laptop {
+    let pib = FilePib::create(dir, None, KeyStore::File).unwrap();
+    let made = ndn_cert::init_namespace_in_pib_with(
+        &pib,
+        &n("/home/bob"),
+        "desk",
+        false,
+        &NewRootStore::File,
+        &NamespacePolicies {
+            approval: ApprovalPolicy {
+                roles: vec![Role::Admin, Role::Node, Role::Member],
+                invite_also: true,
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("namespace init");
+    let cfg = CaHostConfig {
+        identity: n("/home/bob/CA"),
+        prefix: n("/home/bob"),
+        key: CaKey::Pib {
+            pib_root: dir.to_path_buf(),
+        },
+        lifetimes: RoleLifetimes::uniform(Duration::from_secs(90 * DAYS)),
+        renewable: vec![Role::Admin, Role::Member, Role::Node],
+        approval: PolicyInput::default(),
+        approval_request_ttl: Duration::from_secs(7 * DAYS),
+        challenges: Vec::new(),
+        require_attestation: None,
+        emit_attestations: false,
+        pairing: PairingPolicy::default(),
+        info: "bob's CA".into(),
+    };
+    let prepared = PreparedCa::prepare(cfg, Arc::new(PibContextStore::new(dir)), None, None)
+        .await
+        .expect("CA prepares");
+    let (engine, shutdown, _) = engine().await;
+    let host = prepared
+        .start(&engine, cancel.child_token())
+        .expect("CA starts");
+    let keyring = Arc::new(Keyring::new());
+    keyring.adopt(Arc::clone(&made.init.context)).unwrap();
+    let ca_keys: Vec<OwnMembership> = host
+        .own_membership()
+        .map(|m| OwnMembership {
+            namespace: m.namespace.clone(),
+            chain: m.chain.clone(),
+            signer: Arc::clone(&m.signer),
+        })
+        .into_iter()
+        .collect();
+    let chain = [&made.device_cert, &made.ca_cert, &made.init.anchor]
+        .iter()
+        .map(|c| c.data_wire().unwrap())
+        .collect();
+    let signer = pib.get_signer(&made.device_key).unwrap();
+    let key: Arc<dyn LinkKeySource> = Arc::new(LinkKey::from_signer(signer).unwrap());
+    let links = links(
+        &engine,
+        key,
+        Trust {
+            keyring,
+            chain,
+            ca_keys,
+        },
+        true,
+        cancel,
+    );
+    links.set_pairing_codes(Arc::new(host.pairing().clone()) as Arc<dyn PairingCodes>);
+    let p = Participant::new(ParticipantParts {
+        engine,
+        keyring: Arc::new(Keyring::new()),
+        store: Arc::new(PibContextStore::new(dir)),
+        publisher: None,
+        own_certs: None,
+        sync: None,
+        cas: Vec::new(),
+        words: Default::default(),
+    });
+    Laptop {
+        host,
+        links,
+        p,
+        _shutdown: shutdown,
+    }
+}
+
+/// A phone: an empty PIB, its own engine, links on a fresh link key that no certificate names.
+struct Phone {
+    p: Participant,
+    vault: Vault,
+    links: Arc<Links>,
+    _shutdown: ShutdownHandle,
+}
+
+async fn phone(dir: &Path, cancel: &CancellationToken) -> Phone {
+    let (engine, shutdown, mgr) = engine().await;
+    let keys = SecurityManager::new();
+    let link_key = keys
+        .generate_ed25519(n("/phone/link/KEY/1"))
+        .expect("a link key");
+    let key: Arc<dyn LinkKeySource> =
+        Arc::new(LinkKey::from_signer(keys.get_signer_sync(&link_key).unwrap()).unwrap());
+    let links = links(
+        &engine,
+        key,
+        Trust {
+            keyring: Arc::clone(mgr.keyring()),
+            chain: Vec::new(),
+            ca_keys: Vec::new(),
+        },
+        false,
+        cancel,
+    );
+    let root = dir.join("pib");
+    let p = Participant::new(ParticipantParts {
+        engine,
+        keyring: Arc::clone(mgr.keyring()),
+        store: Arc::new(PibContextStore::new(&root)),
+        publisher: None,
+        own_certs: None,
+        sync: None,
+        cas: Vec::new(),
+        words: Default::default(),
+    });
+    Phone {
+        p,
+        vault: Vault { root },
+        links,
+        _shutdown: shutdown,
+    }
+}
+
+/// [`PairLinks`] over a device's real links, as a daemon's: the first contact by
+/// `LinkHints::dial_first`, the CA's device by its key, the links made again once enrolled.
+struct RealPairLinks {
+    links: Arc<Links>,
+    hints: LinkHints,
+}
+
+impl PairLinks for RealPairLinks {
+    fn dial_first<'a>(
+        &'a self,
+        ca_prefix: &'a Name,
+        addr: SocketAddr,
+        within: Duration,
+    ) -> FirstDialing<'a> {
+        self.hints.dial_first(ca_prefix, addr, within)
+    }
+
+    fn undial_first(&self, _: &Name, key: [u8; 32]) {
+        self.links
+            .undial_by_key(KeyFingerprint(key), "the first contact is taken down");
+    }
+
+    fn dial_enrollment<'a>(&'a self, relay: &'a RelayDial, within: Duration) -> Dialing<'a> {
+        Box::pin(async move {
+            self.links
+                .dial_by_key(
+                    KeyFingerprint(relay.key),
+                    relay.device.clone(),
+                    relay.addrs.clone(),
+                    within,
+                    vec![relay.namespace.clone()],
+                )
+                .await
+                .map_err(|detail| detail.text)
+        })
+    }
+
+    fn relink(&self, _: &RelayDial) {
+        self.links.identities_changed();
+    }
+
+    fn undial_enrollment(&self, relay: &RelayDial) {
+        self.links.undial_by_key(
+            KeyFingerprint(relay.key),
+            "the enrollment link is taken down: the pairing failed",
+        );
+    }
+
+    fn link_fingerprint(&self) -> Option<[u8; 32]> {
+        self.links.key_fingerprint().map(|key| key.0)
+    }
+}
+
+/// The admin laptop makes a member code naming its own link socket; the phone pairs by it,
+/// the person approves the six digits on the laptop, and the phone ends `Enrolled` in
+/// `/home/bob`, its certificate fetched over the enrollment link its request keeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_home_network_code_pairs_a_phone_over_real_links_to_enrolled() {
+    let cancel = CancellationToken::new();
+    common::log_to_file();
+    let laptop_dir = tempfile::tempdir().unwrap();
+    let phone_dir = tempfile::tempdir().unwrap();
+    let laptop = laptop(laptop_dir.path(), &cancel).await;
+    let phone = phone(phone_dir.path(), &cancel).await;
+
+    let own = LinkHints::new(Arc::clone(&laptop.links))
+        .hint()
+        .expect("the laptop listens: it has a link hint");
+    let made = laptop
+        .host
+        .pairing()
+        .make(
+            &PairRequest {
+                role: Some(Role::Member),
+                device: Some("phone".into()),
+                created_by: "uid 1000 (bob)".into(),
+                own: Some(own),
+                ..PairRequest::default()
+            },
+            &SystemResolver,
+        )
+        .await
+        .expect("a code is made");
+
+    let host = RealPairLinks {
+        hints: LinkHints::new(Arc::clone(&phone.links)),
+        links: Arc::clone(&phone.links),
+    };
+    let (shown_tx, mut shown_rx) = tokio::sync::mpsc::unbounded_channel();
+    let on_code = move |pending: &PendingEnrollInfo| {
+        let _ = shown_tx.send(pending.clone());
+    };
+    let request = JoinRequest {
+        code: made.code.clone(),
+        device: None,
+    };
+    let joining = join(
+        &phone.p,
+        &phone.vault,
+        &host,
+        &SystemResolver,
+        &request,
+        &on_code,
+        &cancel,
+    );
+    let store = laptop.host.approvals().expect("approvals").clone();
+    let approving = async {
+        let shown = tokio::time::timeout(Duration::from_secs(60), shown_rx.recv())
+            .await
+            .ok()
+            .flatten()
+            .expect("the phone shows the six digits");
+        assert!(
+            !laptop.host.pairing().code_open_for(&n("/home/bob")),
+            "the code is used once redeemed: the decision travels over the request's own link"
+        );
+        ndn_namespace::approver::decide(
+            &laptop.p,
+            std::slice::from_ref(&store),
+            || Ok(Vec::new()),
+            &shown.code,
+            ndn_cert::Decision::Approve,
+            "uid 1000 (bob)",
+        )
+        .await
+        .expect("the person approves on the laptop");
+    };
+    let (joined, ()) = tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::join!(joining, approving)
+    })
+    .await
+    .expect("the pairing ends within two minutes");
+    match joined {
+        Ok(Joined::Enrolled { namespace, .. }) => assert_eq!(namespace, n("/home/bob")),
+        other => panic!("the phone is not enrolled: {other:?}"),
+    }
+    cancel.cancel();
+}
