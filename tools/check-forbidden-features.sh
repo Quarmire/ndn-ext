@@ -9,6 +9,9 @@
 #   memory-keeper     ndn-security's in-memory `MemoryKeeper` (a test double for the OS keychain:
 #                     its records claim `os-keyring` and its secrets are gone at exit). Its own
 #                     manifest is in ndn-rs, so here only dev-dependencies may name it.
+#   test-clock        ndn-cert's `ApprovalStore::set_clock` (moves the clock that judges request
+#                     and pairing-code expiries). Its own manifest is in ndn-rs, so here only
+#                     dev-dependencies may name it.
 #
 # Four checks, none needing a build (`cargo tree` only resolves):
 #   1. No Cargo.toml of this repo but the feature's own crate declares or enables it outside
@@ -28,7 +31,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 fail=0
 
-FORBIDDEN_FEATURES=(fault-injection memory-keeper)
+FORBIDDEN_FEATURES=(fault-injection memory-keeper test-clock)
 # own_manifest <feature>: the one manifest (relative to the repo) that may declare it. Another
 # repo's manifest never matches, so it declares it nowhere here.
 own_manifest() {
