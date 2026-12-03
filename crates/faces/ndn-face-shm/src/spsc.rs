@@ -42,6 +42,9 @@
 //! lost, and there is no timeout. A consumer that stops reading with records still in its ring
 //! can leave the producer parked while slots are free until that next pop (liveness only: the
 //! producer is waiting for a reader that is not reading).
+//! Several producers of one end may wait at once, and one octet answers them all: the waiter that
+//! reads it wakes the others in the process ([`RoomPipe`]), since the pipe itself reports no edge
+//! once the octet is gone.
 //! The pipe also reports the consumer's death the moment its process ends (EOF), which ends the
 //! wait with a named error. There is **no timing rule**: a stall is back pressure, and a caller
 //! that must not wait past a deadline drops the wait (cancel-safe: a dropped wait wrote nothing
@@ -210,16 +213,40 @@ enum RoomEnd {
 /// then nothing.
 const ROOM_SPIN_ITERS: u32 = 1024;
 
+/// The read end of a room pipe, with the in-process fan-out of its octets. Several producers of
+/// one end (the push lock's tasks) may wait for room at once, and one consumer swap of the word
+/// answers them all with one octet. The waiter that reads the octet takes the pipe's readiness
+/// with it: the kernel reports an edge only while the pipe holds data, so a waiter that began to
+/// wait on the pipe before the octet was written, but after another took it, is never told by
+/// the pipe. `drained` tells it: whoever reads octets wakes every waiter of this end.
+struct RoomPipe {
+    fd: tokio::io::unix::AsyncFd<OwnedFd>,
+    drained: tokio::sync::Notify,
+}
+
+impl RoomPipe {
+    fn new(fd: OwnedFd) -> Result<RoomPipe, ShmError> {
+        Ok(RoomPipe {
+            fd: tokio::io::unix::AsyncFd::new(fd).map_err(ShmError::Io)?,
+            drained: tokio::sync::Notify::new(),
+        })
+    }
+}
+
 /// The producer's wait for room: [`ROOM_SPIN_ITERS`] looks, then `room_wait` is set (`SeqCst`), the
 /// ring is looked at again, and the room pipe is awaited; until `has_room`. Cancel-safe: it holds
 /// nothing, so a dropped wait leaves at worst a set `room_wait` (one spurious octet). Several
-/// producers of one end (the push lock's tasks) may wait at once: each wake of the pipe wakes
-/// them all, and each looks again and sets the word again before it waits again.
+/// producers of one end may wait at once ([`RoomPipe`]): each first registers for both the pipe
+/// and the drained notice, and only then looks at the word again. A word the consumer cleared
+/// since this waiter set it means its octet may already be taken, so it looks and sets the word
+/// again; a word still set means an octet is still to come, and whether it stays in the pipe or
+/// another waiter reads it, this waiter, registered for both, is woken.
 async fn await_room(
     word: &AtomicU32,
-    rx: &tokio::io::unix::AsyncFd<OwnedFd>,
+    room: &RoomPipe,
     has_room: impl Fn() -> bool,
 ) -> Result<(), RoomEnd> {
+    use std::task::Poll;
     loop {
         for _ in 0..ROOM_SPIN_ITERS {
             if has_room() {
@@ -232,26 +259,53 @@ async fn await_room(
         if has_room() {
             return Ok(());
         }
-        room_pipe_wake(rx).await?;
+        let mut drained = std::pin::pin!(room.drained.notified());
+        drained.as_mut().enable();
+        let mut readable = std::pin::pin!(room.fd.readable());
+        let first = std::future::poll_fn(|cx| match readable.as_mut().poll(cx) {
+            Poll::Pending => Poll::Ready(None),
+            ready => ready.map(Some),
+        })
+        .await;
+        let guard = match first {
+            Some(guard) => guard,
+            None => {
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if word.load(Ordering::SeqCst) == 0 || has_room() {
+                    continue;
+                }
+                tokio::select! {
+                    guard = readable => guard,
+                    () = drained => continue,
+                }
+            }
+        };
+        drain_room_pipe(room, guard.map_err(RoomEnd::Io)?)?;
     }
 }
 
 /// One wake of a room pipe: it became readable, and what it holds is drained (another waiter
-/// may have drained it first, which is a wake too). EOF is the peer's death.
-async fn room_pipe_wake(rx: &tokio::io::unix::AsyncFd<OwnedFd>) -> Result<(), RoomEnd> {
-    let mut guard = rx.readable().await.map_err(RoomEnd::Io)?;
+/// may have drained it first, which is a wake too), telling every other waiter of this end
+/// ([`RoomPipe`]). EOF is the peer's death.
+fn drain_room_pipe(
+    room: &RoomPipe,
+    mut guard: tokio::io::unix::AsyncFdReadyGuard<'_, OwnedFd>,
+) -> Result<(), RoomEnd> {
     let mut buf = [0u8; 64];
     // SAFETY: read fills at most `buf.len()` octets of `buf`.
     let n = unsafe {
         libc::read(
-            rx.get_ref().as_raw_fd(),
+            room.fd.get_ref().as_raw_fd(),
             buf.as_mut_ptr() as *mut libc::c_void,
             buf.len(),
         )
     };
     match n {
         0 => Err(RoomEnd::PeerGone),
-        n if n > 0 => Ok(()),
+        n if n > 0 => {
+            room.drained.notify_waiters();
+            Ok(())
+        }
         _ => {
             let e = std::io::Error::last_os_error();
             if e.kind() == std::io::ErrorKind::WouldBlock {
@@ -2396,7 +2450,7 @@ pub struct SpscFace {
     a2e_room_tx: OwnedFd,
     /// This end's room pipe, awaited when the e2a ring is full ([`await_room`]); only the app
     /// holds its write end, so its EOF is the app's death.
-    e2a_room_rx: tokio::io::unix::AsyncFd<OwnedFd>,
+    e2a_room_rx: RoomPipe,
     /// Held for the length of one push into the e2a ring. The ring has one
     /// producer in law, but the sender task (`send_bytes`) and any number of
     /// forwarder reader tasks (`forward_side`) all push on this face, so a push
@@ -2477,7 +2531,7 @@ impl SpscFace {
         let a2e_rx = AsyncFd::new(open_fifo_rdwr(a2e_path)?).map_err(ShmError::Io)?;
         let e2a_tx = open_fifo_rdwr(e2a_path)?;
         let a2e_room_tx = open_fifo_rdwr(a2e_room_path)?;
-        let e2a_room_rx = AsyncFd::new(open_fifo_rdwr(e2a_room_path)?).map_err(ShmError::Io)?;
+        let e2a_room_rx = RoomPipe::new(open_fifo_rdwr(e2a_room_path)?)?;
 
         Ok(SpscFace {
             id,
@@ -2531,7 +2585,7 @@ impl SpscFace {
         let (a2e_room_r, a2e_room_w) = anon_pipe()?;
         let (e2a_room_r, e2a_room_w) = anon_pipe()?;
         let a2e_rx = AsyncFd::new(a2e_r).map_err(ShmError::Io)?;
-        let e2a_room_rx = AsyncFd::new(e2a_room_r).map_err(ShmError::Io)?;
+        let e2a_room_rx = RoomPipe::new(e2a_room_r)?;
 
         let face = SpscFace {
             id,
@@ -3276,7 +3330,7 @@ pub struct SpscHandle {
     a2e_tx: std::os::unix::io::OwnedFd,
     /// This end's room pipe, awaited when the a2e ring is full ([`await_room`]); only the
     /// engine holds its write end, so its EOF is the engine's death.
-    a2e_room_rx: tokio::io::unix::AsyncFd<OwnedFd>,
+    a2e_room_rx: RoomPipe,
     /// The engine's room pipe, written when this end finds the e2a ring empty while the engine
     /// waits for room in it ([`signal_room`]).
     e2a_room_tx: OwnedFd,
@@ -3355,7 +3409,7 @@ impl SpscHandle {
         let [a2e_path, e2a_path, a2e_room_path, e2a_room_path] = fifo_paths(name);
         let a2e_tx = open_fifo_rdwr(&a2e_path)?;
         let e2a_rx = AsyncFd::new(open_fifo_rdwr(&e2a_path)?).map_err(ShmError::Io)?;
-        let a2e_room_rx = AsyncFd::new(open_fifo_rdwr(&a2e_room_path)?).map_err(ShmError::Io)?;
+        let a2e_room_rx = RoomPipe::new(open_fifo_rdwr(&a2e_room_path)?)?;
         let e2a_room_tx = open_fifo_rdwr(&e2a_room_path)?;
 
         Ok(SpscHandle {
@@ -3435,7 +3489,7 @@ impl SpscHandle {
         let a2e_off = a2e_ring_offset();
         let e2a_off = e2a_ring_offset(capacity, slot_size);
         let e2a_rx = AsyncFd::new(e2a_read).map_err(ShmError::Io)?;
-        let a2e_room_rx = AsyncFd::new(a2e_room_read).map_err(ShmError::Io)?;
+        let a2e_room_rx = RoomPipe::new(a2e_room_read)?;
 
         Ok(SpscHandle {
             shm,
