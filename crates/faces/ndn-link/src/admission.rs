@@ -2261,10 +2261,12 @@ enum Filter {
 
 /// The namespaces of an enrollment link this device admitted only as their CA's device
 /// (§8.1), judged at every packet. While a code of the namespace is open the link carries its
-/// enrollment at the CA; while only the peer's request a code made is kept, it carries that
-/// request's status and the certificate of the key it requested, fetched hinted toward the CA,
-/// and nothing else. Once neither holds for any of them and the link relays no other
-/// namespace, the link is closed.
+/// enrollment at the CA; while only requests of the peer a code made are kept, it carries what
+/// any of them allows: each one's status and, unless it is denied, the NDNCERT exchange its
+/// polls run (`<ns>/CA/NEW`, `<ns>/CA/CHALLENGE/…`, which the CA judges itself), the CA's own
+/// key and certificates, and the certificate of the key it requested, fetched hinted toward
+/// the CA. Once neither holds for any of them and the link relays no other namespace, the
+/// link is closed.
 struct AtCa {
     namespaces: Vec<Name>,
     /// The link relays no namespace besides these: it ends with them.
@@ -2296,16 +2298,22 @@ impl AtCa {
                 held |= !requests.is_empty();
                 requests.iter().any(|request| {
                     name.has_prefix(&request.status)
-                        || name.has_prefix(&request.new)
-                        || name.has_prefix(&request.challenge)
-                        // The CA's own key and certificates: what validates the issued one.
-                        || under_ca_key(&self.keyring, ns, name)
-                        || match filter {
-                            Filter::Scope => name.has_prefix(&request.key),
-                            // A hint delegation toward the CA: the Interest's name itself is
-                            // judged by the scope's names, which take the requested key's alone.
-                            Filter::Interests => at_ca_endpoint(&self.keyring, ns_only, name),
-                        }
+                        || request.poll.as_ref().is_some_and(|poll| {
+                            name.has_prefix(&poll.new)
+                                || name.has_prefix(&poll.challenge)
+                                // The CA's own key and certificates: what validates the issued
+                                // one.
+                                || under_ca_key(&self.keyring, ns, name)
+                                || match filter {
+                                    Filter::Scope => name.has_prefix(&poll.key),
+                                    // A hint delegation toward the CA: the Interest's name itself
+                                    // is judged by the scope's names, which take the requested
+                                    // key's alone.
+                                    Filter::Interests => {
+                                        at_ca_endpoint(&self.keyring, ns_only, name)
+                                    }
+                                }
+                        })
                 })
             };
             if carried {
@@ -4232,9 +4240,11 @@ mod tests {
             THEIRS,
             crate::introduce::CodeRequest {
                 status: n("/a/CA/STATUS/r1"),
-                new: n("/a/CA/NEW"),
-                challenge: n("/a/CA/CHALLENGE"),
-                key: n("/a/member/phone/KEY/k1"),
+                poll: Some(crate::introduce::CodePoll {
+                    new: n("/a/CA/NEW"),
+                    challenge: n("/a/CA/CHALLENGE"),
+                    key: n("/a/member/phone/KEY/k1"),
+                }),
             },
         ));
         let world = ca_device_with(Arc::clone(&codes)).await;
@@ -4279,6 +4289,18 @@ mod tests {
             decide_identified(&judge, other, Err(Unidentified::NoCertificate), None, None).is_err(),
             "another key's request admits nobody else"
         );
+
+        // Denied: its status alone, no exchange, CA key or certificate.
+        codes.requests.lock()[0].2.poll = None;
+        assert!(carried("/a/CA/STATUS/r1", &[]));
+        for name in [
+            "/a/CA/NEW/params",
+            "/a/CA/CHALLENGE/s1",
+            "/a/CA/KEY/ca/NA/v=1",
+        ] {
+            assert!(!carried(name, &[]), "{name} is not carried once denied");
+        }
+        assert!(!carried("/a/member/phone/KEY/k1/NDNCERT/v=1", &["/a/CA"]));
 
         codes.requests.lock().clear();
         assert!(!carried("/a/CA/STATUS/r1", &[]));

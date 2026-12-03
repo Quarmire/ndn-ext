@@ -154,15 +154,23 @@ pub trait PairingCodes: Send + Sync {
 }
 
 /// What a joiner whose request a code made still needs of the CA after the code was used
-/// (ndn-link §8.1): its request's status and the certificate of the key it requested.
+/// (ndn-link §8.1): its request's status and, unless it was denied, what its polls and its
+/// certificate fetch reach ([`CodePoll`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeRequest {
     /// `<ns>/CA/STATUS/<request id>`: the decision's name.
     pub status: Name,
+    /// `None` once the request is denied: its status alone tells the joiner.
+    pub poll: Option<CodePoll>,
+}
+
+/// The names a pending or approved code request's polls and certificate fetch use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodePoll {
     /// The requested key `<ns>/<role>/<device>/KEY/<id>`: its certificates are under it.
     pub key: Name,
     /// `<ns>/CA/NEW`: each poll of the request opens a fresh NDNCERT session, which the CA
-    /// judges itself (nothing opens without a live code token or approval for that key).
+    /// judges itself.
     pub new: Name,
     /// `<ns>/CA/CHALLENGE`: the prefix those sessions' challenge rounds are under.
     pub challenge: Name,
@@ -187,9 +195,11 @@ impl PairingCodes for ndn_namespace::pair::ca::Pairing {
             .into_iter()
             .map(|r| CodeRequest {
                 status: r.status,
-                key: r.key,
-                new: r.new,
-                challenge: r.challenge,
+                poll: r.poll.map(|p| CodePoll {
+                    key: p.key,
+                    new: p.new,
+                    challenge: p.challenge,
+                }),
             })
             .collect()
     }
