@@ -252,30 +252,38 @@ pub(crate) fn format_expiration_time(ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02}")
 }
 
+/// `YYYY-MM-DD HH:MM:SS` (UTC) to ms since the epoch; anything else, a field out of range or a
+/// time before the epoch is `InvalidDateTime`.
 pub(crate) fn parse_expiration_time(s: &str) -> Result<u64, LsaCodecError> {
-    if s.len() != 19 {
+    let b = s.as_bytes();
+    if b.len() != 19
+        || [(4, b'-'), (7, b'-'), (10, b' '), (13, b':'), (16, b':')]
+            .iter()
+            .any(|&(i, sep)| b[i] != sep)
+    {
         return Err(LsaCodecError::InvalidDateTime);
     }
-    let year = s[0..4]
-        .parse::<i32>()
-        .map_err(|_| LsaCodecError::InvalidDateTime)?;
-    let month = s[5..7]
-        .parse::<u32>()
-        .map_err(|_| LsaCodecError::InvalidDateTime)?;
-    let day = s[8..10]
-        .parse::<u32>()
-        .map_err(|_| LsaCodecError::InvalidDateTime)?;
-    let h = s[11..13]
-        .parse::<i64>()
-        .map_err(|_| LsaCodecError::InvalidDateTime)?;
-    let m = s[14..16]
-        .parse::<i64>()
-        .map_err(|_| LsaCodecError::InvalidDateTime)?;
-    let sec = s[17..19]
-        .parse::<i64>()
-        .map_err(|_| LsaCodecError::InvalidDateTime)?;
-    let days = ymd_to_days(year, month, day);
-    let unix_secs = days * 86400 + h * 3600 + m * 60 + sec;
+    // The decimal digits at `range`, all of them digits.
+    let field = |range: std::ops::Range<usize>| -> Result<u32, LsaCodecError> {
+        b[range].iter().try_fold(0u32, |n, &c| {
+            c.is_ascii_digit()
+                .then(|| n * 10 + u32::from(c - b'0'))
+                .ok_or(LsaCodecError::InvalidDateTime)
+        })
+    };
+    let (year, month, day) = (field(0..4)?, field(5..7)?, field(8..10)?);
+    let (h, m, sec) = (field(11..13)?, field(14..16)?, field(17..19)?);
+    if year < 1970
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || h > 23
+        || m > 59
+        || sec > 59
+    {
+        return Err(LsaCodecError::InvalidDateTime);
+    }
+    let days = ymd_to_days(year as i32, month, day);
+    let unix_secs = days * 86400 + i64::from(h * 3600 + m * 60 + sec);
     Ok(unix_secs as u64 * 1000)
 }
 
@@ -565,5 +573,37 @@ mod roundtrip {
     fn invalid_datetime_length() {
         let err = parse_expiration_time("2020-03-26").unwrap_err();
         assert_eq!(err, LsaCodecError::InvalidDateTime);
+    }
+
+    /// An unsigned peer's timestamp of the right length is refused, never a panic or a
+    /// wrapped time: multi-byte characters across a field, out-of-range fields, signs, other
+    /// separators and times before the epoch.
+    #[test]
+    fn malformed_datetime_is_refused() {
+        for s in [
+            "2020-0é-26 04:13:3",
+            "2020-03-26 04:13:é",
+            "2020-03-00 04:13:34",
+            "2020-13-26 04:13:34",
+            "2020-00-26 04:13:34",
+            "2020-03-32 04:13:34",
+            "2020-03-26 24:13:34",
+            "2020-03-26 04:60:34",
+            "2020-03-26 04:13:60",
+            "+202-03-26 04:13:34",
+            "2020-+3-26 04:13:34",
+            "2020/03/26 04:13:34",
+            "1969-12-31 23:59:59",
+        ] {
+            assert_eq!(
+                parse_expiration_time(s),
+                Err(LsaCodecError::InvalidDateTime),
+                "{s:?}"
+            );
+        }
+        assert_eq!(
+            parse_expiration_time("9999-12-31 23:59:59").unwrap(),
+            253_402_300_799_000
+        );
     }
 }
