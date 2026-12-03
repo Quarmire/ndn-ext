@@ -4,7 +4,7 @@
 //! dials the laptop by key for its enrollment, asks, and the person approves on the laptop. The
 //! code is used the moment the phone redeems it, so the phone fetches its decision and its
 //! certificate over an enrollment link that the CA keeps for the phone's own request alone: the
-//! one whose signed challenge named the phone's link key.
+//! one whose challenge named the phone's link key.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
