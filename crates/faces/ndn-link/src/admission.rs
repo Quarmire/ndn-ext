@@ -2348,10 +2348,9 @@ fn under_ca_key(keyring: &Keyring, ns: &Name, name: &Name) -> bool {
     ctx.namespace() == ns
         && ctx.ca_endpoints().iter().any(|ca| {
             name.has_prefix(ca)
-                && name
-                    .components()
-                    .get(ca.len())
-                    .is_some_and(|c| c.value.as_ref() == b"KEY")
+                && name.components().get(ca.len()).is_some_and(|c| {
+                    c.typ == ndn_packet::tlv_type::NAME_COMPONENT && c.value.as_ref() == b"KEY"
+                })
         })
 }
 
@@ -4305,6 +4304,8 @@ mod tests {
             ("/a/CA/INFO", &[][..]),
             ("/a/KEY/root", &[][..]),
             ("/a/member/phone/KEY/k1/NDNCERT/v=1", &["/a/CA"][..]),
+            ("/a/CA/32=KEY/x", &[][..]),
+            ("/a/member/phone/KEY/k1/NDNCERT/v=1", &["/a/CA/KEY/ca"][..]),
         ] {
             assert!(
                 !carried(name, hint),
