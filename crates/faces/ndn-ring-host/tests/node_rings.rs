@@ -1169,12 +1169,12 @@ async fn flood(host: bool, mode: ChannelMode, size: usize, names: u32, run: Dura
         while Instant::now() < end {
             let path = &paths[(i % names) as usize];
             rig.bob_heap
-                .emit(path, payload(i, size), emit.clone())
+                .emit(path, payload(i, size), emit)
                 .await
                 .unwrap();
             i += 1;
             emitted.store(u64::from(i), Ordering::Relaxed);
-            if i % 20 == 0 {
+            if i.is_multiple_of(20) {
                 tokio::task::yield_now().await;
             }
         }
