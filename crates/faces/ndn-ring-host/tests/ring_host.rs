@@ -852,8 +852,8 @@ async fn a_sink_without_room_sets_hold_and_the_carrier_refuses_full_until_room_r
     w.keep();
     w.sink.1.full.store(true, Ordering::SeqCst);
 
-    // The first frames are written (the ring is lossy and the carrier cannot know yet); the
-    // forwarder reads them, finds no room at the sink and drops them, telling the ring.
+    // The first frame is written (the ring is lossy and the carrier cannot know yet); the
+    // forwarder reads it, finds no room at the sink and holds it, telling the ring.
     let mut refused_at = None;
     for n in 0..200u32 {
         match carrier.try_send_datagram(datagram(w.id, 64, (n % 15) as u8)) {
@@ -871,7 +871,7 @@ async fn a_sink_without_room_sets_hold_and_the_carrier_refuses_full_until_room_r
         "a frame was written before the forwarder could say"
     );
     let side = w.forwarder.engine.side().stats();
-    assert!(side.sink_full >= 1 && side.frames_out == 0, "{side:?}");
+    assert!(side.held_back >= 1 && side.frames_out == 0, "{side:?}");
     assert!(
         w.host
             .ring(&w.name)
@@ -892,7 +892,7 @@ async fn a_sink_without_room_sets_hold_and_the_carrier_refuses_full_until_room_r
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(called.load(Ordering::SeqCst), 0, "no room yet: not called");
     w.sink.1.full.store(false, Ordering::SeqCst);
-    // Nothing is sent while held, so it is the forwarder's sweep (1 s) that clears the hold.
+    // Nothing is sent while held: the forwarder's hold waker clears the hold when room returns.
     eventually("the drain was called", 5, || {
         called.load(Ordering::SeqCst) == 1
     })
