@@ -1070,15 +1070,17 @@ async fn a_sink_without_room_sets_hold_and_the_senders_latest_queue_coalesces() 
     );
     // The hold reaches the sender as `Full` when it tries and as a wait for room (`on_ready`) when
     // it asked to be called back: either way it stops writing. The ring got a few hundred frames
-    // (what the sink's queue took, and what the forwarder dropped before it said so), not the
+    // (what the sink's queue took, and what the writer wrote before it read the hold), not the
     // thousands the emissions would make if nothing held the sender.
     assert!(
         ring.published > 0 && ring.published < 2_500,
         "the hold stopped the sender: {said}"
     );
+    // The forwarder's ring reader held the datagram no sink had room for (it read no more of the
+    // ring until room returned) rather than dropping it.
     assert!(
-        ring.sink_full > 0,
-        "the forwarder dropped datagrams at the full sink: {said}"
+        ring.held_back > 0,
+        "the forwarder held datagrams at the full sink: {said}"
     );
     assert!(link.held_back > 0, "the link carrier was held back: {said}");
 }
@@ -1126,4 +1128,171 @@ async fn a_second_answer_to_a_ring_attached_session_is_given_up_again() {
         "no Keep for the route"
     );
     assert_eq!(ring.attaches(), 1, "she attached the ring once");
+}
+
+// ---- a flood to a receiver behind the link, with and without bob's ring host ----
+
+/// What a flood to carol (no host: she reads by the route, over the QUIC link, whose datagram
+/// queue is bounded) came to.
+struct Flood {
+    emitted: u32,
+    received: u32,
+    /// The highest message number carol got: `emitted - 1` when the newest arrived.
+    newest: Option<u32>,
+    /// What the forwarder and bob's ring said at the end (for a failure's message).
+    detail: String,
+}
+
+/// Bob floods messages of `mode` and `size` octets over `names` names, round robin, for `run`,
+/// with his ring host bound at his forwarder (`host`: the origin ring carries his frames to the
+/// forwarder) or with none (his node sends by its own face). Carol counts what arrives, each
+/// message whole, until 2 s pass with nothing new after the run. The N2 (`Latest`) and N2R
+/// (`Reliable`) shapes of channel.md §16, each with and without a ring host.
+async fn flood(host: bool, mode: ChannelMode, size: usize, names: u32, run: Duration) -> Flood {
+    let rig = Rig::new(Options {
+        bob_host: host.then_some(true),
+        ..Options::default()
+    })
+    .await;
+    let mut items = live(&rig.carol_heap);
+    let info = ask(&rig.carol.node, &rig.bob.node, mode).await;
+    common::eventually("HELLO", 20, || items.hello_seen()).await;
+    let paths: Vec<Name> = (0..names).map(|n| name(&format!("/f/{n}"))).collect();
+    let emit = match mode {
+        ChannelMode::Latest => EmitOptions::latest(),
+        _ => EmitOptions::reliable(),
+    };
+    let (emitted, done) = (AtomicU64::new(0), AtomicBool::new(false));
+    let emitting = async {
+        let end = Instant::now() + run;
+        let mut i = 0u32;
+        while Instant::now() < end {
+            let path = &paths[(i % names) as usize];
+            rig.bob_heap
+                .emit(path, payload(i, size), emit.clone())
+                .await
+                .unwrap();
+            i += 1;
+            emitted.store(u64::from(i), Ordering::Relaxed);
+            if i % 20 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        done.store(true, Ordering::SeqCst);
+    };
+    let reading = async {
+        let (mut got, mut newest) = (0u32, None::<u32>);
+        let quiet = Duration::from_secs(2);
+        // Until a whole 2 s window that began after the last emission passes with nothing new.
+        loop {
+            let after = done.load(Ordering::SeqCst);
+            match tokio::time::timeout(quiet, items.next()).await {
+                Ok(Some(Ok(item))) => {
+                    assert!(
+                        whole(&item.bytes, size),
+                        "message {} is torn",
+                        number(&item.bytes)
+                    );
+                    got += 1;
+                    newest = newest.max(Some(number(&item.bytes)));
+                }
+                Ok(Some(Err(GetNotice::Lagged { .. }))) => {}
+                Ok(Some(Err(other))) => panic!("{other:?}"),
+                Ok(None) => panic!("the items ended"),
+                Err(_) if after => return (got, newest),
+                Err(_) => {}
+            }
+        }
+    };
+    let ((), (received, newest)) = tokio::join!(emitting, reading);
+    let detail = format!(
+        "forwarder {:?}; ring {:?}",
+        rig.s.engine.side().stats(),
+        host.then(|| {
+            let ring = ring_of(&rig, &info);
+            (
+                ring.stats(),
+                ring.refused_full(),
+                ring.relay_view()
+                    .map(|v| (v.datagram_held(), v.sink_limit())),
+            )
+        })
+    );
+    Flood {
+        emitted: emitted.load(Ordering::Relaxed) as u32,
+        received,
+        newest,
+        detail,
+    }
+}
+
+/// A 1 MiB `Latest` message is fragmented on the stream (channel.md §19): with bob's ring host
+/// bound, the ring's stream lane (128 KiB frames: nine fragments and a checkpoint between them)
+/// carries the fragments to his forwarder and on over the link. However many emissions a newer
+/// one replaced, the newest arrives whole (R33: nothing arrived, the stream lane was busy writing
+/// the checkpoints of runs that had been replaced).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_1_mib_latest_flood_over_the_origin_ring_delivers_the_newest() {
+    let ring = flood(
+        true,
+        ChannelMode::Latest,
+        1 << 20,
+        256,
+        Duration::from_secs(2),
+    )
+    .await;
+    eprintln!(
+        "1 MiB Latest, ring host bound: {} of {} received, newest {:?}; {}",
+        ring.received, ring.emitted, ring.newest, ring.detail
+    );
+    assert_eq!(
+        ring.newest,
+        Some(ring.emitted - 1),
+        "the newest of {} 1 MiB Latest messages did not arrive over the ring ({} did): {}",
+        ring.emitted,
+        ring.received,
+        ring.detail
+    );
+}
+
+/// Measurement (timing-sensitive, so not a default test): N2 (`Latest`) and N2R (`Reliable`) at
+/// 1 KiB, 8 KiB, 64 KiB and 1 MiB over 256 names for 2 s each, with no ring host and with bob's
+/// bound. Every row is printed first; then: every row delivers, and 1 KiB and 8 KiB `Latest`
+/// arrive at least half as fast with the ring host as with none.
+/// `cargo test --release -p ndn-ring-host --test node_rings -- --ignored --nocapture
+/// flood_with_and_without` prints the rows (channel.md §16, "no ring host").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement: throughput depends on the host's load"]
+async fn flood_with_and_without_a_ring_host() {
+    let run = Duration::from_secs(2);
+    let mut rows = Vec::new();
+    for mode in [ChannelMode::Latest, ChannelMode::Reliable] {
+        for size in [1usize << 10, 8 << 10, 64 << 10, 1 << 20] {
+            let plain = flood(false, mode, size, 256, run).await;
+            let ring = flood(true, mode, size, 256, run).await;
+            eprintln!(
+                "{mode:?} {size} B: no host {} of {} received ({:.0}/s); ring host {} of {} \
+                 received ({:.0}/s), {:.0} %\n  no host: {}\n  ring: {}",
+                plain.received,
+                plain.emitted,
+                f64::from(plain.received) / run.as_secs_f64(),
+                ring.received,
+                ring.emitted,
+                f64::from(ring.received) / run.as_secs_f64(),
+                100.0 * f64::from(ring.received) / f64::from(plain.received.max(1)),
+                plain.detail,
+                ring.detail
+            );
+            rows.push((mode, size, plain.received, ring.received));
+        }
+    }
+    for (mode, size, plain, ring) in rows {
+        assert!(ring >= 1 && plain >= 1, "{mode:?} {size} B delivers");
+        if mode == ChannelMode::Latest && size <= 8 << 10 {
+            assert!(
+                2 * ring >= plain,
+                "{size} B Latest: the ring host delivered {ring} and no host {plain}: under half"
+            );
+        }
+    }
 }
