@@ -264,6 +264,7 @@ impl AttachAuth for Auth {
             app: peer.claimed.clone(),
             known_by: KnownBy::Claimed,
             spaces,
+            prefixes: vec![],
             witness,
             generation: *self.generation.borrow(),
         })
