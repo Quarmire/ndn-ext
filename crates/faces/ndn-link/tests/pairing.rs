@@ -165,27 +165,25 @@ async fn engine() -> (ForwarderEngine, ShutdownHandle, Arc<SecurityManager>) {
     (engine, shutdown, mgr)
 }
 
-/// Links on `engine` with link key `key`, listening on loopback when `listen`.
+fn loopback() -> SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+
+/// Links on `engine` with link key `key`, listening at `bind` when given (port 0: any): the
+/// links and the address their socket is bound to.
 fn links(
     engine: &ForwarderEngine,
     key: Arc<dyn LinkKeySource>,
     trust: Trust,
-    listen: bool,
+    bind: Option<SocketAddr>,
     cancel: &CancellationToken,
-) -> Arc<Links> {
+) -> (Arc<Links>, Option<SocketAddr>) {
     let transport = LinkTransportConfig::default();
-    let socket = listen.then(|| {
-        Arc::new(
-            LinkEndpoint::bind(
-                "127.0.0.1:0".parse().unwrap(),
-                Arc::clone(&key),
-                &transport,
-                true,
-            )
-            .unwrap(),
-        )
+    let socket = bind.map(|addr| {
+        Arc::new(LinkEndpoint::bind(addr, Arc::clone(&key), &transport, true).unwrap())
     });
-    Links::start(
+    let bound = socket.as_ref().map(|s| s.local_addr().unwrap());
+    let links = Links::start(
         LinkSetup {
             peers: Vec::new(),
             key,
@@ -204,7 +202,8 @@ fn links(
         },
         cancel.clone(),
         &tokio_util::task::TaskTracker::new(),
-    )
+    );
+    (links, bound)
 }
 
 /// Bob's admin laptop: `/home/bob`'s root and CA (confirming every member), serving on its
@@ -285,9 +284,10 @@ async fn laptop(dir: &Path, cancel: &CancellationToken) -> Laptop {
             chain,
             ca_keys,
         },
-        true,
+        Some(loopback()),
         cancel,
-    );
+    )
+    .0;
     links.set_pairing_codes(Arc::new(host.pairing().clone()) as Arc<dyn PairingCodes>);
     let p = Participant::new(ParticipantParts {
         engine,
@@ -313,10 +313,17 @@ struct Phone {
     p: Participant,
     vault: Vault,
     links: Arc<Links>,
+    /// Where its link socket is bound, when it listens.
+    bound: Option<SocketAddr>,
     _shutdown: ShutdownHandle,
 }
 
 async fn phone(dir: &Path, cancel: &CancellationToken) -> Phone {
+    joiner(dir, None, cancel).await
+}
+
+/// [`phone`], its links listening at `bind` when given.
+async fn joiner(dir: &Path, bind: Option<SocketAddr>, cancel: &CancellationToken) -> Phone {
     let (engine, shutdown, mgr) = engine().await;
     let keys = SecurityManager::new();
     let link_key = keys
@@ -324,7 +331,7 @@ async fn phone(dir: &Path, cancel: &CancellationToken) -> Phone {
         .expect("a link key");
     let key: Arc<dyn LinkKeySource> =
         Arc::new(LinkKey::from_signer(keys.get_signer_sync(&link_key).unwrap()).unwrap());
-    let links = links(
+    let (links, bound) = links(
         &engine,
         key,
         Trust {
@@ -332,7 +339,7 @@ async fn phone(dir: &Path, cancel: &CancellationToken) -> Phone {
             chain: Vec::new(),
             ca_keys: Vec::new(),
         },
-        false,
+        bind,
         cancel,
     );
     let root = dir.join("pib");
@@ -350,6 +357,7 @@ async fn phone(dir: &Path, cancel: &CancellationToken) -> Phone {
         p,
         vault: Vault { root },
         links,
+        bound,
         _shutdown: shutdown,
     }
 }
@@ -404,6 +412,10 @@ impl PairLinks for RealPairLinks {
 
     fn link_fingerprint(&self) -> Option<[u8; 32]> {
         self.links.key_fingerprint().map(|key| key.0)
+    }
+
+    fn endpoints(&self) -> Vec<SocketAddr> {
+        self.links.listen_endpoints()
     }
 }
 
@@ -550,9 +562,10 @@ async fn relay_of(
             chain,
             ca_keys: Vec::new(),
         },
-        true,
+        Some(loopback()),
         cancel,
-    );
+    )
+    .0;
     let to = LinkHints::new(Arc::clone(&laptop.links)).hint().unwrap();
     links
         .dial_by_key(
@@ -672,4 +685,53 @@ async fn a_denied_phone_hears_its_denial_and_reason_over_real_links() {
         }
         other => panic!("the phone is not told it was denied: {other:?}"),
     }
+}
+
+/// R42: a node whose link socket listens at `0.0.0.0:P` pairs by a node code; the CA's approval
+/// record lists where it takes links — this host's address on `P` (its loopback, on any host),
+/// never the wildcard — signed by the node's request key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_listening_on_a_wildcard_is_recorded_at_its_host_addresses() {
+    let cancel = CancellationToken::new();
+    common::log_to_file();
+    let laptop_dir = tempfile::tempdir().unwrap();
+    let node_dir = tempfile::tempdir().unwrap();
+    let laptop = laptop(laptop_dir.path(), &cancel).await;
+    let node = joiner(node_dir.path(), Some("0.0.0.0:0".parse().unwrap()), &cancel).await;
+    let port = node.bound.expect("the node listens").port();
+    let laptop_hint = LinkHints::new(Arc::clone(&laptop.links)).hint().unwrap();
+    let key = match pair(
+        &laptop,
+        &node,
+        Role::Node,
+        "hub",
+        laptop_hint,
+        ndn_cert::Decision::Approve,
+        &cancel,
+    )
+    .await
+    {
+        Ok(Joined::Enrolled { key, .. }) => key,
+        other => panic!("the node is not enrolled by its node code: {other:?}"),
+    };
+    let records = laptop.host.approvals().expect("approvals").records();
+    let record = records
+        .iter()
+        .find(|r| r.key_name == key.to_string())
+        .expect("the node's request is on record");
+    let host: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    assert!(
+        record.endpoints.contains(&host),
+        "the record lists {host}: {:?}",
+        record.endpoints
+    );
+    assert!(
+        record
+            .endpoints
+            .iter()
+            .all(|e| !e.ip().is_unspecified() && e.port() == port),
+        "no wildcard, every endpoint on the bound port: {:?}",
+        record.endpoints
+    );
+    cancel.cancel();
 }

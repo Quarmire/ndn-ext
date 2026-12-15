@@ -45,7 +45,7 @@ use ndn_packet::Name;
 use tokio::task::JoinSet;
 
 use crate::admission::{Admitted, Enrollment, Refusal};
-use crate::candidates::Candidate;
+use crate::candidates::{Candidate, CandidateKind};
 use crate::host::PathCandidate;
 use crate::links::{Links, Origin, dial_loop, link_exists};
 use crate::peer::{PeerId, PeerSpec};
@@ -320,6 +320,18 @@ impl Links {
             Some(socket) if socket.is_listening() => self.gather(socket),
             _ => Vec::new(),
         }
+    }
+
+    /// Where this device takes links, as it knows itself: its listening link socket's host
+    /// candidates (a wildcard bind resolved to this host's interface addresses on its port) and
+    /// the addresses configured to reach it, most promising first. Never what a linked device
+    /// reports seeing it at, nor a port-mapping protocol's answer. None when it does not listen.
+    pub fn listen_endpoints(&self) -> Vec<SocketAddr> {
+        self.hint_candidates()
+            .into_iter()
+            .filter(|c| matches!(c.kind, CandidateKind::Host | CandidateKind::Advertised))
+            .map(|c| c.addr)
+            .collect()
     }
 
     /// An introduction link for a device the decision `refusal` turned away,
