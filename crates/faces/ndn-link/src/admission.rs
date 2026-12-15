@@ -1665,9 +1665,15 @@ fn decide_identified(
                 .caused_by(why),
             ));
         }
+        // The first link of a code's dial (`unidentified_routes`, not yet made again) reached
+        // whoever answers at the code's address — the namespace's relay as often as the device
+        // the code names — and the join judges that party by the record it fetches: a device it
+        // proves is admitted as itself. The link made again expects the entry's device.
+        let first_link = p.unidentified_routes.is_some()
+            && !peer.is_some_and(|i| judge.relinked.lock().contains(&i));
         if let Some(device) = &p.device {
             match &identities {
-                Ok(ids) if !ids.iter().any(|id| id.device == *device) => {
+                Ok(ids) if !first_link && !ids.iter().any(|id| id.device == *device) => {
                     let devices: Vec<Name> = ids.iter().map(|id| id.device.clone()).collect();
                     return Err(Refusal::new(
                         CloseReason::NotTheExpectedDevice,
@@ -3896,6 +3902,49 @@ mod tests {
                 refusal.detail.text
             );
         }
+    }
+
+    /// A short code's first contact (pairing.md §6.1 step 2) is only where to try: the code
+    /// names its CA, and the party at the address is the namespace's relay as often as the CA.
+    /// A device that holds the namespace already (paired before, or denied) and dials it again
+    /// admits that relay as the device it proves, not refused as "not the CA"; the join judges
+    /// the party by the CA's record. Once the link is made again the entry's device is
+    /// expected as any peer's is.
+    #[test]
+    fn a_first_contact_holding_its_namespace_admits_the_relay_it_reaches() {
+        let first = PeerSpec {
+            unidentified_routes: Some(vec![n("/b/CA/32=hint")]),
+            ..spec(Some(THEIRS), Some("/b/CA"))
+        };
+        let world = holding_b(vec![first]);
+        let admitted = decide_identified(
+            &world.judge(),
+            THEIRS,
+            Ok(vec![held_in_b("/b/node/relay")]),
+            Some(PeerId(0)),
+            Some(PeerId(0)),
+        )
+        .expect("the first contact is admitted as the relay it is");
+        assert_eq!(
+            admitted.identity().map(|id| id.device.clone()),
+            Some(n("/b/node/relay"))
+        );
+
+        world.relinked.lock().insert(PeerId(0));
+        let refusal = decide_identified(
+            &world.judge(),
+            THEIRS,
+            Ok(vec![held_in_b("/b/node/relay")]),
+            Some(PeerId(0)),
+            Some(PeerId(0)),
+        )
+        .err()
+        .expect("the link made again expects the device the entry names");
+        assert!(
+            refusal.detail.is(code::NOT_EXPECTED_DEVICE),
+            "{:?}",
+            refusal.detail
+        );
     }
 
     #[test]
