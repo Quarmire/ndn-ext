@@ -250,12 +250,16 @@ struct Parts {
 }
 
 impl Parts {
-    fn new(device: &str, listen: bool) -> Parts {
+    /// A device's parts, its key drawn at random or, with `seed`, that secret.
+    fn new(device: &str, listen: bool, seed: Option<[u8; 32]>) -> Parts {
         let name = n(device);
         let keys = Arc::new(SecurityManager::new());
-        let key_name = keys
-            .generate_ed25519(name.clone().append("KEY").append("1"))
-            .unwrap();
+        let key = name.clone().append("KEY").append("1");
+        let key_name = match seed {
+            Some(seed) => keys.generate_ed25519_from_seed(key, &seed),
+            None => keys.generate_ed25519(key),
+        }
+        .unwrap();
         let signer = keys.get_signer_sync(&key_name).unwrap();
         let public = signer.public_key().unwrap();
         let link_key = LinkKey::from_signer(signer).unwrap();
@@ -641,8 +645,36 @@ pub async fn embedded_on(
     setup: Setup,
     store: Arc<dyn DataStore>,
 ) -> Embedded {
+    embedded_with(person, device, setup, store, None).await
+}
+
+/// [`embedded`] with the device key the Ed25519 secret `seed`: a test that
+/// needs two keys in a known order chooses them, never draws them.
+pub async fn embedded_seeded(
+    person: &Person,
+    device: &str,
+    setup: Setup,
+    seed: [u8; 32],
+) -> Embedded {
+    embedded_with(
+        person,
+        device,
+        setup,
+        Arc::new(MemoryStore::new()),
+        Some(seed),
+    )
+    .await
+}
+
+async fn embedded_with(
+    person: &Person,
+    device: &str,
+    setup: Setup,
+    store: Arc<dyn DataStore>,
+    seed: Option<[u8; 32]>,
+) -> Embedded {
     log_to_file();
-    let parts = Parts::new(device, setup.listen);
+    let parts = Parts::new(device, setup.listen, seed);
     let cert = parts.certified(person, setup.cert_ms).await;
     let (validator, trust) = trust(person, &cert);
     boot(

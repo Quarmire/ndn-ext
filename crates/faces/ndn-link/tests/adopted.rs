@@ -28,17 +28,26 @@ fn faces_to(on: &Embedded, key: KeyFingerprint) -> Vec<FaceId> {
         .collect()
 }
 
-/// A device `device` of `person` whose key sorts below `master`'s: the
-/// master device's own dial of it then gives way to the link it dialled.
-async fn below(person: &Person, master: &Embedded, device: &str, setup: Setup) -> Embedded {
-    for _ in 0..32 {
-        let node = embedded(person, device, setup.clone()).await;
-        if node.key < master.key {
-            return node;
-        }
-        node.close().await;
+/// The link key fingerprint of the Ed25519 secret `seed`.
+fn fingerprint_of(seed: [u8; 32]) -> KeyFingerprint {
+    let keys = ndn_security::SecurityManager::new();
+    let name = keys
+        .generate_ed25519_from_seed(n("/seed/KEY/1"), &seed)
+        .unwrap();
+    ndn_face_quic::LinkKey::from_signer(keys.get_signer_sync(&name).unwrap())
+        .unwrap()
+        .fingerprint()
+}
+
+/// Two fixed device secrets, the one whose key sorts lower first: the device
+/// given the first is the one whose dial the other's gives way to.
+fn seeds_low_high() -> ([u8; 32], [u8; 32]) {
+    let (a, b) = ([1u8; 32], [2u8; 32]);
+    if fingerprint_of(a) < fingerprint_of(b) {
+        (a, b)
+    } else {
+        (b, a)
     }
-    panic!("no key of {device} sorted below the master device's in 32 tries");
 }
 
 /// The node as the master device adds it: a relay it uses, by key and address.
@@ -81,9 +90,14 @@ fn entry(label: &str, to: &Embedded, routes: Option<Vec<Name>>) -> PeerSpec {
 async fn an_accepted_node_link_a_relay_peer_gives_way_to_routes_the_namespace_until_the_peer_goes()
 {
     let alice = Person::new("/alice").await;
-    let laptop = embedded(&alice, &alice.device("laptop"), Setup::inviter()).await;
+    let (low, high) = seeds_low_high();
+    let laptop = embedded_seeded(&alice, &alice.device("laptop"), Setup::inviter(), high).await;
     let hub_device: Name = format!("{}/node/hub", alice.ns).parse().unwrap();
-    let hub = below(&alice, &laptop, &hub_device.to_string(), Setup::inviter()).await;
+    let hub = embedded_seeded(&alice, &hub_device.to_string(), Setup::inviter(), low).await;
+    assert!(
+        hub.key < laptop.key,
+        "the hub's key sorts below the laptop's"
+    );
     let ns = alice.ns.to_string();
     let followed = n("/bob/32=sync/doc");
     laptop
@@ -153,11 +167,16 @@ async fn an_accepted_node_link_a_relay_peer_gives_way_to_routes_the_namespace_un
 async fn the_node_routes_its_entry_routes_over_the_link_its_peer_gives_way_to() {
     let alice = Person::new("/alice").await;
     let hub_device: Name = format!("{}/node/hub", alice.ns).parse().unwrap();
-    let hub = embedded(&alice, &hub_device.to_string(), Setup::inviter()).await;
+    let (low, high) = seeds_low_high();
+    let hub = embedded_seeded(&alice, &hub_device.to_string(), Setup::inviter(), high).await;
     // The node's dial gives way when the link the laptop dialled (accepted at
     // the node) is the one kept: the laptop's key sorts below the node's.
     let laptop_device = alice.device("laptop");
-    let laptop = below(&alice, &hub, &laptop_device, Setup::inviter()).await;
+    let laptop = embedded_seeded(&alice, &laptop_device, Setup::inviter(), low).await;
+    assert!(
+        laptop.key < hub.key,
+        "the laptop's key sorts below the hub's"
+    );
     let ns = alice.ns.to_string();
 
     laptop.links.add_peer(relay_entry(&hub, hub_device));
@@ -194,8 +213,10 @@ async fn the_node_routes_its_entry_routes_over_the_link_its_peer_gives_way_to() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_served_device_a_peer_entry_gives_way_to_gains_no_route_to_its_namespace() {
     let (sr, sx) = (Person::new("/r").await, Person::with_ca("/x").await);
-    let relay = embedded(&sr, &sr.device("relay"), Setup::open()).await;
-    let k = below(&sx, &relay, "/x/node/k", Setup::inviter()).await;
+    let (low, high) = seeds_low_high();
+    let relay = embedded_seeded(&sr, &sr.device("relay"), Setup::open(), high).await;
+    let k = embedded_seeded(&sx, "/x/node/k", Setup::inviter(), low).await;
+    assert!(k.key < relay.key, "k's key sorts below the relay's");
     k.links.add_peer(PeerSpec {
         label: "relay".into(),
         device: None,
