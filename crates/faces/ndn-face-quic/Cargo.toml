@@ -52,6 +52,8 @@ ndn-sync      = { workspace = true }
 tokio-util    = { workspace = true }
 # tests/lineage.rs: the largest introduction ask (`ndn-invite`'s wire) across a link.
 ndn-invite    = { workspace = true }
+# tests/lineage.rs: the ask's prefix (`intro_prefix`), which is `ndn-pair-code`'s.
+ndn-pair-code = { workspace = true }
 
 [[example]]
 name = "carrier_bench"

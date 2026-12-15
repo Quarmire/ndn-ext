@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_face_quic::{Admission, Link, LinkEndpoint, LinkHello, LinkKey, LinkTransportConfig};
-use ndn_invite::wire::{AskBody, IntroAsk, NONCE_LEN, intro_prefix, offer_name};
+use ndn_invite::wire::{AskBody, IntroAsk, NONCE_LEN, offer_name};
 use ndn_packet::Name;
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_packet::fragment::ReassemblyBuffer;
 use ndn_packet::lp::LpPacket;
+use ndn_pair_code::intro_prefix;
 use ndn_security::Ed25519Signer;
 use ndn_security::confidentiality::{ContentKey, RecipientKey, Sealed, wrap_ck_to};
 use ndn_security::self_certifying::{LINEAGE_OCTETS_MAX, LINEAGE_VERSIONS_MAX};
