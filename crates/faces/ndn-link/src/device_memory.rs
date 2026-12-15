@@ -1,7 +1,8 @@
-//! A data-layer node's store as the link memory (feature `introductions`;
-//! `ndn-rs/docs/specs/ndn-link.md` §17C.4): one note per peer, named by the
-//! peer's key in hex, at `/localhost/ndn-link/memory/<key>` in the node's
-//! [`DataStore`] (a prefix no device serves; the value is the note's octets).
+//! A [`DataStore`] as the link memory (feature `memory`; no data layer needed;
+//! `ndn-rs/docs/specs/ndn-link.md` §17C.4): a data-layer node's store or a file
+//! store (`ndn_sync::store::BackendStore`). One note per peer, named by the
+//! peer's key in hex, at `/localhost/ndn-link/memory/<key>` in the store (a
+//! prefix no device serves; the value is the note's octets).
 //!
 //! The note is local, unauthenticated host data: what it holds is a hint and
 //! decides nothing, so a note that does not decode is dropped, and a note whose

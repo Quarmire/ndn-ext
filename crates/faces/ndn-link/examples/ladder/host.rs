@@ -260,13 +260,13 @@ impl ndn_invite::Host for Intro {
         Box::pin(self.core.adopt(adoption))
     }
 
-    fn link_hint(&self) -> Option<ndn_invite::LinkHint> {
+    fn link_hint(&self) -> Option<ndn_pair_code::LinkHint> {
         self.hints.get().and_then(LinkHints::hint)
     }
 
     fn dial<'a>(
         &'a self,
-        hint: &'a ndn_invite::LinkHint,
+        hint: &'a ndn_pair_code::LinkHint,
         inviter: &'a Name,
         within: Duration,
     ) -> ndn_invite::Dialing<'a> {
@@ -288,7 +288,7 @@ impl ndn_invite::Host for Intro {
         }
     }
 
-    fn undial(&self, hint: &ndn_invite::LinkHint, inviter: &Name) {
+    fn undial(&self, hint: &ndn_pair_code::LinkHint, inviter: &Name) {
         if let Some(hints) = self.hints.get() {
             hints.undial(hint, inviter);
         }

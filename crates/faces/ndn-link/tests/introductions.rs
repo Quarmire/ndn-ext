@@ -25,9 +25,8 @@ use ndn_face_quic::{
 use ndn_heap::{Config, NextStep, Node, PutOptions, Readers, Share, Timestamp, Transport};
 use ndn_invite::wire::HintRecord;
 use ndn_invite::{
-    Adopting, Code, Contact, Dialing, FirstDialing, HintCandidate, HintKind, Host as InviteHost,
-    IntroPolicy, InviteConfig, InviteError, Invites, Joined, LINK_HINT_CANDIDATES_MAX, LinkHint,
-    Offer, Role, ShortCode, hint_name, hint_prefix, hint_token, introduction_prefixes,
+    Adopting, Code, Dialing, FirstDialing, Host as InviteHost, IntroPolicy, InviteConfig,
+    InviteError, Invites, Joined, Offer, Role,
 };
 use ndn_link::{
     Candidate, CandidateKind, CandidateSource, ConfiguredEndpoints, EngineFaces, HostCandidates,
@@ -36,6 +35,10 @@ use ndn_link::{
 };
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_packet::{Data, Name};
+use ndn_pair_code::{
+    Contact, HintCandidate, HintKind, LINK_HINT_CANDIDATES_MAX, LinkHint, ShortCode, hint_name,
+    hint_prefix, hint_token, introduction_prefixes,
+};
 use ndn_security::{
     AdvertisedRelay, Certificate, Keyring, SecurityManager, SecurityProfile, SignedTrustContext,
     TrustSchema, Validator,

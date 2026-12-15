@@ -29,7 +29,7 @@ use ndn_heap::{
 };
 use ndn_invite::{
     Adopting, Code, Dialing, FirstDialing, Grant as InviteGrant, Host as InviteHost, IntroPolicy,
-    InviteConfig, InviteError, Invites, Joined, LinkHint, Offer, Role,
+    InviteConfig, InviteError, Invites, Joined, Offer, Role,
 };
 use ndn_link::{
     ConfiguredEndpoints, DeviceMemory, Direction, EngineFaces, Grant, GrantRole, HostCandidates,
@@ -37,6 +37,7 @@ use ndn_link::{
     MemoryFuture, MemoryOptions, PeerRecord, RelayService, RememberedState, ServePolicy,
 };
 use ndn_packet::{Data, Name};
+use ndn_pair_code::LinkHint;
 use ndn_security::{
     Certificate, Keyring, SecurityManager, SecurityProfile, SignedTrustContext, TrustSchema,
     Validator,

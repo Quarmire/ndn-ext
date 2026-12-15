@@ -16,8 +16,9 @@ use common::{
     ANN, Embedded, LONG, Person, Setup, dials, embedded, invited, linked, n, offered, until,
 };
 use ndn_face_quic::KeyFingerprint;
-use ndn_invite::{Role, introduction_prefixes};
+use ndn_invite::Role;
 use ndn_link::{LinkReliability, PeerSpec};
+use ndn_pair_code::introduction_prefixes;
 
 /// Whether each path `on` has to the device with `key` frames reliability; empty when it
 /// has none.

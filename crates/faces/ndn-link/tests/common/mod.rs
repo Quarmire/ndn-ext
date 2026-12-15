@@ -26,13 +26,14 @@ use ndn_heap::{
 };
 use ndn_invite::{
     Adopting, Code, Departure, Dialing, FirstDialing, Grant, Host as InviteHost, IntroPolicy,
-    InviteConfig, InviteError, Invites, Joined, LinkHint, Offer, Role,
+    InviteConfig, InviteError, Invites, Joined, Offer, Role,
 };
 use ndn_link::{
     ConfiguredEndpoints, FaceSink, HostCandidates, LinkDetail, LinkHints, LinkReliability,
     LinkSetup, LinkTrust, Links, Quotas, RelayService, ServePolicy,
 };
 use ndn_packet::Name;
+use ndn_pair_code::LinkHint;
 use ndn_security::self_certifying::Genesis;
 use ndn_security::sync_group;
 use ndn_security::{

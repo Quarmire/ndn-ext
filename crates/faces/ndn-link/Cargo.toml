@@ -32,20 +32,31 @@ ndn-mgmt-wire = { workspace = true }
 # carries a held one's.
 ndn-engine    = { workspace = true, optional = true }
 ndn-namespace = { workspace = true, optional = true }
-# `LinkHints`: a data-layer device's link hint and dial over these links
-# (ndn-rs invite.md, the introductions of `ndn-invite`); `ndn-heap` names the
-# `Timestamp` and `NextStep` of its API.
+# `LinkHints` (feature `pairing`): a device's link hint and dial over these
+# links for a pairing or introduction code; the hint, its candidates and the
+# introduction prefixes are `ndn-pair-code`'s (ndn-rs invite.md §6.1).
+ndn-pair-code = { workspace = true, optional = true }
+# `LinkHints::serve` and the grants and departures (feature `introductions`):
+# a data-layer device's introductions (ndn-rs invite.md §8.2, `ndn-invite`);
+# `ndn-heap` names the `Timestamp` of their API.
 ndn-invite    = { workspace = true, optional = true }
 ndn-heap      = { workspace = true, optional = true }
-# `DeviceMemory`: the link memory over a data-layer node's `DataStore`
-# (`ndn_sync::DataStore`, `StoreOp`).
+# `DeviceMemory` (feature `memory`): the link memory over any `DataStore` the
+# host gives (`ndn_sync::DataStore`, `StoreOp`), a data-layer node's or a file
+# store (`ndn_sync::store::BackendStore`, whose store feature the host turns on).
 ndn-sync      = { workspace = true, optional = true }
 # The one definition of the fault profile, shared with ndn-sim (feature `fault-injection`).
 ndn-faults    = { workspace = true, optional = true }
 
 [features]
 engine = ["dep:ndn-engine", "dep:ndn-namespace"]
-introductions = ["dep:ndn-invite", "dep:ndn-heap", "dep:ndn-sync"]
+# `LinkHints`: hint, dial, dial_first, undial. No data layer.
+pairing = ["dep:ndn-pair-code"]
+# `DeviceMemory`: the link memory in a `DataStore`. No data layer.
+memory = ["dep:ndn-sync"]
+# `LinkHints::serve`, grants and departures for `ndn-invite`'s introductions,
+# over a data layer; it implies `pairing` and `memory`.
+introductions = ["pairing", "memory", "dep:ndn-invite", "dep:ndn-heap"]
 # The test-only fault layer (ndn-rs ndn-link.md §17B): the seeded profile of the
 # conformance's `--faulty` runs on a real link's face. NEVER enable in a shipped
 # binary; `tools/check-shipped-features.sh` fails when one does.
@@ -64,6 +75,8 @@ ndn-engine = { workspace = true }
 # examples/ladder.rs: the data layer (`ndn-heap`) and its introductions (`ndn-invite`).
 ndn-heap   = { workspace = true }
 ndn-invite = { workspace = true }
+# The moved hint and name items the tests use (`LinkHint`, `introduction_prefixes`, …).
+ndn-pair-code = { workspace = true }
 ndn-app    = { workspace = true }
 ndn-sync   = { workspace = true, features = ["store-fjall"] }
 # tests/common: the test host's `#[async_trait]` impls.
@@ -83,6 +96,11 @@ tracing-subscriber = { workspace = true }
 quinn   = { version = "0.11", default-features = false, features = ["ring", "runtime-tokio", "rustls"] }
 rustls  = { version = "0.23", default-features = false, features = ["ring", "std"] }
 futures = { workspace = true }
+
+# R39: link memory in a file store, with no data layer (`engine` + `memory`).
+[[test]]
+name = "memory_restart"
+required-features = ["engine", "memory"]
 
 [lints]
 workspace = true

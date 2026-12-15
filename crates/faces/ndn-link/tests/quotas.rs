@@ -19,8 +19,9 @@ use common::{
 use ndn_app::EngineAppExt;
 use ndn_face_quic::KeyFingerprint;
 use ndn_heap::wire::{EpochId, GrantAsk, grant_name, seal_key_name};
-use ndn_invite::{Role, intro_prefix, introduction_prefixes};
+use ndn_invite::Role;
 use ndn_packet::{Name, NameComponent};
+use ndn_pair_code::{intro_prefix, introduction_prefixes};
 use tokio::sync::Semaphore;
 
 /// The size of a piece the data layer asks (`ndn_heap::wire`'s chunk).

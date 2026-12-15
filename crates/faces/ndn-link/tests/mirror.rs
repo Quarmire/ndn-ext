@@ -46,7 +46,7 @@ use ndn_heap::{
 };
 use ndn_invite::{
     Adopting, Departure, Dialing, FirstDialing, Grant, Host as InviteHost, IntroPolicy,
-    InviteConfig, InviteError, Invites, Joined, LinkHint, Offer, Role,
+    InviteConfig, InviteError, Invites, Joined, Offer, Role,
 };
 use ndn_link::{
     ConfiguredEndpoints, DeviceMemory, EngineFaces, HostCandidates, LinkDetail, LinkHints,
@@ -55,6 +55,7 @@ use ndn_link::{
 #[cfg(feature = "fault-injection")]
 use ndn_link::{FAULTY, FaultPlan, Faults};
 use ndn_packet::{Data, Name};
+use ndn_pair_code::LinkHint;
 use ndn_security::{
     Certificate, Keyring, SecurityManager, SecurityProfile, SignedTrustContext, TrustSchema,
     Validator,

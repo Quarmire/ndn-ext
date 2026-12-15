@@ -219,8 +219,10 @@
 //! departure mark is held ([`Links::depart`]), narrows them in place to that
 //! record, which the person is told of ([`DepartureSink`]), and closes them
 //! once it is carried (`ndn-rs/docs/specs/ndn-link.md` §8.8). With the
-//! `introductions` feature, `LinkHints` gives a device's `ndn_invite::Invites`
-//! its three halves (its hint, its dial, its undial), serves its
+//! `pairing` feature, `LinkHints` gives a device's pairing or introductions
+//! the three halves of a code's link hint (its hint, its dial, its undial;
+//! the hint is `ndn-pair-code`'s, no data layer). With the `introductions`
+//! feature, which implies `pairing` and `memory`, it also serves a device's
 //! `ndn_invite::Surface`, installs its grants and departure marks and
 //! registers its departure sink (`LinkHints::serve`, `grant`,
 //! `revoke_grant`; `end_grant`, `end_grant_in` and `renew_grant` make a
@@ -259,9 +261,10 @@
 //!
 //! A device that restarts keeps what it learned of its peers, and links with
 //! them again with no peer entry, relay or list of the host's:
-//! [`Links::remember`] takes a [`LinkMemory`] (with the feature
-//! `introductions`, `DeviceMemory` keeps it in an `ndn-heap` node's store, as
-//! notes). It records, for each peer a link was admitted for by an identity in
+//! [`Links::remember`] takes a [`LinkMemory`] (with the feature `memory`,
+//! `DeviceMemory` keeps it in any `ndn_sync::DataStore` the host gives, as
+//! notes: a data-layer node's store, or a file store with no data layer,
+//! `ndn_sync::store::BackendStore::open_fjall`). It records, for each peer a link was admitted for by an identity in
 //! a held namespace, its key, its device and the addresses that worked, and
 //! dials them again in the background. The key is what a redial trusts and an
 //! address is a hint; a remembered peer is never admitted by its key alone, is
@@ -332,7 +335,7 @@ mod asleep;
 mod candidates;
 mod control;
 mod departures;
-#[cfg(feature = "introductions")]
+#[cfg(feature = "memory")]
 mod device_memory;
 mod direct;
 #[cfg(feature = "engine")]
@@ -341,7 +344,7 @@ mod engine;
 mod fault;
 mod fault_report;
 mod grants;
-#[cfg(feature = "introductions")]
+#[cfg(feature = "pairing")]
 mod hints;
 mod host;
 mod introduce;
@@ -370,7 +373,7 @@ pub use candidates::{
     AdvertisedCandidates, Candidate, CandidateKind, CandidateSource, HostCandidates,
 };
 pub use departures::{Departure, DepartureOptions, DepartureSink, DepartureTaking, NotTaken};
-#[cfg(feature = "introductions")]
+#[cfg(feature = "memory")]
 pub use device_memory::DeviceMemory;
 #[cfg(feature = "engine")]
 pub use engine::EngineFaces;
@@ -378,7 +381,7 @@ pub use engine::EngineFaces;
 pub use fault::{FaultFrame, FaultJudge, FaultKind, FaultPlan, FaultVerdict};
 pub use fault_report::FaultReport;
 pub use grants::{Grant, GrantRole};
-#[cfg(feature = "introductions")]
+#[cfg(feature = "pairing")]
 pub use hints::LinkHints;
 pub use host::{
     ConfiguredEndpoints, FaceSink, LinkTrust, OwnMembership, PathCandidate, PathSource, Route,

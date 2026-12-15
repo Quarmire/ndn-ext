@@ -428,7 +428,7 @@ async fn pair(
     joiner: &Phone,
     role: Role,
     device: &str,
-    own: ndn_invite::LinkHint,
+    own: ndn_pair_code::LinkHint,
     decision: ndn_cert::Decision,
     cancel: &CancellationToken,
 ) -> Result<Joined, ndn_cert::report::TrustRefusal> {
