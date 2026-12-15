@@ -1603,3 +1603,49 @@ async fn the_listening_port_survives_a_restart_in_the_devices_notes_and_goes_whe
     );
     assert_eq!(kept_port(&ann), None, "the note is removed");
 }
+
+/// TO-NDN-WORKSPACE-25 (DESIGN §6): a `listen` the host was given explicitly
+/// wins over the kept port, which is only the default. A second run whose
+/// host says its socket's port was given keeps listening there (the kept
+/// port is free and is not bound again) and keeps that port as the new note;
+/// the next run with no explicit port binds the kept one, now that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_explicit_listen_port_wins_over_the_kept_one() {
+    let alice = Person::new("/alice").await;
+    let durable = Durable::new(&alice, ANN).await;
+    durable.fresh_port.store(true, Ordering::SeqCst);
+
+    let ann = boot(&durable, Setup::inviter()).await;
+    let first = ann.addr.unwrap().port();
+    ann.remembers_in_the_device();
+    ann.links.shutdown().await.unwrap();
+    assert_eq!(kept_port(&ann), Some(first), "the note holds the port");
+    stopped(ann, first).await;
+
+    // The person gave `listen` this time: that port stays, the kept one is free.
+    let ann = boot(&durable, Setup::inviter()).await;
+    let given = ann.addr.unwrap().port();
+    assert_ne!(given, first, "another port was given");
+    ann.remembers_in_the_device_with(MemoryOptions {
+        listen_given: true,
+        ..on_this_machine()
+    });
+    assert_eq!(
+        ann.endpoint.as_ref().unwrap().local_addr().unwrap().port(),
+        given,
+        "the explicit port wins over the kept one"
+    );
+    ann.links.shutdown().await.unwrap();
+    assert_eq!(kept_port(&ann), Some(given), "the port in use is kept now");
+    stopped(ann, given).await;
+
+    // No explicit port again: the kept one, the given port, is bound.
+    let ann = boot(&durable, Setup::inviter()).await;
+    assert_ne!(ann.addr.unwrap().port(), given, "the system picked another");
+    ann.remembers_in_the_device();
+    assert_eq!(
+        ann.endpoint.as_ref().unwrap().local_addr().unwrap().port(),
+        given,
+        "with no explicit port the kept one is bound again"
+    );
+}

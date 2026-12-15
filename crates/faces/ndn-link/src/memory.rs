@@ -145,6 +145,12 @@ pub struct MemoryOptions {
     /// is a few writes (flash wear, an fsync each), not one per reconnect.
     /// One minute by default; the first write of a record is not delayed.
     pub save_interval: Duration,
+    /// The host's link socket listens on a port the person gave (an explicit
+    /// `listen`): that port wins, and the port kept from an earlier run is
+    /// not bound in its place (the port in use is kept instead). Off by
+    /// default: the host's socket listens on a port the system picked, and
+    /// the kept port is bound again when it is free.
+    pub listen_given: bool,
 }
 
 impl Default for MemoryOptions {
@@ -158,6 +164,7 @@ impl Default for MemoryOptions {
             include_local: false,
             persist_addresses: true,
             save_interval: Duration::from_secs(60),
+            listen_given: false,
         }
     }
 }
@@ -655,12 +662,13 @@ impl Memory {
         options: MemoryOptions,
     ) -> Arc<Memory> {
         let on = Arc::clone(links);
+        let given = options.listen_given;
         Memory::open(
             Arc::downgrade(links),
             links.tasks.child(),
             store,
             options,
-            move |kept| on.settle_listen_port(kept),
+            move |kept| on.settle_listen_port(kept, given),
         )
     }
 
@@ -1185,15 +1193,27 @@ impl Links {
     /// this device listened on (§17D.2): bind the kept port again when it is
     /// not the one in use, free, and a port a device may be reached at (not
     /// 0, not below [`LISTEN_PORT_MIN`](crate::policy::LISTEN_PORT_MIN)),
-    /// else keep listening where it does. Returns the port the socket listens
-    /// on now (`None` when the host's socket does not listen); the peers are
-    /// told (presence refreshed, direct paths punched again with the
-    /// candidates of the port in use) when it is not the one they knew.
-    pub(crate) fn settle_listen_port(self: &Arc<Self>, kept: Option<u16>) -> Option<u16> {
+    /// else keep listening where it does. A port the person gave (`given`,
+    /// [`MemoryOptions::listen_given`]) wins: the kept one is only the
+    /// default, and is not bound in its place. Returns the port the socket
+    /// listens on now (`None` when the host's socket does not listen); the
+    /// peers are told (presence refreshed, direct paths punched again with
+    /// the candidates of the port in use) when it is not the one they knew.
+    pub(crate) fn settle_listen_port(
+        self: &Arc<Self>,
+        kept: Option<u16>,
+        given: bool,
+    ) -> Option<u16> {
         let socket = self.socket.as_ref().filter(|s| s.is_listening())?;
         let local = socket.local_addr().ok()?;
         let mut now = local.port();
-        if let Some(port) = kept.filter(|port| *port != now) {
+        if given && kept.is_some_and(|port| port != now) {
+            tracing::info!(
+                target: "face.quic",
+                "this device listens on the port it was given, {now}, not the one kept from its \
+                 last run; it keeps {now}"
+            );
+        } else if let Some(port) = kept.filter(|port| *port != now) {
             if port < crate::policy::LISTEN_PORT_MIN {
                 tracing::warn!(
                     target: "face.quic",
