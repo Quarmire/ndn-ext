@@ -550,10 +550,14 @@ impl Links {
     ///
     /// `addr` is only where to try, and whoever answers there is a stranger:
     /// the key it proved is no more than a name for its link. Until it
-    /// shows a certificate this device holds the link routes `routes` — for
-    /// an introduction, its introduction prefixes — and nothing else, not
-    /// the names the code claims for `device`, whatever key answered, and
-    /// sends this device's Interests under `routes` only. **The hello is
+    /// shows a certificate of `device` this device holds the link routes
+    /// `routes` — for an introduction, its introduction prefixes — and
+    /// nothing else, not the names the code claims for `device`, whatever
+    /// key answered, and sends this device's Interests under `routes` only.
+    /// A party showing another device of a namespace held here (the
+    /// namespace's relay, to a device that holds it already) is admitted
+    /// unidentified all the same: never remembered, and taken down by the
+    /// join's undial when the record does not hold. **The hello is
     /// empty**: no certificate and no membership is shown to a party nothing
     /// vouches for; the full hello goes on the link made again once this
     /// device holds `device`'s namespace. The dial is judged as

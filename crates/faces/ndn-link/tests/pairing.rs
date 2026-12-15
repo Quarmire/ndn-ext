@@ -470,10 +470,15 @@ async fn pair(
         &on_code,
         cancel,
     );
+    tokio::pin!(joining);
+    // A join that ends before it shows the six digits ends the pairing with what it says.
+    let shown = tokio::select! {
+        joined = &mut joining => return joined,
+        shown = tokio::time::timeout(Duration::from_secs(60), shown_rx.recv()) => shown,
+    };
     let store = laptop.host.approvals().expect("approvals").clone();
     let deciding = async {
-        let shown = tokio::time::timeout(Duration::from_secs(60), shown_rx.recv())
-            .await
+        let shown = shown
             .ok()
             .flatten()
             .expect("the joiner shows the six digits");
@@ -537,12 +542,14 @@ async fn pair_and_decide(
 
 /// The node a node code enrolled, as its daemon runs it: links on its enrolled key showing its
 /// certificate and the namespace's issuers, listening, with the context it adopted, linked to
-/// the laptop.
+/// the laptop when `to_laptop` (a relay of the namespace), else to no one (a device of it that
+/// carries nothing to the CA).
 async fn relay_of(
     laptop: &Laptop,
     node: &Phone,
     key: &Name,
     bind: SocketAddr,
+    to_laptop: bool,
     cancel: &CancellationToken,
 ) -> (Arc<Links>, ShutdownHandle, SocketAddr) {
     let pib = node.vault.pib().unwrap();
@@ -566,17 +573,19 @@ async fn relay_of(
         Some(bind),
         cancel,
     );
-    let to = LinkHints::new(Arc::clone(&laptop.links)).hint().unwrap();
-    links
-        .dial_by_key(
-            KeyFingerprint(to.key),
-            Some(n("/home/bob/admin/desk")),
-            to.candidates.iter().map(|c| c.addr).collect(),
-            Duration::from_secs(20),
-            vec![n("/home/bob")],
-        )
-        .await
-        .expect("the node links to the laptop");
+    if to_laptop {
+        let to = LinkHints::new(Arc::clone(&laptop.links)).hint().unwrap();
+        links
+            .dial_by_key(
+                KeyFingerprint(to.key),
+                Some(n("/home/bob/admin/desk")),
+                to.candidates.iter().map(|c| c.addr).collect(),
+                Duration::from_secs(20),
+                vec![n("/home/bob")],
+            )
+            .await
+            .expect("the node links to the laptop");
+    }
     (links, shutdown, bound.expect("the node listens"))
 }
 
@@ -612,7 +621,8 @@ async fn a_node_paired_by_a_node_code_relays_a_phones_pairing_over_real_links() 
         other => panic!("the node is not enrolled by its node code: {other:?}"),
     };
 
-    let (relay, _relay_shutdown, _) = relay_of(&laptop, &node, &key, loopback(), &cancel).await;
+    let (relay, _relay_shutdown, _) =
+        relay_of(&laptop, &node, &key, loopback(), true, &cancel).await;
     let relay_hint = LinkHints::new(Arc::clone(&relay)).hint().unwrap();
     let phone = phone(phone_dir.path(), &cancel).await;
     match pair(
@@ -620,7 +630,7 @@ async fn a_node_paired_by_a_node_code_relays_a_phones_pairing_over_real_links() 
         &phone,
         Role::Member,
         "phone",
-        relay_hint,
+        relay_hint.clone(),
         ndn_cert::Decision::Approve,
         &cancel,
     )
@@ -649,6 +659,151 @@ async fn a_node_paired_by_a_node_code_relays_a_phones_pairing_over_real_links() 
             .iter()
             .any(|l| l.key == Some(phone_key)),
         "the node carries the phone's link"
+    );
+
+    // A tablet denied once (by a code whose first contact is the laptop) holds /home/bob and is
+    // no member of it. Pairing again through the relay, a new link of its, the first contact
+    // shows /home/bob/node/relay, not the CA the code names: it still pairs.
+    let tablet_dir = tempfile::tempdir().unwrap();
+    let tablet = joiner(tablet_dir.path(), None, &cancel).await;
+    let denied = pair(
+        &laptop,
+        &tablet,
+        Role::Member,
+        "tablet",
+        laptop_hint.clone(),
+        ndn_cert::Decision::Deny {
+            reason: "not yet".into(),
+        },
+        &cancel,
+    )
+    .await;
+    assert!(denied.is_err(), "the tablet is denied: {denied:?}");
+    assert!(
+        tablet.p.keyring().held_for(&n("/home/bob/CA")).is_some(),
+        "the denied tablet holds /home/bob"
+    );
+    assert!(
+        !tablet
+            .links
+            .report()
+            .links
+            .iter()
+            .any(|l| l.key == Some(KeyFingerprint(relay_hint.key))),
+        "the tablet has no link to the relay before its first contact"
+    );
+    match pair(
+        &laptop,
+        &tablet,
+        Role::Member,
+        "tablet",
+        relay_hint,
+        ndn_cert::Decision::Approve,
+        &cancel,
+    )
+    .await
+    {
+        Ok(Joined::Enrolled { identity, .. }) => {
+            assert_eq!(identity, n("/home/bob/member/tablet"))
+        }
+        other => {
+            panic!("a device holding the namespace does not pair through its relay: {other:?}")
+        }
+    }
+    cancel.cancel();
+}
+
+/// A code's first contact is only where to try. A device holding `/home/bob` that reaches a
+/// party proving another device of it (here `/home/bob/node/relay`, carrying nothing to the CA)
+/// links to it for the introduction alone: no route of `/home/bob` goes over it, and when the
+/// join fails (no CA record answers) the link is taken down, not kept as an identified one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_contact_proving_another_device_is_taken_down_when_the_join_fails() {
+    let cancel = CancellationToken::new();
+    common::log_to_file();
+    let laptop_dir = tempfile::tempdir().unwrap();
+    let node_dir = tempfile::tempdir().unwrap();
+    let laptop = laptop(laptop_dir.path(), &cancel).await;
+    let node = phone(node_dir.path(), &cancel).await;
+    let laptop_hint = LinkHints::new(Arc::clone(&laptop.links)).hint().unwrap();
+    let key = match pair(
+        &laptop,
+        &node,
+        Role::Node,
+        "relay",
+        laptop_hint,
+        ndn_cert::Decision::Approve,
+        &cancel,
+    )
+    .await
+    {
+        Ok(Joined::Enrolled { key, .. }) => key,
+        other => panic!("the node is not enrolled: {other:?}"),
+    };
+    // The same device's enrolled key, linked to no one: a /home/bob device no CA is behind.
+    let (stray, _stray_shutdown, _) =
+        relay_of(&laptop, &node, &key, loopback(), false, &cancel).await;
+    let stray_hint = LinkHints::new(Arc::clone(&stray)).hint().unwrap();
+    let made = laptop
+        .host
+        .pairing()
+        .make(
+            &PairRequest {
+                role: Some(Role::Member),
+                device: Some("tablet".into()),
+                created_by: "uid 1000 (bob)".into(),
+                own: Some(stray_hint.clone()),
+                ..PairRequest::default()
+            },
+            &SystemResolver,
+        )
+        .await
+        .expect("a code is made");
+    let host = RealPairLinks {
+        hints: LinkHints::new(Arc::clone(&node.links)),
+        links: Arc::clone(&node.links),
+    };
+    let request = JoinRequest {
+        code: made.code,
+        device: None,
+    };
+    let stray_key = KeyFingerprint(stray_hint.key);
+    let joined = tokio::time::timeout(
+        Duration::from_secs(120),
+        join(
+            &node.p,
+            &node.vault,
+            &host,
+            &SystemResolver,
+            &request,
+            &|_: &PendingEnrollInfo| {},
+            &cancel,
+        ),
+    )
+    .await
+    .expect("the join ends within two minutes");
+    assert!(
+        joined.is_err(),
+        "no CA answers behind the stray: {joined:?}"
+    );
+    let why = format!("{:?}", joined.err());
+    let linked = || {
+        node.links
+            .report()
+            .links
+            .into_iter()
+            .filter(|l| l.key == Some(stray_key))
+            .collect::<Vec<_>>()
+    };
+    // The undial closes the link; its close lands within moments.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !linked().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let left = linked();
+    assert!(
+        left.is_empty(),
+        "the first contact's link is taken down when the join fails ({why}): {left:?}"
     );
     cancel.cancel();
 }
@@ -762,8 +917,15 @@ async fn a_peers_observed_address_never_removes_an_endpoint() {
         Ok(Joined::Enrolled { key, .. }) => key,
         other => panic!("the node is not enrolled by its node code: {other:?}"),
     };
-    let (hub, _shutdown, bound) =
-        relay_of(&laptop, &node, &key, "0.0.0.0:0".parse().unwrap(), &cancel).await;
+    let (hub, _shutdown, bound) = relay_of(
+        &laptop,
+        &node,
+        &key,
+        "0.0.0.0:0".parse().unwrap(),
+        true,
+        &cancel,
+    )
+    .await;
     let own: SocketAddr = format!("127.0.0.1:{}", bound.port()).parse().unwrap();
     // Until the laptop tells the hub where it sees it.
     let observed = tokio::time::timeout(Duration::from_secs(20), async {
