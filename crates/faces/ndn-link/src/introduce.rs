@@ -45,7 +45,7 @@ use ndn_packet::Name;
 use tokio::task::JoinSet;
 
 use crate::admission::{Admitted, Enrollment, Refusal};
-use crate::candidates::{Candidate, CandidateKind};
+use crate::candidates::{Candidate, CandidateKind, best_first, interfaces};
 use crate::host::PathCandidate;
 use crate::links::{Links, Origin, dial_loop, link_exists};
 use crate::peer::{PeerId, PeerSpec};
@@ -324,12 +324,29 @@ impl Links {
 
     /// Where this device takes links, as it knows itself: its listening link socket's host
     /// candidates (a wildcard bind resolved to this host's interface addresses on its port) and
-    /// the addresses configured to reach it, most promising first. Never what a linked device
-    /// reports seeing it at, nor a port-mapping protocol's answer. None when it does not listen.
+    /// the addresses configured to reach it, best first, at most
+    /// [`CANDIDATES_MAX`](crate::policy::CANDIDATES_MAX). Built from this device's own candidate
+    /// sources only — never from what a linked device reports seeing it at (which could take an
+    /// address's place) nor a port-mapping protocol's answer. None when it does not listen.
     pub fn listen_endpoints(&self) -> Vec<SocketAddr> {
-        self.hint_candidates()
+        let Some(socket) = self.socket.as_ref().filter(|s| s.is_listening()) else {
+            return Vec::new();
+        };
+        let Ok(local) = socket.local_addr() else {
+            return Vec::new();
+        };
+        let mut own: Vec<Candidate> = Vec::new();
+        for source in &self.candidates {
+            for c in source.candidates(local) {
+                if matches!(c.kind, CandidateKind::Host | CandidateKind::Advertised)
+                    && !own.iter().any(|o| o.addr == c.addr)
+                {
+                    own.push(c);
+                }
+            }
+        }
+        best_first(own, &interfaces())
             .into_iter()
-            .filter(|c| matches!(c.kind, CandidateKind::Host | CandidateKind::Advertised))
             .map(|c| c.addr)
             .collect()
     }

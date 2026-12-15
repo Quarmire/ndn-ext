@@ -542,8 +542,9 @@ async fn relay_of(
     laptop: &Laptop,
     node: &Phone,
     key: &Name,
+    bind: SocketAddr,
     cancel: &CancellationToken,
-) -> (Arc<Links>, ShutdownHandle) {
+) -> (Arc<Links>, ShutdownHandle, SocketAddr) {
     let pib = node.vault.pib().unwrap();
     let signer = pib.get_signer(key).unwrap();
     let cert = node
@@ -554,7 +555,7 @@ async fn relay_of(
     let mut chain = vec![cert];
     chain.extend(laptop.issuers.iter().cloned());
     let (engine, shutdown, _) = engine().await;
-    let links = links(
+    let (links, bound) = links(
         &engine,
         Arc::new(LinkKey::from_signer(signer).unwrap()),
         Trust {
@@ -562,10 +563,9 @@ async fn relay_of(
             chain,
             ca_keys: Vec::new(),
         },
-        Some(loopback()),
+        Some(bind),
         cancel,
-    )
-    .0;
+    );
     let to = LinkHints::new(Arc::clone(&laptop.links)).hint().unwrap();
     links
         .dial_by_key(
@@ -577,7 +577,7 @@ async fn relay_of(
         )
         .await
         .expect("the node links to the laptop");
-    (links, shutdown)
+    (links, shutdown, bound.expect("the node listens"))
 }
 
 /// R32: a node code enrols `/home/bob/node/relay`, which then relays as any node does: a phone
@@ -612,7 +612,7 @@ async fn a_node_paired_by_a_node_code_relays_a_phones_pairing_over_real_links() 
         other => panic!("the node is not enrolled by its node code: {other:?}"),
     };
 
-    let (relay, _relay_shutdown) = relay_of(&laptop, &node, &key, &cancel).await;
+    let (relay, _relay_shutdown, _) = relay_of(&laptop, &node, &key, loopback(), &cancel).await;
     let relay_hint = LinkHints::new(Arc::clone(&relay)).hint().unwrap();
     let phone = phone(phone_dir.path(), &cancel).await;
     match pair(
@@ -732,6 +732,61 @@ async fn a_node_listening_on_a_wildcard_is_recorded_at_its_host_addresses() {
             .all(|e| !e.ip().is_unspecified() && e.port() == port),
         "no wildcard, every endpoint on the bound port: {:?}",
         record.endpoints
+    );
+    cancel.cancel();
+}
+
+/// R42 review M2: what a linked peer reports seeing this node at never removes one of its own
+/// endpoints: a node bound to `0.0.0.0:P`, fully linked to the laptop over loopback (which sees
+/// it at `127.0.0.1:P`, its own host address too), still lists `127.0.0.1:P`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peers_observed_address_never_removes_an_endpoint() {
+    let cancel = CancellationToken::new();
+    common::log_to_file();
+    let laptop_dir = tempfile::tempdir().unwrap();
+    let node_dir = tempfile::tempdir().unwrap();
+    let laptop = laptop(laptop_dir.path(), &cancel).await;
+    let node = phone(node_dir.path(), &cancel).await;
+    let laptop_hint = LinkHints::new(Arc::clone(&laptop.links)).hint().unwrap();
+    let key = match pair(
+        &laptop,
+        &node,
+        Role::Node,
+        "hub",
+        laptop_hint,
+        ndn_cert::Decision::Approve,
+        &cancel,
+    )
+    .await
+    {
+        Ok(Joined::Enrolled { key, .. }) => key,
+        other => panic!("the node is not enrolled by its node code: {other:?}"),
+    };
+    let (hub, _shutdown, bound) =
+        relay_of(&laptop, &node, &key, "0.0.0.0:0".parse().unwrap(), &cancel).await;
+    let own: SocketAddr = format!("127.0.0.1:{}", bound.port()).parse().unwrap();
+    // Until the laptop tells the hub where it sees it.
+    let observed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if hub
+                .hint_candidates()
+                .iter()
+                .any(|c| c.kind == ndn_link::CandidateKind::Reflexive && c.addr == own)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        observed.is_ok(),
+        "the laptop reports seeing the hub at {own}"
+    );
+    assert!(
+        hub.listen_endpoints().contains(&own),
+        "{own} stays an endpoint: {:?}",
+        hub.listen_endpoints()
     );
     cancel.cancel();
 }
