@@ -1837,8 +1837,26 @@ pub(crate) async fn dial_loop(links: Weak<Links>, id: PeerId, ctl: Arc<PeerCtl>)
         drop(turn);
         if let Err(e) = &attempt
             && link_exists(&e.detail)
-            && let Some(handle) = peer.key.and_then(|key| this.table.link_to_key(&key))
+            && let Some(key) = peer.key
+            && let Some(handle) = this.table.link_to_key(&key)
         {
+            // A link no peer entry named when it came up (accepted before
+            // the host added this peer) was judged, told and routed as a
+            // stranger's: it is made again, now as this peer's. Not for a
+            // remembered peer: a link it dials in is judged as no entry's by
+            // design, so made again it would be unowned again, and the two
+            // redials would close each other's links round after round.
+            if !peer.remembered {
+                this.table.relink_unowned(
+                    &key,
+                    id,
+                    &format!(
+                        "this device added the device of this link as its peer {}; it links again \
+                     as that peer's link",
+                        peer.label
+                    ),
+                );
+            }
             sibling = Some(handle);
             ctl.dialled(None);
             continue;

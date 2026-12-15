@@ -1,0 +1,231 @@
+//! A link this device accepted before the host added its device as a peer,
+//! that the peer's dial then gives way to (the dial finds it up), is made
+//! again: the new link is judged, told and routed as a link of that peer,
+//! whichever side's dial makes it, and goes when the peer goes (R48).
+//!
+//! The order is made explicit, never left to timing: the first link is up
+//! before the peer is added, and the two keys are chosen so the link
+//! accepted first is the one both devices keep when the peer's dial comes up
+//! within the race window ([`ndn_link::keeps_existing`]), which is what makes
+//! the dial give way.
+
+mod common;
+
+use common::*;
+use ndn_face_quic::KeyFingerprint;
+use ndn_link::{PeerSpec, RelaySource, RelayUse};
+use ndn_packet::Name;
+use ndn_transport::FaceId;
+
+/// The face ids of `on`'s link paths to `key`.
+fn faces_to(on: &Embedded, key: KeyFingerprint) -> Vec<FaceId> {
+    on.links
+        .report()
+        .links
+        .iter()
+        .filter(|l| l.key == Some(key))
+        .flat_map(|l| l.paths.iter().map(|p| p.face))
+        .collect()
+}
+
+/// A device `device` of `person` whose key sorts below `master`'s: the
+/// master device's own dial of it then gives way to the link it dialled.
+async fn below(person: &Person, master: &Embedded, device: &str, setup: Setup) -> Embedded {
+    for _ in 0..32 {
+        let node = embedded(person, device, setup.clone()).await;
+        if node.key < master.key {
+            return node;
+        }
+        node.close().await;
+    }
+    panic!("no key of {device} sorted below the master device's in 32 tries");
+}
+
+/// The node as the master device adds it: a relay it uses, by key and address.
+fn relay_entry(node: &Embedded, device: Name) -> PeerSpec {
+    PeerSpec {
+        label: "hub".into(),
+        key: Some(node.key),
+        device: Some(device),
+        endpoints: vec![node.addr.expect("the node listens").to_string()],
+        persistent: true,
+        relay_use: Some(RelayUse {
+            source: RelaySource::User,
+            preference: 0,
+        }),
+        ..PeerSpec::default()
+    }
+}
+
+/// `to` by key and address, with `routes` of its own.
+fn entry(label: &str, to: &Embedded, routes: Option<Vec<Name>>) -> PeerSpec {
+    PeerSpec {
+        label: label.into(),
+        key: Some(to.key),
+        endpoints: vec![to.addr.expect("it listens").to_string()],
+        persistent: true,
+        routes,
+        ..PeerSpec::default()
+    }
+}
+
+/// A node links to the master device (accepted there, routing the node's
+/// name only); the master device then adds the node as a relay peer by key
+/// and address. The link it gives way to is made again as the relay's: the
+/// master device routes the namespace over the node's face (and so
+/// `<ns>/32=trust-context/32=sync`, which the namespace's sync routes over
+/// the namespace's faces), and tells the relay the space groups it follows,
+/// which the node then routes back over the link. Removing the peer takes
+/// those routes away with its link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accepted_node_link_a_relay_peer_gives_way_to_routes_the_namespace_until_the_peer_goes()
+{
+    let alice = Person::new("/alice").await;
+    let laptop = embedded(&alice, &alice.device("laptop"), Setup::inviter()).await;
+    let hub_device: Name = format!("{}/node/hub", alice.ns).parse().unwrap();
+    let hub = below(&alice, &laptop, &hub_device.to_string(), Setup::inviter()).await;
+    let ns = alice.ns.to_string();
+    let followed = n("/bob/32=sync/doc");
+    laptop
+        .links
+        .set_followed_groups([followed.clone()])
+        .unwrap();
+
+    hub.links.add_peer(entry("master", &laptop, None));
+    until("the hub links to the laptop", LONG, async || {
+        linked(&laptop, hub.key) && linked(&hub, laptop.key)
+    })
+    .await;
+    let before = routed_over(&laptop, hub.key);
+    assert!(
+        !before.contains(&ns) && before.contains(&hub_device.to_string()),
+        "an accepted node no peer entry names routes its name only: {before:?}"
+    );
+
+    let id = laptop.links.add_peer(relay_entry(&hub, hub_device.clone()));
+    until(
+        "the laptop routes its namespace over the hub's link",
+        LONG,
+        async || routed_over(&laptop, hub.key).contains(&ns),
+    )
+    .await;
+    let faces = faces_to(&laptop, hub.key);
+    let group: Name = format!("{}/32=trust-context/32=sync/v=3", alice.ns)
+        .parse()
+        .unwrap();
+    let entry = laptop
+        .engine
+        .fib()
+        .lpm(&group)
+        .expect("a route for the group");
+    assert!(
+        entry.nexthops.iter().any(|h| faces.contains(&h.face_id)),
+        "the trust-context group goes over the hub's face"
+    );
+    until(
+        "the hub routes the group the laptop follows, told on the relay's link",
+        LONG,
+        async || routed_over(&hub, laptop.key).contains(&followed.to_string()),
+    )
+    .await;
+
+    laptop.links.remove_peer(id);
+    until("the peer's routes go with it", LONG, async || {
+        !routed_over(&laptop, hub.key).contains(&ns)
+            && laptop
+                .engine
+                .fib()
+                .dump()
+                .into_iter()
+                .all(|(_, e)| !e.nexthops.iter().any(|h| faces.contains(&h.face_id)))
+    })
+    .await;
+    hub.close().await;
+    laptop.close().await;
+}
+
+/// The reverse direction: the master device links to the node (accepted at
+/// the node, which has no entry for it yet); the node then adds the master
+/// device as its peer with routes of its own. The link the node's dial gives
+/// way to is made again as the peer's, routing exactly the routes its entry
+/// gives (the namespace), not the device name it was accepted with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_node_routes_its_entry_routes_over_the_link_its_peer_gives_way_to() {
+    let alice = Person::new("/alice").await;
+    let hub_device: Name = format!("{}/node/hub", alice.ns).parse().unwrap();
+    let hub = embedded(&alice, &hub_device.to_string(), Setup::inviter()).await;
+    // The node's dial gives way when the link the laptop dialled (accepted at
+    // the node) is the one kept: the laptop's key sorts below the node's.
+    let laptop_device = alice.device("laptop");
+    let laptop = below(&alice, &hub, &laptop_device, Setup::inviter()).await;
+    let ns = alice.ns.to_string();
+
+    laptop.links.add_peer(relay_entry(&hub, hub_device));
+    until("the laptop links to the hub", LONG, async || {
+        linked(&laptop, hub.key) && linked(&hub, laptop.key)
+    })
+    .await;
+    let before = routed_over(&hub, laptop.key);
+    assert!(
+        before.contains(&laptop_device) && !before.contains(&ns),
+        "accepted, the laptop's link routes its device name: {before:?}"
+    );
+
+    hub.links
+        .add_peer(entry("master", &laptop, Some(vec![alice.ns.clone()])));
+    until(
+        "the hub routes its entry's routes over the laptop's link",
+        LONG,
+        async || {
+            let now = routed_over(&hub, laptop.key);
+            now.contains(&ns) && !now.contains(&laptop_device)
+        },
+    )
+    .await;
+    hub.close().await;
+    laptop.close().await;
+}
+
+/// A device of another namespace, served by an open relay, links to it; the
+/// relay's host then adds that device by key with routes for a device it
+/// cannot identify. The link the relay's dial gives way to is judged as the
+/// entry's: a served identity proves nothing to an entry by key, so the link
+/// gets the entry's routes and never the served device's namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_served_device_a_peer_entry_gives_way_to_gains_no_route_to_its_namespace() {
+    let (sr, sx) = (Person::new("/r").await, Person::with_ca("/x").await);
+    let relay = embedded(&sr, &sr.device("relay"), Setup::open()).await;
+    let k = below(&sx, &relay, "/x/node/k", Setup::inviter()).await;
+    k.links.add_peer(PeerSpec {
+        label: "relay".into(),
+        device: None,
+        ..relay_entry(&relay, n("/r/relay"))
+    });
+    until("k links to the relay", LONG, async || {
+        linked(&relay, k.key) && linked(&k, relay.key)
+    })
+    .await;
+
+    let marker = n("/r/for-k");
+    relay.links.add_peer(PeerSpec {
+        device: Some(n("/x/node/k")),
+        unidentified_routes: Some(vec![marker.clone()]),
+        ..entry("k", &k, None)
+    });
+    until(
+        "the relay routes k as its entry says, or its namespace",
+        LONG,
+        async || {
+            let now = routed_over(&relay, k.key);
+            now.contains(&marker.to_string()) || now.contains(&"/x".to_string())
+        },
+    )
+    .await;
+    let now = routed_over(&relay, k.key);
+    assert!(
+        !now.contains(&"/x".to_string()),
+        "a served device's namespace is routed to the key an entry names: {now:?}"
+    );
+    k.close().await;
+    relay.close().await;
+}

@@ -794,6 +794,38 @@ impl LinkTable {
         }
     }
 
+    /// The dial of peer `peer` gave way to the link up to `fingerprint`, and
+    /// no peer entry named that link when it came up (this device accepted
+    /// it before the host added the peer): it was judged, told and routed as
+    /// a stranger's link. Close its full link paths with `text`
+    /// ([`CloseReason::Enrolled`]), marking `peer` to be dialled again, so
+    /// the link is made again as that peer's whichever side dials it (an
+    /// accepted link of a key an entry names is that entry's). A link of a
+    /// peer, or with no full link path (an enrollment link), is left alone.
+    pub(crate) fn relink_unowned(&self, fingerprint: &KeyFingerprint, peer: PeerId, text: &str) {
+        let closing: Vec<(LinkHandle, FaceId)> = {
+            let live = self.live.lock();
+            let Some(link) = live.get(fingerprint).filter(|l| l.peer.is_none()) else {
+                return;
+            };
+            link.paths
+                .iter()
+                .filter(|p| p.path.full && p.path.kind == PathKind::Link)
+                .map(|p| (p.path.handle.clone(), p.path.face))
+                .collect()
+        };
+        if closing.is_empty() {
+            return;
+        }
+        // Marked before closing, so the dial loop that sees the close dials
+        // again.
+        self.relink.lock().insert(peer);
+        for (handle, face) in closing {
+            tracing::info!(target: "face.quic", face = face.0, "{text}");
+            handle.close(CloseReason::Enrolled, text);
+        }
+    }
+
     /// Whether `peer` is to be dialled again once.
     pub(crate) fn take_relink(&self, peer: PeerId) -> bool {
         self.relink.lock().remove(&peer)
