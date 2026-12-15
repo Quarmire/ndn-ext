@@ -375,10 +375,11 @@ impl LinkHints {
     /// The joiner's half for a short code's first contact: dial `inviter` at
     /// the one address `addr` with **no key to expect**, within `within`
     /// ([`Links::dial_first`]). `Ok(key)` is the 32 octets of the key the
-    /// handshake proved; the link routes only `inviter`'s introduction
-    /// prefixes (the offers' and asks' and the hint record's names:
-    /// [`introduction_prefixes`]) until the device behind it shows a
-    /// certificate this device holds, whoever answered at `addr`. The dial's
+    /// handshake proved; the link routes only [`first_contact_routes`] —
+    /// `inviter`'s introduction prefixes (the offers' and asks' and the hint
+    /// record's names: [`introduction_prefixes`]) and `inviter`'s own
+    /// certificates — until the device behind it shows a certificate of
+    /// `inviter` this device holds, whoever answered at `addr`. The dial's
     /// hello is empty (no certificate, no membership) and what the party may
     /// send in is bounded to answers under those prefixes and Interests for
     /// this device's own names. The host forwards
@@ -395,12 +396,7 @@ impl LinkHints {
         Box::pin(async move {
             let links = self.links().ok_or_else(|| LINKS_GONE.to_string())?;
             links
-                .dial_first(
-                    inviter.clone(),
-                    addr,
-                    within,
-                    introduction_prefixes(inviter).into(),
-                )
+                .dial_first(inviter.clone(), addr, within, first_contact_routes(inviter))
                 .await
                 .map(|key| key.0)
                 .map_err(|detail| detail.text)
@@ -499,6 +495,17 @@ fn link_departure(departure: &ndn_invite::Departure) -> Departure {
     }
 }
 
+/// What a first contact of `inviter` routes until the party is identified: the introduction
+/// prefixes, and `<inviter>/KEY`, the certificates of the device the code names. A joiner
+/// that holds `inviter`'s namespace already (it paired before, or was denied) validates what
+/// the first contact serves as it validates any Data of that namespace, so it fetches the
+/// signer's certificate over that link; nothing else of the namespace goes over it.
+pub(crate) fn first_contact_routes(inviter: &Name) -> Vec<Name> {
+    let mut routes: Vec<Name> = introduction_prefixes(inviter).into();
+    routes.push(inviter.clone().append("KEY"));
+    routes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,5 +545,14 @@ mod tests {
         assert_eq!(dated.role, GrantRole::Reader);
         assert_eq!(dated.folder, "/alice/32=data/notebook".parse().unwrap());
         assert_eq!(link_grant(&make(None)).until, None);
+    }
+
+    #[test]
+    fn a_first_contact_routes_the_introduction_and_the_inviters_certificates_alone() {
+        let ca: Name = "/home/bob/CA".parse().unwrap();
+        let routes = first_contact_routes(&ca);
+        let mut expected: Vec<Name> = introduction_prefixes(&ca).into();
+        expected.push("/home/bob/CA/KEY".parse().unwrap());
+        assert_eq!(routes, expected);
     }
 }
