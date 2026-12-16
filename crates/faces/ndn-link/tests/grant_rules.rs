@@ -1233,7 +1233,12 @@ async fn a_grant_made_while_the_link_is_up_routes_its_owners_group_at_once() {
     at_phone
         .settles("the phone has its link", |f| f.live.lock().len() == 1)
         .await;
-    assert!(at_ann.sorted_routes().contains(&n("/a/32=sync")));
+    // The face is told before its routes: wait for the first owner's group.
+    at_ann
+        .settles("the first owner's group is routed", |f| {
+            f.sorted_routes().contains(&n("/a/32=sync"))
+        })
+        .await;
     assert!(!at_ann.sorted_routes().contains(&n("/c/32=sync")));
 
     ann_links.grant(entry("/c/32=data/other"));
