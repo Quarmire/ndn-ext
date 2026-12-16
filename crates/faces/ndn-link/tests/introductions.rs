@@ -351,6 +351,9 @@ struct Setup {
     /// It listens for links on a loopback socket and takes introductions
     /// (and links with the people it introduced); otherwise it only dials.
     listen: bool,
+    /// Listening, it serves its own namespaces only (`own`, as a person's Hub
+    /// does) instead of any namespace within quotas.
+    own_only: bool,
     /// Peer entries: the relays it uses.
     peers: Vec<PeerSpec>,
     /// The link hint of its codes.
@@ -443,7 +446,7 @@ async fn embedded_of(person: &Person, parts: Parts, setup: Setup) -> Embedded {
             // only when they ask: it serves any namespace, within quotas
             // (the default `own` serves only its own).
             service: RelayService {
-                serve: if setup.listen {
+                serve: if setup.listen && !setup.own_only {
                     ServePolicy::Open {
                         quotas: Quotas::default(),
                     }
@@ -1197,7 +1200,8 @@ async fn a_first_contact_dial_links_a_key_the_code_did_not_name_and_routes_only_
             introduction_prefixes(&device).into(),
         )
         .await
-        .unwrap_or_else(|e| panic!("{e:?}"));
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .key;
     assert_eq!(proved, laptop.key, "the key the handshake proved");
     assert_eq!(
         routed_over(&phone, laptop.key),
@@ -1292,7 +1296,8 @@ async fn a_stranger_at_a_first_contact_address_gets_the_introduction_prefixes_an
             introduction_prefixes(&device).into(),
         )
         .await
-        .unwrap_or_else(|e| panic!("{e:?}"));
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .key;
     assert_eq!(proved, impostor.key, "the key of whoever answered");
     assert_ne!(proved, laptop.key);
     assert_eq!(
@@ -1360,7 +1365,8 @@ async fn a_first_contact_claiming_a_held_namespace_routes_none_of_its_names() {
             introduction_prefixes(&claimed).into(),
         )
         .await
-        .unwrap_or_else(|e| panic!("{e:?}"));
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .key;
     assert_eq!(proved, laptop.key);
     assert_eq!(
         routed_over_any(&phone),
@@ -2680,7 +2686,8 @@ async fn a_link_made_again_to_a_party_that_shows_no_certificate_is_taken_down() 
             introduction_prefixes(&device).into(),
         )
         .await
-        .unwrap_or_else(|e| panic!("{e:?}"));
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .key;
     assert_eq!(proved, party.key);
     assert!(linked_keys(&phone.links).contains(&party.key));
 
@@ -2699,5 +2706,276 @@ async fn a_link_made_again_to_a_party_that_shows_no_certificate_is_taken_down() 
         routed_over_any(&phone).is_empty(),
         "a route is left over the party's link: {:#?}",
         phone.links.report()
+    );
+}
+
+// ---- a first contact to another person's Hub: their certificates, nothing else -------------------
+
+/// Person B: a Hub serving its own namespace only (`/b/node/hub`, listening),
+/// and B's laptop linked to it, which answers `/b/shared/x` (counting).
+struct HubOfB {
+    b: Person,
+    hub: Embedded,
+    laptop: Embedded,
+    shared_asked: Arc<AtomicUsize>,
+    _shared: ndn_app::ServeGuard,
+}
+
+async fn hub_of_b() -> HubOfB {
+    let b = Person::enrolling("/b").await;
+    let hub = embedded(
+        &b,
+        "/b/node/hub",
+        Setup {
+            listen: true,
+            own_only: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let laptop = embedded(
+        &b,
+        "/b/member/laptop",
+        Setup {
+            peers: vec![PeerSpec {
+                label: "hub".into(),
+                device: Some(n("/b/node/hub")),
+                key: Some(hub.key),
+                endpoints: vec![hub.addr.unwrap().to_string()],
+                persistent: true,
+                ..PeerSpec::default()
+            }],
+            ..Setup::default()
+        },
+    )
+    .await;
+    until(
+        "b's hub links b's laptop by its certificate",
+        Duration::from_secs(20),
+        async || {
+            hub.links
+                .report()
+                .links
+                .iter()
+                .any(|l| l.key == Some(laptop.key) && l.device.is_some())
+        },
+    )
+    .await;
+    let shared_asked = Arc::new(AtomicUsize::new(0));
+    let asked = Arc::clone(&shared_asked);
+    let node = laptop._engine.app_node(laptop.cancel.child_token());
+    let _shared = node
+        .serve(n("/b/shared"), move |interest, responder| {
+            let asked = Arc::clone(&asked);
+            async move {
+                asked.fetch_add(1, Ordering::SeqCst);
+                let data = DataBuilder::new((*interest.name).clone(), b"x").build();
+                let _ = responder.respond_bytes(data).await;
+            }
+        })
+        .await
+        .unwrap();
+    HubOfB {
+        b,
+        hub,
+        laptop,
+        shared_asked,
+        _shared,
+    }
+}
+
+/// An Interest for `name` expressed on `on`'s forwarder (routed by its FIB),
+/// with a lifetime of 4 s: `Err` says why it was not answered.
+async fn fetch(on: &Embedded, name: &Name, by_prefix: bool) -> Result<(), String> {
+    let mut builder = InterestBuilder::new(name.clone()).lifetime(Duration::from_secs(4));
+    if by_prefix {
+        builder = builder.can_be_prefix();
+    }
+    on._engine
+        .app_consumer(on.cancel.child_token())
+        .fetch_with(builder)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("{e:?}"))
+}
+
+/// R49: A dials B's Hub as a first contact by its address (an empty hello),
+/// adopts B's trust context, and then fetches B's device certificate through
+/// the Hub. The first contact stays one on the Hub's side: it never sees A's
+/// certificate, and A is never identified there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_adopting_a_person_by_their_hub_their_certificates_are_fetched_through_it() {
+    let world = hub_of_b().await;
+    let a = Person::new("/a").await;
+    let phone = embedded(&a, "/a/member/phone", Setup::default()).await;
+    let b_ns = world.b.ns.clone();
+    phone
+        .links
+        .dial_first(
+            b_ns.clone(),
+            world.hub.addr.unwrap(),
+            Duration::from_secs(10),
+            vec![ndn_cert::onboarding::rdr_prefix(&b_ns)],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the first contact links: {e:?}"));
+
+    phone
+        .validator
+        .adopt_context(Arc::clone(&world.b.ctx))
+        .unwrap();
+    until(
+        "a's first contact to b's hub routes b's public names once b is adopted",
+        Duration::from_secs(20),
+        async || routed_over(&phone, world.hub.key).contains(&b_ns.to_string()),
+    )
+    .await;
+
+    let cert = n("/b/member/laptop/KEY/1");
+    fetch(&phone, &cert, true).await.unwrap_or_else(|e| {
+        panic!(
+            "b's laptop's certificate is not fetched through b's hub: {e}\na: {:#?}\nhub: {:#?}",
+            phone.links.report(),
+            world.hub.links.report()
+        )
+    });
+    let at_hub = world.hub.links.report();
+    let link = at_hub
+        .links
+        .iter()
+        .find(|l| l.key == Some(phone.key))
+        .unwrap_or_else(|| panic!("b's hub has no link to a: {at_hub:#?}"));
+    assert!(
+        link.device.is_none(),
+        "the first contact was escalated: b's hub identified a as {:?}",
+        link.device
+    );
+}
+
+/// After adopting B, A still fetches nothing of B's but their public names
+/// through B's Hub: an Interest for `/b/shared/x` is refused at once (a Nack),
+/// and B's laptop is never asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_adopting_a_person_by_their_hub_their_other_data_is_not_fetched_through_it() {
+    let world = hub_of_b().await;
+    let a = Person::new("/a").await;
+    let phone = embedded(&a, "/a/member/phone", Setup::default()).await;
+    let b_ns = world.b.ns.clone();
+    phone
+        .links
+        .dial_first(
+            b_ns.clone(),
+            world.hub.addr.unwrap(),
+            Duration::from_secs(10),
+            vec![ndn_cert::onboarding::rdr_prefix(&b_ns)],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the first contact links: {e:?}"));
+    phone
+        .validator
+        .adopt_context(Arc::clone(&world.b.ctx))
+        .unwrap();
+    until(
+        "a's first contact to b's hub routes b's public names once b is adopted",
+        Duration::from_secs(20),
+        async || routed_over(&phone, world.hub.key).contains(&b_ns.to_string()),
+    )
+    .await;
+    let refused = fetch(&phone, &n("/b/shared/x"), false).await;
+    assert!(
+        refused.as_ref().is_err_and(|e| e.contains("Nack")),
+        "a's Interest for b's shared data over the first contact was not refused at once: {refused:?}"
+    );
+    assert_eq!(world.shared_asked.load(Ordering::SeqCst), 0);
+    // B's laptop is reachable through the hub all the same: the case proves something.
+    assert!(
+        world
+            .laptop
+            .links
+            .report()
+            .links
+            .iter()
+            .any(|l| l.key == Some(world.hub.key))
+    );
+}
+
+/// A stranger's first contact to B's Hub that routes all of `/b` over it
+/// (its own choice) fetches B's certificates and nothing else: the Hub
+/// carries only the public key material of its namespace to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_strangers_first_contact_fetches_a_hubs_certificates_and_nothing_else() {
+    let world = hub_of_b().await;
+    let c = Person::new("/c").await;
+    let stranger = embedded(&c, "/c/member/phone", Setup::default()).await;
+    let b_ns = world.b.ns.clone();
+    stranger
+        .links
+        .dial_first(
+            b_ns.clone(),
+            world.hub.addr.unwrap(),
+            Duration::from_secs(10),
+            vec![b_ns.clone()],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the first contact links: {e:?}"));
+    fetch(&stranger, &n("/b/member/laptop/KEY/1"), true)
+        .await
+        .unwrap_or_else(|e| panic!("a certificate of b is public, and not fetched: {e}"));
+    let refused = fetch(&stranger, &n("/b/shared/x"), false).await;
+    assert!(
+        refused.is_err(),
+        "a stranger fetched b's shared data through b's hub"
+    );
+    assert_eq!(world.shared_asked.load(Ordering::SeqCst), 0);
+}
+
+/// The peer a first contact added is taken down by its id whatever its link
+/// became: here the party is the very device dialled, of a namespace this
+/// device holds, so the link is identified at once and the key's undial keeps
+/// it; `remove_peer` with the id returned takes it down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_peer_a_first_contact_added_is_taken_down_by_its_id_once_identified() {
+    let world = hub_of_b().await;
+    let tablet = embedded(&world.b, "/b/member/tablet", Setup::default()).await;
+    let reached = tablet
+        .links
+        .dial_first(
+            n("/b/node/hub"),
+            world.hub.addr.unwrap(),
+            Duration::from_secs(10),
+            vec![ndn_cert::onboarding::rdr_prefix(&world.b.ns)],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the first contact links: {e:?}"));
+    assert_eq!(reached.key, world.hub.key);
+    let added = reached.added.expect("the dial added its peer");
+    until(
+        "the tablet identifies its hub",
+        Duration::from_secs(20),
+        async || {
+            tablet
+                .links
+                .report()
+                .links
+                .iter()
+                .any(|l| l.key == Some(world.hub.key) && l.device == Some(n("/b/node/hub")))
+        },
+    )
+    .await;
+    tablet
+        .links
+        .undial_by_key(world.hub.key, "the key's undial keeps an identified link");
+    assert!(linked_keys(&tablet.links).contains(&world.hub.key));
+
+    tablet.links.remove_peer(added);
+    until(
+        "the peer the first contact added is taken down by its id",
+        Duration::from_secs(20),
+        async || !linked_keys(&tablet.links).contains(&world.hub.key),
+    )
+    .await;
+    assert!(
+        routed_over(&tablet, world.hub.key).is_empty(),
+        "a route is left over the link taken down"
     );
 }

@@ -331,6 +331,11 @@ pub(crate) struct Judge<'a> {
     /// device came to hold their namespace: a party that answers such a dial
     /// must show a certificate of that namespace.
     pub(crate) relinked: &'a parking_lot::Mutex<std::collections::HashSet<PeerId>>,
+    /// The first contacts kept as a relay of a namespace this device follows,
+    /// by that namespace: their link carries its public names (trust context,
+    /// key and certificate names) beside the routes, and a party that shows no
+    /// device of it is not admitted again.
+    pub(crate) public_relays: &'a parking_lot::Mutex<std::collections::HashMap<PeerId, Name>>,
     pub(crate) serve: &'a ServePolicy,
     pub(crate) quotas: &'a QuotaState,
     pub(crate) grants: &'a Grants,
@@ -1150,13 +1155,14 @@ impl Judge<'_> {
         if !admitted.identities.is_empty() {
             return None;
         }
-        let routes = self
-            .peers
-            .get(admitted.peer?)?
-            .unidentified_routes
-            .clone()?;
+        let id = admitted.peer?;
+        let routes = self.peers.get(id)?.unidentified_routes.clone()?;
+        // A first contact kept as a relay of a namespace this device follows
+        // also carries that namespace's public names, and nothing else of it.
+        let public = self.public_relays.lock().get(&id).cloned();
         let own = self.own_devices();
-        let (asked, answered) = (routes.clone(), routes.clone());
+        let carried = Arc::new((routes.clone(), public.clone()));
+        let answered = Arc::clone(&carried);
         let (named, allowed) = (own.clone(), own.clone());
         Some(Admission {
             verdict: LinkVerdict::default(),
@@ -1164,8 +1170,7 @@ impl Judge<'_> {
                 receives: Carries::Everything,
                 sends: Carries::Everything,
                 names: Box::new(move |name: &Name| {
-                    asked.iter().any(|r| name.has_prefix(r))
-                        || named.iter().any(|d| name.has_prefix(d))
+                    in_dialled(&carried, name) || named.iter().any(|d| name.has_prefix(d))
                 }),
                 rate: ENROLLMENT_ANSWERS,
                 bandwidth: None,
@@ -1173,9 +1178,7 @@ impl Judge<'_> {
                 interests: None,
                 answered: None,
                 shared: None,
-                answers_in: Some(Box::new(move |name: &Name| {
-                    answered.iter().any(|r| name.has_prefix(r))
-                })),
+                answers_in: Some(Box::new(move |name: &Name| in_dialled(&answered, name))),
                 interests_in: Some(ndn_face_quic::InterestsIn {
                     names: Box::new(move |name: &Name| allowed.iter().any(|d| name.has_prefix(d))),
                     by_hint: false,
@@ -1185,11 +1188,19 @@ impl Judge<'_> {
                 explain: format!(
                     "the link to {} was dialled from an introduction code and the party shows no \
                      certificate this device holds: it carries the answers to what this device \
-                     asks under {} and only the Interests for this device's own names ({}); it \
+                     asks under {}{} and only the Interests for this device's own names ({}); it \
                      links fully once the party shows a certificate of a namespace this device \
                      holds",
                     self.label(admitted),
                     list(&routes),
+                    match &public {
+                        Some(ns) => format!(
+                            " and, the party being a relay of {ns} (which this device follows), \
+                             {ns}'s trust context and key and certificate names; every other \
+                             Interest under {ns} is Nacked"
+                        ),
+                        None => String::new(),
+                    },
                     if own.is_empty() {
                         "none: this device holds no certificate".to_string()
                     } else {
@@ -1677,6 +1688,10 @@ fn decide_identified(
                     if p.unidentified_routes.is_some()
                         && !peer.is_some_and(|i| judge.relinked.lock().contains(&i))
                     {
+                        if let Some(refusal) = public_relay_refusal(judge, peer, &fingerprint, ids)
+                        {
+                            return Err(refusal);
+                        }
                         return Ok(admitted(Vec::new(), None, None, Vec::new()));
                     }
                     let devices: Vec<Name> = ids.iter().map(|id| id.device.clone()).collect();
@@ -1878,9 +1893,45 @@ fn decide_identified(
                     .caused_by(why),
                 ));
             }
+            if let Some(refusal) = public_relay_refusal(judge, peer, &fingerprint, &[]) {
+                return Err(refusal);
+            }
             Ok(admitted(Vec::new(), None, None, Vec::new()))
         }
     }
+}
+
+/// Why the first contact `peer`, kept as a relay of the namespace this device
+/// follows ([`Judge::public_relays`]), is not admitted again: the party now
+/// shows no device of that namespace (`ids`: what it proved). `None`: not such
+/// a first contact, or the party proves a device of the namespace.
+fn public_relay_refusal(
+    judge: &Judge<'_>,
+    peer: Option<PeerId>,
+    fingerprint: &KeyFingerprint,
+    ids: &[Identity],
+) -> Option<Refusal> {
+    let ns = judge.public_relays.lock().get(&peer?).cloned()?;
+    if ids
+        .iter()
+        .any(|id| id.served.is_none() && id.namespace == ns)
+    {
+        return None;
+    }
+    Some(Refusal::new(
+        CloseReason::Unrecognized,
+        LinkDetail::new(
+            code::EXPECTED_DEVICE_UNCONFIRMED,
+            format!(
+                "this device reached a relay of {ns} at this first contact's address and follows \
+                 {ns}; your key {fingerprint} shows no device of {ns} now, so you are not its \
+                 relay. This link is closed and its routes removed: dial the person's Hub again \
+                 at an address they give"
+            ),
+        )
+        .with("namespace", &ns)
+        .with("key", fingerprint),
+    ))
 }
 
 /// Why the link policy of `id`'s namespace refuses it here, if it does:
@@ -2378,6 +2429,25 @@ pub(crate) fn at_ca_endpoint(keyring: &Keyring, namespaces: &[Name], name: &Name
     })
 }
 
+/// Whether `name` is public key material of the namespace `ns`: its trust
+/// context (and the context's RDR metadata), or a key or certificate name of
+/// it ([`is_key_or_certificate_name`]).
+pub(crate) fn public_key_material(ns: &Name, name: &Name) -> bool {
+    name.has_prefix(&rdr_prefix(ns))
+        || (name.has_prefix(ns) && is_key_or_certificate_name(&name.components()[ns.len()..]))
+}
+
+/// Whether a first contact's scope (its routes, and the namespace whose
+/// public key material it carries when it reached a relay of one this device
+/// follows) carries `name`.
+fn in_dialled(carried: &(Vec<Name>, Option<Name>), name: &Name) -> bool {
+    let (routes, public) = carried;
+    routes.iter().any(|r| name.has_prefix(r))
+        || public
+            .as_ref()
+            .is_some_and(|ns| public_key_material(ns, name))
+}
+
 /// `…/KEY/<key-id>`, optionally followed by `<issuer>/<version>`, where
 /// `components` is the name under a namespace (or device) and `KEY` follows
 /// the identity part at once: nothing, `CA` or `<role>/<device>` before it
@@ -2599,6 +2669,7 @@ mod tests {
         introductions: Option<Arc<dyn Introductions>>,
         pairing_codes: Option<Arc<dyn crate::introduce::PairingCodes>>,
         relinked: parking_lot::Mutex<std::collections::HashSet<PeerId>>,
+        public_relays: parking_lot::Mutex<std::collections::HashMap<PeerId, Name>>,
         followed_groups: parking_lot::Mutex<Vec<Name>>,
     }
 
@@ -2614,6 +2685,7 @@ mod tests {
                 introductions: None,
                 pairing_codes: None,
                 relinked: Default::default(),
+                public_relays: Default::default(),
                 followed_groups: Default::default(),
             }
         }
@@ -2622,6 +2694,7 @@ mod tests {
             Judge {
                 trust: self.trust.as_ref(),
                 relinked: &self.relinked,
+                public_relays: &self.public_relays,
                 peers: &self.peers,
                 serve: &self.serve,
                 quotas: &self.quotas,

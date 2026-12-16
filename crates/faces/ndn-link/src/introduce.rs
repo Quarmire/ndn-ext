@@ -25,7 +25,16 @@
 //! linked by the key it proves, on the same terms (only the routes it was
 //! dialled for, until it shows a certificate this device holds), but is sent
 //! an empty hello: no certificate and no membership. The key is returned for
-//! the join to name the link by.
+//! the join to name the link by, and the peer added for the host to take it
+//! down by ([`FirstContact`]).
+//!
+//! Once this device holds the namespace of the device a first contact was
+//! dialled for, the party is judged again by the hello it sent
+//! ([`Links::relink_identified`]): the device dialled itself is linked again
+//! with this device's full hello; a relay of that namespace (another device of
+//! it, a person's Hub) stays a first contact, its hello empty on both sides,
+//! and carries that namespace's public key material besides; a party that
+//! shows no device of it is taken down, shown nothing more.
 //!
 //! What a link dialled from a code carries while its party has shown no
 //! certificate is bounded in both directions ([`Links::dial_by_key`],
@@ -34,12 +43,13 @@
 //! shows no certificate once this device holds the namespace of the device
 //! the code claimed is refused, not admitted again.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ndn_face_quic::{CloseReason, KeyFingerprint, LinkHandle};
+use ndn_face_quic::{ChannelBinding, CloseReason, KeyFingerprint, LinkHandle, LinkHello, PeerKey};
 use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::Name;
 use tokio::task::JoinSet;
@@ -50,6 +60,27 @@ use crate::host::PathCandidate;
 use crate::links::{Links, Origin, dial_loop, link_exists};
 use crate::peer::{PeerId, PeerSpec};
 use crate::policy::CANDIDATES_MAX;
+
+/// The hello a first contact's party sent, as it was judged: kept so the party
+/// is judged again once this device holds the namespace it was dialled for.
+#[derive(Clone)]
+pub(crate) struct PartyHello {
+    pub(crate) key: PeerKey,
+    pub(crate) hello: LinkHello,
+    pub(crate) channel: ChannelBinding,
+}
+
+/// What [`Links::dial_first`] reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstContact {
+    /// The fingerprint of the key the party's handshake proved.
+    pub key: KeyFingerprint,
+    /// The peer the dial added: [`Links::remove_peer`] takes it and its link
+    /// down, whatever the link became (identified or not). `None` when a link
+    /// to that key was up already: the dial added nothing, and that link is
+    /// not its own to take down.
+    pub added: Option<PeerId>,
+}
 
 /// What a device's introductions serve over a link a stranger dialled
 /// (ndn-link §8.6): the host gives it to [`Links::set_introductions`]. For a
@@ -427,7 +458,7 @@ impl Links {
         };
         // A first contact is its own kind until the link is made again (then it is
         // the dial by key it became).
-        if self.first_contacts.lock().contains(&id) {
+        if self.first_contacts.lock().contains_key(&id) {
             return kinds.first_contact;
         }
         (kinds.remembered && peer.remembered)
@@ -436,14 +467,78 @@ impl Links {
 
     /// A trust context was adopted: a link to a device dialled by its key
     /// alone, whose namespace this device holds now, is made again so the
-    /// device is identified in it (and gets the routes of its identity). The
-    /// link made again of a first contact sends this device's full hello:
-    /// the party it reaches was judged by the join (its key is the hint
-    /// record's), and the hello is what lets it identify this device.
-    pub(crate) fn relink_identified(&self) {
-        let keyring = self.trust.keyring();
+    /// device is identified in it (and gets the routes of its identity).
+    ///
+    /// A first contact ([`dial_first`](Self::dial_first)) is judged first by
+    /// the hello its party sent, against the namespace now held, and only one
+    /// whose party proved the very device it was dialled for (an
+    /// introduction's inviter) is made again with this device's full hello,
+    /// which lets that device identify this one. A party that proved another
+    /// device of the namespace (its relay: a person's Hub, dialled by its
+    /// address) is made again **with the first contact's empty hello**, so it
+    /// admits this device as it admitted the first contact, and the link then
+    /// carries the namespace's public key material besides its routes
+    /// ([`Judge::public_relays`](crate::admission::Judge)); it is not judged
+    /// again on later adoptions. A party that proved no device of it is taken
+    /// down, shown nothing more. A dial by key (whose hello was full from the
+    /// start) is made again as before.
+    pub(crate) async fn relink_identified(self: &Arc<Self>) {
+        let keyring = Arc::clone(self.trust.keyring());
+        let kept: HashSet<PeerId> = self.public_relays.lock().keys().copied().collect();
+        let pending: Vec<(PeerId, Name, Name, Option<PartyHello>)> = self
+            .first_contacts
+            .lock()
+            .iter()
+            .filter(|(id, _)| !kept.contains(id))
+            .filter_map(|(id, hello)| {
+                let device = self.peers.get(*id)?.device.clone()?;
+                let ns = keyring.held_for(&device)?.namespace().clone();
+                Some((*id, device, ns, hello.clone()))
+            })
+            .collect();
+        let mut named: HashSet<PeerId> = HashSet::new();
+        let mut relays: HashSet<PeerId> = HashSet::new();
+        for (id, device, ns, hello) in pending {
+            // No hello yet: its handshake is still on its way, and is judged
+            // against the namespace held by then.
+            let Some(hello) = hello else { continue };
+            let proven = self
+                .judge()
+                .identify(&hello.key, &hello.hello, &hello.channel)
+                .await;
+            let held = |i: &&crate::admission::Identity| i.served.is_none();
+            let why = match proven {
+                Ok(p) if p.identities.iter().filter(held).any(|i| i.device == device) => {
+                    named.insert(id);
+                    continue;
+                }
+                Ok(p) if p.identities.iter().filter(held).any(|i| i.namespace == ns) => {
+                    self.public_relays.lock().insert(id, ns);
+                    relays.insert(id);
+                    continue;
+                }
+                Ok(_) => "it shows no certificate of that namespace".to_string(),
+                Err(refusal) => refusal.detail.text,
+            };
+            let text = format!(
+                "this device now holds {ns}, the namespace of {device} it dialled at a first \
+                 contact's address, and the party there is no device of it ({why}): the link is \
+                 taken down and this device shows it nothing more; check the address you were \
+                 given"
+            );
+            tracing::info!(target: "face.quic", peer = %device, "{text}");
+            self.drop_peer(id, &text);
+            self.forget_dialled(id);
+        }
         self.table.relink_identified(
             |peer| {
+                // Made again with the first contact's hello: it stays one.
+                if relays.contains(&peer) {
+                    return true;
+                }
+                if self.first_contacts.lock().contains_key(&peer) && !named.contains(&peer) {
+                    return false;
+                }
                 let held = self
                     .peers
                     .get(peer)
@@ -539,14 +634,16 @@ impl Links {
 
     /// Dial the device `device` at the one address `addr` with **no key to
     /// expect**, within `within` for the handshake: the key is not in the
-    /// code, the hint record fetched over this link names it. `Ok(key)` once
-    /// a link to whoever answers is up, `key` being the fingerprint of the
-    /// key its handshake proved. The link is kept as
-    /// [`dial_by_key`](Self::dial_by_key) keeps its own: not persistent,
-    /// made again once when this device comes to hold `device`'s namespace
-    /// (and the key then shows a certificate there), not otherwise, and
-    /// taken down by [`undial_by_key`](Self::undial_by_key) with the key
-    /// returned.
+    /// code, the hint record fetched over this link names it. `Ok` once a
+    /// link to whoever answers is up, with the fingerprint of the key its
+    /// handshake proved and the peer the dial added ([`FirstContact`]). The
+    /// link is kept as [`dial_by_key`](Self::dial_by_key) keeps its own: not
+    /// persistent, judged again once when this device comes to hold
+    /// `device`'s namespace ([`relink_identified`](Self::relink_identified)),
+    /// and taken down by [`undial_by_key`](Self::undial_by_key) with the key
+    /// returned while it is unidentified, or by
+    /// [`remove_peer`](Self::remove_peer) with the peer returned whatever it
+    /// became.
     ///
     /// `addr` is only where to try, and whoever answers there is a stranger:
     /// the key it proved is no more than a name for its link. Until it
@@ -559,8 +656,9 @@ impl Links {
     /// unidentified all the same: never remembered, and taken down by the
     /// join's undial when the record does not hold. **The hello is
     /// empty**: no certificate and no membership is shown to a party nothing
-    /// vouches for; the full hello goes on the link made again once this
-    /// device holds `device`'s namespace. The dial is judged as
+    /// vouches for; the full hello goes only on the link made again to the
+    /// very device dialled once this device holds `device`'s namespace. The
+    /// dial is judged as
     /// `dial_by_key`'s is once the key is proved: the peer is added with that
     /// key, so the party is admitted as a stranger or refused as it would be
     /// had the code named its key, and a failure leaves no peer, route or
@@ -568,15 +666,15 @@ impl Links {
     ///
     /// One address only, so no race: [`CANDIDATES_MAX`] bounds a hint's
     /// addresses and a short code's first contact is one. A key this device
-    /// already links with is returned, no second link made; this device's
-    /// own key is refused.
+    /// already links with is returned with no peer added, no second link
+    /// made; this device's own key is refused.
     pub async fn dial_first(
         self: &Arc<Self>,
         device: Name,
         addr: SocketAddr,
         within: Duration,
         routes: Vec<Name>,
-    ) -> Result<KeyFingerprint, LinkDetail> {
+    ) -> Result<FirstContact, LinkDetail> {
         if !self.is_online() {
             return Err(crate::online::offline_detail());
         }
@@ -620,7 +718,7 @@ impl Links {
                 CloseReason::Replaced,
                 "a link between these two devices already exists",
             );
-            return Ok(key);
+            return Ok(FirstContact { key, added: None });
         }
         let id = self.peers.add(PeerSpec {
             label: device.to_string(),
@@ -632,16 +730,19 @@ impl Links {
             ..PeerSpec::default()
         });
         self.introduced.lock().insert(id, vec![addr]);
-        self.first_contacts.lock().insert(id);
+        self.first_contacts.lock().insert(id, None);
         match self.establish(hs, Origin::Dialed(id)).await {
             Ok(_handle) => {
                 self.keep_dialled(id);
-                Ok(key)
+                Ok(FirstContact {
+                    key,
+                    added: Some(id),
+                })
             }
             // Another dial of this device to the same key came up first (the same as above).
             Err(e) if link_exists(&e.detail) && self.table.is_linked(&key) => {
                 self.forget_dialled(id);
-                Ok(key)
+                Ok(FirstContact { key, added: None })
             }
             Err(e) => {
                 self.watch_failed(id, Some(key), &e.detail, crate::watch::Next::Gone);
@@ -669,6 +770,7 @@ impl Links {
     pub(crate) fn forget_dialled(&self, id: PeerId) {
         self.introduced.lock().remove(&id);
         self.first_contacts.lock().remove(&id);
+        self.public_relays.lock().remove(&id);
         self.relinked.lock().remove(&id);
         self.ctls.lock().remove(&id);
         self.peers.remove(id);
@@ -998,7 +1100,8 @@ mod tests {
                 routes(),
             )
             .await
-            .unwrap_or_else(|e| panic!("{e:?}"));
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .key;
         assert_eq!(proved, listener.key, "the key the handshake proved");
         assert_eq!(
             joiner.faces.prefixes(),
@@ -1040,8 +1143,10 @@ mod tests {
         };
         let first = dial().await.unwrap_or_else(|e| panic!("{e:?}"));
         let second = dial().await.unwrap_or_else(|e| panic!("{e:?}"));
-        assert_eq!(first, second);
-        assert_eq!(first, listener.key);
+        assert_eq!(first.key, second.key);
+        assert_eq!(first.key, listener.key);
+        assert!(first.added.is_some(), "the first dial adds its peer");
+        assert_eq!(second.added, None, "the second dial adds no peer");
         assert_eq!(joiner.links.report().links.len(), 1);
         assert_eq!(joiner.faces.live.lock().len(), 1);
     }
@@ -1213,7 +1318,8 @@ mod tests {
                 routes.clone(),
             )
             .await
-            .unwrap_or_else(|e| panic!("the CA device takes the first contact: {e:?}"));
+            .unwrap_or_else(|e| panic!("the CA device takes the first contact: {e:?}"))
+            .key;
         assert_eq!(proved, laptop.key);
         phone.links.undial_by_key(proved, "done");
         until("the first contact is gone", || {
@@ -1272,7 +1378,8 @@ mod tests {
                 vec![n("/home/CA/32=hint")],
             )
             .await
-            .unwrap_or_else(|e| panic!("the ended code's record is reachable: {e:?}"));
+            .unwrap_or_else(|e| panic!("the ended code's record is reachable: {e:?}"))
+            .key;
         assert_eq!(proved, laptop.key);
     }
 }

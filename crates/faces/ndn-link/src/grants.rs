@@ -37,7 +37,6 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ndn_cert::onboarding::rdr_prefix;
 use ndn_face_quic::{CloseReason, KeyFingerprint, NameFilter};
 use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::{Name, NameComponent};
@@ -45,7 +44,9 @@ use ndn_security::sync_group;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
-use crate::admission::{Identity, Judge, Refusal, is_key_or_certificate_name, list as list_of};
+use crate::admission::{
+    Identity, Judge, Refusal, is_key_or_certificate_name, list as list_of, public_key_material,
+};
 use crate::departures::Departure;
 use crate::introduce::Introductions;
 use crate::links::Links;
@@ -759,7 +760,7 @@ fn entry_carries(surface: Option<&Arc<dyn Introductions>>, entry: &Grant, name: 
         .iter()
         .any(|ns| public_name(ns, name))
         || folder_namespace(&entry.folder).is_some_and(|ns| {
-            !entry.namespaces.contains(&ns) && public_name_outside_group(&ns, name)
+            !entry.namespaces.contains(&ns) && public_key_material(&ns, name)
         })
         || folder_namespace(&entry.folder).is_some_and(|ns| is_chan_name_of(&ns, name))
         || surface.is_some_and(|s| {
@@ -938,14 +939,7 @@ fn is_announce_of(group: &Name, name: &Name) -> bool {
 /// A name of `ns` that is public by design: its sync group, its trust
 /// context, a key or certificate name.
 fn public_name(ns: &Name, name: &Name) -> bool {
-    name.has_prefix(&sync_group(ns)) || public_name_outside_group(ns, name)
-}
-
-/// [`public_name`] but for the namespace's sync group: its trust context, a
-/// key or certificate name.
-fn public_name_outside_group(ns: &Name, name: &Name) -> bool {
-    name.has_prefix(&rdr_prefix(ns))
-        || (name.has_prefix(ns) && is_key_or_certificate_name(&name.components()[ns.len()..]))
+    name.has_prefix(&sync_group(ns)) || public_key_material(ns, name)
 }
 
 /// `t` as `2026-11-18 14:03:22 UTC`.

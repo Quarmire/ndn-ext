@@ -89,7 +89,8 @@ async fn a_first_contact_link_has_reliability_at_both_ends() {
             introduction_prefixes(&device).into(),
         )
         .await
-        .unwrap_or_else(|e| panic!("{e:?}"));
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .key;
     assert_eq!(proved, ann.key);
     until("the inviter reports the link", LONG, async || {
         linked(&ann, bob.key)

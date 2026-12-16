@@ -152,8 +152,18 @@ pub struct Links {
     /// The peers dialled with no key to expect ([`Links::dial_first`]) that
     /// have not been made again since this device came to hold their
     /// namespace: their hello is empty, as an enrollment link's is (nothing
-    /// of this device is shown to a party no key vouches for).
-    pub(crate) first_contacts: Mutex<HashSet<PeerId>>,
+    /// of this device is shown to a party no key vouches for). Each keeps
+    /// the hello its party sent on the link last admitted, so the party is
+    /// judged again once this device holds the namespace
+    /// ([`Links::relink_identified`]).
+    pub(crate) first_contacts: Mutex<HashMap<PeerId, Option<crate::introduce::PartyHello>>>,
+    /// The first contacts whose party proved, once this device held the
+    /// namespace, a device of it other than the one dialled (its relay, a
+    /// person's Hub), by that namespace: they stay first contacts and carry,
+    /// beside their routes, that namespace's public names only — its trust
+    /// context and its key and certificate names
+    /// ([`Judge::public_relays`](crate::admission::Judge)).
+    pub(crate) public_relays: Mutex<HashMap<PeerId, Name>>,
     /// The peers a code's dial added whose link was closed to be made again
     /// because this device came to hold their namespace: the party that
     /// answers the redial must show a certificate of it
@@ -228,7 +238,8 @@ impl Links {
             pairing_codes: Mutex::new(None),
             followed_groups: Mutex::new(Vec::new()),
             introduced: Mutex::new(HashMap::new()),
-            first_contacts: Mutex::new(HashSet::new()),
+            first_contacts: Mutex::new(HashMap::new()),
+            public_relays: Mutex::new(HashMap::new()),
             relinked: Mutex::new(HashSet::new()),
             states: LinkStates::default(),
             memory: OnceLock::new(),
@@ -268,7 +279,7 @@ impl Links {
                     links.sync_namespace_relays();
                     links.followed_changed();
                     links.announce_all();
-                    links.relink_identified();
+                    links.relink_identified().await;
                 });
             }
         });
@@ -771,6 +782,7 @@ impl Links {
             trust: self.trust.as_ref(),
             peers: &self.peers,
             relinked: &self.relinked,
+            public_relays: &self.public_relays,
             serve: &self.service.serve,
             quotas: &self.quotas,
             grants: &self.grants,
@@ -877,7 +889,7 @@ impl Links {
         // on the link made again once this device holds its namespace.
         let enrolling = match origin {
             Origin::Dialed(id) => {
-                self.first_contacts.lock().contains(&id)
+                self.first_contacts.lock().contains_key(&id)
                     || self.peers.get(id).is_some_and(|p| {
                         let judge = self.judge();
                         p.key.is_none()
@@ -980,6 +992,17 @@ impl Links {
             Origin::Dialed(id) => Some(id),
             _ => None,
         };
+        // The hello a first contact's party sent: judged again once this
+        // device holds the namespace it was dialled for.
+        if let Some(id) = dialed
+            && let Some(kept) = self.first_contacts.lock().get_mut(&id)
+        {
+            *kept = Some(crate::introduce::PartyHello {
+                key: hs.peer_key().clone(),
+                hello: theirs.clone(),
+                channel,
+            });
+        }
         let judge = self.judge();
         let mut admitted = match judge.decide(hs.peer_key(), &theirs, &channel, dialed).await {
             Ok(a) => a,
@@ -1096,6 +1119,23 @@ impl Links {
             .clone()
             .filter(|_| peer.as_ref().is_some_and(|p| p.routes.is_none()));
         let mut routes = routes_for(&self.peers, &admitted, dials, relay_routes);
+        // A first contact that reached a relay of a namespace this device
+        // follows routes that namespace whole, above every real path's cost:
+        // its scope carries only the namespace's public names
+        // ([`Judge::public_relays`](crate::admission::Judge)), and Nacks
+        // every other Interest at once.
+        if admitted.identities.is_empty()
+            && admitted.enrollment.is_none()
+            && let Some(ns) = admitted
+                .peer
+                .and_then(|id| self.public_relays.lock().get(&id).cloned())
+            && !routes.iter().any(|r| r.prefix == ns)
+        {
+            routes.push(crate::host::Route {
+                prefix: ns,
+                cost: crate::policy::JOINED_ROUTE_COST,
+            });
+        }
         // A full link to a key some entry grants also routes the sync group
         // of the owner of each space the key's entries grant, when the data
         // layer gives the space a group (the filter carries only that

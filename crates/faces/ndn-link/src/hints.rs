@@ -135,7 +135,7 @@ impl LinkHints {
             links
                 .dial_first(inviter.clone(), addr, within, first_contact_routes(inviter))
                 .await
-                .map(|key| key.0)
+                .map(|reached| reached.key.0)
                 .map_err(|detail| detail.text)
         })
     }
