@@ -331,11 +331,13 @@ pub(crate) struct Judge<'a> {
     /// device came to hold their namespace: a party that answers such a dial
     /// must show a certificate of that namespace.
     pub(crate) relinked: &'a parking_lot::Mutex<std::collections::HashSet<PeerId>>,
-    /// The first contacts kept as a relay of a namespace this device follows,
-    /// by that namespace: their link carries its public names (trust context,
-    /// key and certificate names) beside the routes, and a party that shows no
-    /// device of it is not admitted again.
-    pub(crate) public_relays: &'a parking_lot::Mutex<std::collections::HashMap<PeerId, Name>>,
+    /// The first contacts this device dialled ([`Links::dial_first`](crate::Links::dial_first)),
+    /// each with whether it reached a relay of a namespace this device follows:
+    /// such a link carries that namespace's public key material beside its
+    /// routes, and a party that shows no device of it is not admitted again.
+    pub(crate) first_contacts: &'a parking_lot::Mutex<
+        std::collections::HashMap<PeerId, crate::introduce::FirstContactState>,
+    >,
     pub(crate) serve: &'a ServePolicy,
     pub(crate) quotas: &'a QuotaState,
     pub(crate) grants: &'a Grants,
@@ -1157,13 +1159,20 @@ impl Judge<'_> {
         }
         let id = admitted.peer?;
         let routes = self.peers.get(id)?.unidentified_routes.clone()?;
-        // A first contact kept as a relay of a namespace this device follows
-        // also carries that namespace's public names, and nothing else of it.
-        let public = self.public_relays.lock().get(&id).cloned();
+        // A first contact also carries, once it is judged a relay of a
+        // namespace this device follows, that namespace's public key
+        // material, and nothing else of it: read at every packet, so the
+        // link is widened in place.
+        let relay = self
+            .first_contacts
+            .lock()
+            .get(&id)
+            .map(|c| Arc::clone(&c.relay_of));
         let own = self.own_devices();
-        let carried = Arc::new((routes.clone(), public.clone()));
+        let carried = Arc::new((routes.clone(), relay));
         let answered = Arc::clone(&carried);
         let (named, allowed) = (own.clone(), own.clone());
+        let first_contact = carried.1.is_some();
         Some(Admission {
             verdict: LinkVerdict::default(),
             scope: Some(LinkScope {
@@ -1193,13 +1202,12 @@ impl Judge<'_> {
                      holds",
                     self.label(admitted),
                     list(&routes),
-                    match &public {
-                        Some(ns) => format!(
-                            " and, the party being a relay of {ns} (which this device follows), \
-                             {ns}'s trust context and key and certificate names; every other \
-                             Interest under {ns} is Nacked"
-                        ),
-                        None => String::new(),
+                    if first_contact {
+                        " and, once the party is judged a relay of the namespace of the device \
+                         dialled (which this device follows), that namespace's trust context and \
+                         key and certificate names; every other Interest under it is Nacked"
+                    } else {
+                        ""
                     },
                     if own.is_empty() {
                         "none: this device holds no certificate".to_string()
@@ -1901,8 +1909,8 @@ fn decide_identified(
     }
 }
 
-/// Why the first contact `peer`, kept as a relay of the namespace this device
-/// follows ([`Judge::public_relays`]), is not admitted again: the party now
+/// Why the first contact `peer`, judged a relay of the namespace this device
+/// follows ([`Judge::first_contacts`]), is not admitted again: the party now
 /// shows no device of that namespace (`ids`: what it proved). `None`: not such
 /// a first contact, or the party proves a device of the namespace.
 fn public_relay_refusal(
@@ -1911,7 +1919,13 @@ fn public_relay_refusal(
     fingerprint: &KeyFingerprint,
     ids: &[Identity],
 ) -> Option<Refusal> {
-    let ns = judge.public_relays.lock().get(&peer?).cloned()?;
+    let ns = judge
+        .first_contacts
+        .lock()
+        .get(&peer?)?
+        .relay_of
+        .get()
+        .cloned()?;
     if ids
         .iter()
         .any(|id| id.served.is_none() && id.namespace == ns)
@@ -2438,35 +2452,63 @@ pub(crate) fn public_key_material(ns: &Name, name: &Name) -> bool {
 }
 
 /// Whether a first contact's scope (its routes, and the namespace whose
-/// public key material it carries when it reached a relay of one this device
-/// follows) carries `name`.
-fn in_dialled(carried: &(Vec<Name>, Option<Name>), name: &Name) -> bool {
-    let (routes, public) = carried;
+/// public key material it carries once it is judged a relay of one this
+/// device follows) carries `name`.
+fn in_dialled(carried: &(Vec<Name>, Option<Arc<std::sync::OnceLock<Name>>>), name: &Name) -> bool {
+    let (routes, relay) = carried;
     routes.iter().any(|r| name.has_prefix(r))
-        || public
+        || relay
             .as_ref()
+            .and_then(|r| r.get())
             .is_some_and(|ns| public_key_material(ns, name))
 }
 
-/// `…/KEY/<key-id>`, optionally followed by `<issuer>/<version>`, where
-/// `components` is the name under a namespace (or device) and `KEY` follows
-/// the identity part at once: nothing, `CA` or `<role>/<device>` before it
-/// (the shapes of the root, the CA's and a device's key names), none of them
-/// a keyword component. A keyword before `KEY` (`32=data`, `32=log`, …)
-/// means the name belongs to a collection, whose path may spell `KEY`
-/// itself.
+/// `KEY/<key-id>`, optionally followed by `<issuer>` and a typed version,
+/// where `components` is the name under a namespace and `KEY` follows the
+/// identity part at once: nothing (the root's), `CA` (the CA's) or
+/// `<role>/<device>` with a role of the namespace schema (a device's), every
+/// component before the version a generic one. Any other name that spells a
+/// `KEY` component — the namespace's own data (`shared/KEY/a`), a collection
+/// (`32=data/…`) — is no key name.
 pub(crate) fn is_key_or_certificate_name(components: &[ndn_packet::NameComponent]) -> bool {
+    use ndn_packet::tlv_type::{NAME_COMPONENT, VERSION};
+    let generic = |c: &ndn_packet::NameComponent| c.typ == NAME_COMPONENT;
     let Some(key) = components
         .iter()
-        .position(|c| c.typ == ndn_packet::tlv_type::NAME_COMPONENT && c.value.as_ref() == b"KEY")
+        .position(|c| generic(c) && c.value.as_ref() == b"KEY")
     else {
         return false;
     };
-    key <= IDENTITY_PART_MAX
-        && components[..key]
-            .iter()
-            .all(|c| c.typ != ndn_packet::tlv_type::KEYWORD)
-        && (1..=3).contains(&(components.len() - key - 1))
+    let identity = &components[..key];
+    let identity_shaped = identity.iter().all(generic)
+        && match identity {
+            [] => true,
+            [ca] => ca.value.as_ref() == b"CA",
+            [role, _device] => Role::ALL
+                .iter()
+                .any(|r| r.as_str().as_bytes() == role.value.as_ref()),
+            _ => false,
+        };
+    let after = &components[key + 1..];
+    identity_shaped
+        && match after {
+            [id] | [id, _] if after.iter().all(generic) => !id.value.is_empty(),
+            [_, _, version] => after[..2].iter().all(generic) && version.typ == VERSION,
+            _ => false,
+        }
+}
+
+/// Whether `name` is a key or certificate name of some namespace: a `KEY`
+/// component with the identity part before it and the key id (issuer,
+/// version) after it of [`is_key_or_certificate_name`], under whatever prefix.
+pub(crate) fn names_a_key(name: &Name) -> bool {
+    let comps = name.components();
+    comps.iter().enumerate().any(|(at, c)| {
+        c.typ == ndn_packet::tlv_type::NAME_COMPONENT
+            && c.value.as_ref() == b"KEY"
+            && (at.saturating_sub(IDENTITY_PART_MAX)..=at)
+                .any(|from| is_key_or_certificate_name(&comps[from..]))
+    })
 }
 
 /// The most components an identity (`<role>/<device>`) has before `KEY` in a
@@ -2551,6 +2593,34 @@ fn certificate_unauthenticated(certificate: &Name, ns: &Name) -> LinkDetail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the shapes of a key or certificate name count: the root's
+    /// (`KEY/…`), the CA's (`CA/KEY/…`) and a device's (`<role>/<device>/KEY/…`,
+    /// a role of the namespace schema), each a key id, an issuer and a typed
+    /// version after `KEY`. A name of the namespace's own data that spells a
+    /// `KEY` component (`shared/KEY/a`) is no key name.
+    #[test]
+    fn only_the_shapes_of_key_and_certificate_names_are_key_names() {
+        let under = |s: &str| n(s).components().to_vec();
+        for name in [
+            "/KEY/k",
+            "/KEY/k/self",
+            "/CA/KEY/ca/NA/v=5",
+            "/member/laptop/KEY/1",
+            "/node/hub/KEY/1/NDNCERT/v=1",
+        ] {
+            assert!(is_key_or_certificate_name(&under(name)), "{name}");
+        }
+        for name in [
+            "/shared/KEY/a",
+            "/photos/2024/KEY/x/y/v=1",
+            "/member/laptop/KEY/1/NDNCERT/5",
+            "/member/laptop/KEY",
+            "/32=data/x/KEY/1",
+        ] {
+            assert!(!is_key_or_certificate_name(&under(name)), "{name}");
+        }
+    }
     use crate::grants::GrantRole;
     use crate::peer::{PeerSpec, RelaySource, RelayUse};
     use crate::serving::Quotas;
@@ -2669,7 +2739,9 @@ mod tests {
         introductions: Option<Arc<dyn Introductions>>,
         pairing_codes: Option<Arc<dyn crate::introduce::PairingCodes>>,
         relinked: parking_lot::Mutex<std::collections::HashSet<PeerId>>,
-        public_relays: parking_lot::Mutex<std::collections::HashMap<PeerId, Name>>,
+        first_contacts: parking_lot::Mutex<
+            std::collections::HashMap<PeerId, crate::introduce::FirstContactState>,
+        >,
         followed_groups: parking_lot::Mutex<Vec<Name>>,
     }
 
@@ -2685,7 +2757,7 @@ mod tests {
                 introductions: None,
                 pairing_codes: None,
                 relinked: Default::default(),
-                public_relays: Default::default(),
+                first_contacts: Default::default(),
                 followed_groups: Default::default(),
             }
         }
@@ -2694,7 +2766,7 @@ mod tests {
             Judge {
                 trust: self.trust.as_ref(),
                 relinked: &self.relinked,
-                public_relays: &self.public_relays,
+                first_contacts: &self.first_contacts,
                 peers: &self.peers,
                 serve: &self.serve,
                 quotas: &self.quotas,

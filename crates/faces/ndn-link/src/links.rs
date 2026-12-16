@@ -153,17 +153,10 @@ pub struct Links {
     /// have not been made again since this device came to hold their
     /// namespace: their hello is empty, as an enrollment link's is (nothing
     /// of this device is shown to a party no key vouches for). Each keeps
-    /// the hello its party sent on the link last admitted, so the party is
-    /// judged again once this device holds the namespace
-    /// ([`Links::relink_identified`]).
-    pub(crate) first_contacts: Mutex<HashMap<PeerId, Option<crate::introduce::PartyHello>>>,
-    /// The first contacts whose party proved, once this device held the
-    /// namespace, a device of it other than the one dialled (its relay, a
-    /// person's Hub), by that namespace: they stay first contacts and carry,
-    /// beside their routes, that namespace's public names only — its trust
-    /// context and its key and certificate names
-    /// ([`Judge::public_relays`](crate::admission::Judge)).
-    pub(crate) public_relays: Mutex<HashMap<PeerId, Name>>,
+    /// the hello its party sent, judged once this device holds the namespace
+    /// ([`Links::judge_first_contact`]), and whether it reached a relay of
+    /// that namespace.
+    pub(crate) first_contacts: Mutex<HashMap<PeerId, crate::introduce::FirstContactState>>,
     /// The peers a code's dial added whose link was closed to be made again
     /// because this device came to hold their namespace: the party that
     /// answers the redial must show a certificate of it
@@ -239,7 +232,6 @@ impl Links {
             followed_groups: Mutex::new(Vec::new()),
             introduced: Mutex::new(HashMap::new()),
             first_contacts: Mutex::new(HashMap::new()),
-            public_relays: Mutex::new(HashMap::new()),
             relinked: Mutex::new(HashSet::new()),
             states: LinkStates::default(),
             memory: OnceLock::new(),
@@ -480,7 +472,7 @@ impl Links {
         if routes.is_empty() {
             return;
         }
-        self.table.add_grant_routes(key, &routes, |face, added| {
+        self.table.add_routes(key, &routes, true, |face, added| {
             self.faces.add_routes(face, added);
             tracing::info!(
                 target: "face.quic",
@@ -782,7 +774,7 @@ impl Links {
             trust: self.trust.as_ref(),
             peers: &self.peers,
             relinked: &self.relinked,
-            public_relays: &self.public_relays,
+            first_contacts: &self.first_contacts,
             serve: &self.service.serve,
             quotas: &self.quotas,
             grants: &self.grants,
@@ -997,7 +989,7 @@ impl Links {
         if let Some(id) = dialed
             && let Some(kept) = self.first_contacts.lock().get_mut(&id)
         {
-            *kept = Some(crate::introduce::PartyHello {
+            kept.hello = Some(crate::introduce::PartyHello {
                 key: hs.peer_key().clone(),
                 hello: theirs.clone(),
                 channel,
@@ -1121,14 +1113,15 @@ impl Links {
         let mut routes = routes_for(&self.peers, &admitted, dials, relay_routes);
         // A first contact that reached a relay of a namespace this device
         // follows routes that namespace whole, above every real path's cost:
-        // its scope carries only the namespace's public names
-        // ([`Judge::public_relays`](crate::admission::Judge)), and Nacks
+        // its scope carries only the namespace's public key material
+        // ([`Judge::first_contacts`](crate::admission::Judge)), and Nacks
         // every other Interest at once.
         if admitted.identities.is_empty()
             && admitted.enrollment.is_none()
-            && let Some(ns) = admitted
-                .peer
-                .and_then(|id| self.public_relays.lock().get(&id).cloned())
+            && let Some(ns) = admitted.peer.and_then(|id| {
+                let contacts = self.first_contacts.lock();
+                contacts.get(&id)?.relay_of.get().cloned()
+            })
             && !routes.iter().any(|r| r.prefix == ns)
         {
             routes.push(crate::host::Route {
@@ -1376,6 +1369,22 @@ impl Links {
                 }
             }
         });
+        // A first contact is judged by its party's hello on every link made of
+        // it too, not only on an adoption: a namespace held before the link
+        // came up (or adopted while it came up) is judged all the same.
+        if let Some(id) = dialed
+            && self.first_contacts.lock().contains_key(&id)
+        {
+            let links = Arc::clone(self);
+            self.spawn(async move {
+                // The very device dialled, its link not identified: the
+                // namespace was adopted while it came up. Made again as an
+                // adoption makes it.
+                if links.judge_first_contact(id).await {
+                    links.relink_identified().await;
+                }
+            });
+        }
         Ok(handle)
     }
 

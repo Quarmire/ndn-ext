@@ -46,7 +46,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use ndn_face_quic::{ChannelBinding, CloseReason, KeyFingerprint, LinkHandle, LinkHello, PeerKey};
@@ -68,6 +68,33 @@ pub(crate) struct PartyHello {
     pub(crate) key: PeerKey,
     pub(crate) hello: LinkHello,
     pub(crate) channel: ChannelBinding,
+}
+
+/// What this device keeps of a first contact ([`Links::dial_first`]) while it
+/// is one.
+#[derive(Clone, Default)]
+pub(crate) struct FirstContactState {
+    /// The hello its party sent on the link last made, `None` before the
+    /// first.
+    pub(crate) hello: Option<PartyHello>,
+    /// The namespace this first contact reached a relay of, once its party
+    /// proved, against that namespace held here, a device of it other than
+    /// the one dialled: its link then carries the namespace's public key
+    /// material besides its routes (read at every packet, so the link is
+    /// widened in place). Never unset: a party that no longer proves a
+    /// device of it is taken down.
+    pub(crate) relay_of: Arc<OnceLock<Name>>,
+}
+
+/// What a first contact's party proved, judged by the hello it sent against
+/// the namespace of the device dialled, held here.
+enum Proved {
+    /// The very device dialled.
+    Dialled,
+    /// Another device of the namespace: its relay.
+    Relay(Name),
+    /// No device of it, and why.
+    Nothing(Name, String),
 }
 
 /// What [`Links::dial_first`] reached.
@@ -470,73 +497,25 @@ impl Links {
     /// device is identified in it (and gets the routes of its identity).
     ///
     /// A first contact ([`dial_first`](Self::dial_first)) is judged first by
-    /// the hello its party sent, against the namespace now held, and only one
-    /// whose party proved the very device it was dialled for (an
-    /// introduction's inviter) is made again with this device's full hello,
-    /// which lets that device identify this one. A party that proved another
-    /// device of the namespace (its relay: a person's Hub, dialled by its
-    /// address) is made again **with the first contact's empty hello**, so it
-    /// admits this device as it admitted the first contact, and the link then
-    /// carries the namespace's public key material besides its routes
-    /// ([`Judge::public_relays`](crate::admission::Judge)); it is not judged
-    /// again on later adoptions. A party that proved no device of it is taken
-    /// down, shown nothing more. A dial by key (whose hello was full from the
-    /// start) is made again as before.
+    /// the hello its party sent ([`judge_first_contact`](Self::judge_first_contact)),
+    /// and only one whose party proved the very device it was dialled for (an
+    /// introduction's inviter) is made again, with this device's full hello,
+    /// which lets that device identify this one. A relay of the namespace is
+    /// widened in place and keeps the first contact's empty hello; a party
+    /// that proved no device of it is taken down. A dial by key (whose hello
+    /// was full from the start) is made again as before.
     pub(crate) async fn relink_identified(self: &Arc<Self>) {
         let keyring = Arc::clone(self.trust.keyring());
-        let kept: HashSet<PeerId> = self.public_relays.lock().keys().copied().collect();
-        let pending: Vec<(PeerId, Name, Name, Option<PartyHello>)> = self
-            .first_contacts
-            .lock()
-            .iter()
-            .filter(|(id, _)| !kept.contains(id))
-            .filter_map(|(id, hello)| {
-                let device = self.peers.get(*id)?.device.clone()?;
-                let ns = keyring.held_for(&device)?.namespace().clone();
-                Some((*id, device, ns, hello.clone()))
-            })
-            .collect();
-        let mut named: HashSet<PeerId> = HashSet::new();
-        let mut relays: HashSet<PeerId> = HashSet::new();
-        for (id, device, ns, hello) in pending {
-            // No hello yet: its handshake is still on its way, and is judged
-            // against the namespace held by then.
-            let Some(hello) = hello else { continue };
-            let proven = self
-                .judge()
-                .identify(&hello.key, &hello.hello, &hello.channel)
-                .await;
-            let held = |i: &&crate::admission::Identity| i.served.is_none();
-            let why = match proven {
-                Ok(p) if p.identities.iter().filter(held).any(|i| i.device == device) => {
-                    named.insert(id);
-                    continue;
-                }
-                Ok(p) if p.identities.iter().filter(held).any(|i| i.namespace == ns) => {
-                    self.public_relays.lock().insert(id, ns);
-                    relays.insert(id);
-                    continue;
-                }
-                Ok(_) => "it shows no certificate of that namespace".to_string(),
-                Err(refusal) => refusal.detail.text,
-            };
-            let text = format!(
-                "this device now holds {ns}, the namespace of {device} it dialled at a first \
-                 contact's address, and the party there is no device of it ({why}): the link is \
-                 taken down and this device shows it nothing more; check the address you were \
-                 given"
-            );
-            tracing::info!(target: "face.quic", peer = %device, "{text}");
-            self.drop_peer(id, &text);
-            self.forget_dialled(id);
+        let ids: Vec<PeerId> = self.first_contacts.lock().keys().copied().collect();
+        let mut dialled: HashSet<PeerId> = HashSet::new();
+        for id in ids {
+            if self.judge_first_contact(id).await {
+                dialled.insert(id);
+            }
         }
         self.table.relink_identified(
             |peer| {
-                // Made again with the first contact's hello: it stays one.
-                if relays.contains(&peer) {
-                    return true;
-                }
-                if self.first_contacts.lock().contains_key(&peer) && !named.contains(&peer) {
+                if self.first_contacts.lock().contains_key(&peer) && !dialled.contains(&peer) {
                     return false;
                 }
                 let held = self
@@ -553,6 +532,103 @@ impl Links {
             },
             |peer| self.introduced.lock().contains_key(&peer),
         );
+    }
+
+    /// Judge the first contact `id` by the hello its party sent, when this
+    /// device holds the namespace of the device it was dialled for (else, or
+    /// with no hello yet, nothing): on every link made of it and on every
+    /// adoption, so neither order of the two decides. `true` when the party is
+    /// the very device dialled and its link is not identified yet: it is to be
+    /// made again with this device's full hello. A relay of the namespace is
+    /// marked one (its link carries the namespace's public key material from
+    /// the next packet) and its link routes the namespace, at
+    /// [`JOINED_ROUTE_COST`](crate::policy::JOINED_ROUTE_COST), above every
+    /// real path's; a party that proves no device of it is taken down, shown
+    /// nothing more.
+    pub(crate) async fn judge_first_contact(self: &Arc<Self>, id: PeerId) -> bool {
+        let Some((device, key, hello, relay_of)) = self.first_contact_party(id) else {
+            return false;
+        };
+        let Some(ns) = self
+            .trust
+            .keyring()
+            .held_for(&device)
+            .map(|c| c.namespace().clone())
+        else {
+            return false;
+        };
+        let proved = match self
+            .judge()
+            .identify(&hello.key, &hello.hello, &hello.channel)
+            .await
+        {
+            Ok(p) => {
+                let held = || p.identities.iter().filter(|i| i.served.is_none());
+                if held().any(|i| i.device == device) {
+                    Proved::Dialled
+                } else if held().any(|i| i.namespace == ns) {
+                    Proved::Relay(ns)
+                } else {
+                    Proved::Nothing(ns, "it shows no certificate of that namespace".into())
+                }
+            }
+            Err(refusal) => Proved::Nothing(ns, refusal.detail.text),
+        };
+        match proved {
+            Proved::Dialled => !self.table.is_identified(&key),
+            Proved::Relay(ns) => {
+                // Still a first contact (not taken down while it was judged).
+                if !self.first_contacts.lock().contains_key(&id) {
+                    return false;
+                }
+                if relay_of.set(ns.clone()).is_ok() {
+                    tracing::info!(
+                        target: "face.quic",
+                        peer = %device,
+                        "the party at this first contact is a relay of {ns}, which this device \
+                         follows: the link carries {ns}'s trust context and certificates besides \
+                         its routes, and nothing else of {ns}"
+                    );
+                }
+                let route = [crate::host::Route {
+                    prefix: ns,
+                    cost: crate::policy::JOINED_ROUTE_COST,
+                }];
+                self.table.add_routes(&key, &route, false, |face, added| {
+                    self.faces().add_routes(face, added);
+                });
+                false
+            }
+            Proved::Nothing(ns, why) => {
+                let text = format!(
+                    "this device holds {ns}, the namespace of {device} it dialled at a first \
+                     contact's address, and the party there is no device of it ({why}): the \
+                     link is taken down and this device shows it nothing more; check the address \
+                     you were given"
+                );
+                tracing::info!(target: "face.quic", peer = %device, "{text}");
+                self.drop_peer(id, &text);
+                self.forget_dialled(id);
+                false
+            }
+        }
+    }
+
+    /// The first contact `id`'s device, key, party's hello and relay mark,
+    /// once its party sent a hello.
+    fn first_contact_party(
+        &self,
+        id: PeerId,
+    ) -> Option<(Name, KeyFingerprint, PartyHello, Arc<OnceLock<Name>>)> {
+        let peer = self.peers.get(id)?;
+        let contacts = self.first_contacts.lock();
+        let state = contacts.get(&id)?;
+        Some((
+            peer.device.clone()?,
+            peer.key?,
+            state.hello.clone()?,
+            Arc::clone(&state.relay_of),
+        ))
     }
 
     /// Dial the device `device` by the key `key` at `addrs` (at most
@@ -730,7 +806,9 @@ impl Links {
             ..PeerSpec::default()
         });
         self.introduced.lock().insert(id, vec![addr]);
-        self.first_contacts.lock().insert(id, None);
+        self.first_contacts
+            .lock()
+            .insert(id, FirstContactState::default());
         match self.establish(hs, Origin::Dialed(id)).await {
             Ok(_handle) => {
                 self.keep_dialled(id);
@@ -770,7 +848,6 @@ impl Links {
     pub(crate) fn forget_dialled(&self, id: PeerId) {
         self.introduced.lock().remove(&id);
         self.first_contacts.lock().remove(&id);
-        self.public_relays.lock().remove(&id);
         self.relinked.lock().remove(&id);
         self.ctls.lock().remove(&id);
         self.peers.remove(id);

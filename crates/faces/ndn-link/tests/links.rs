@@ -513,6 +513,22 @@ async fn a_relay_holds_and_wakes_a_sleeping_device_and_delivers_when_it_links_ag
     })
     .await;
     let waiting = relay_faces.face(false, 1);
+    // A key or certificate name never wakes a device or waits for it (anyone
+    // its relay carries such names for, a stranger's first contact too, could
+    // otherwise wake it at will): Nacked at once, nothing held, no wake.
+    waiting
+        .send_bytes(interest("/dev/KEY/1/NDNCERT"))
+        .await
+        .unwrap();
+    let nack = tokio::time::timeout(Duration::from_secs(2), waiting.recv_bytes())
+        .await
+        .expect("a Nack for a certificate Interest")
+        .unwrap();
+    assert!(ndn_packet::lp::is_lp_packet(&nack));
+    assert!(
+        wakes.0.lock().is_empty(),
+        "a certificate Interest woke the device"
+    );
     for n in 1..=3 {
         waiting
             .send_bytes(interest(&format!("/dev/x{n}")))

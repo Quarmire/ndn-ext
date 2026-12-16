@@ -2819,6 +2819,17 @@ async fn after_adopting_a_person_by_their_hub_their_certificates_are_fetched_thr
         )
         .await
         .unwrap_or_else(|e| panic!("the first contact links: {e:?}"));
+    let faces_to = |on: &Embedded, key: KeyFingerprint| -> Vec<_> {
+        on.links
+            .report()
+            .links
+            .iter()
+            .filter(|l| l.key == Some(key))
+            .flat_map(|l| l.paths.iter().map(|p| p.face))
+            .collect()
+    };
+    let before = faces_to(&phone, world.hub.key);
+    assert!(!before.is_empty(), "the first contact has its link");
 
     phone
         .validator
@@ -2830,7 +2841,11 @@ async fn after_adopting_a_person_by_their_hub_their_certificates_are_fetched_thr
         async || routed_over(&phone, world.hub.key).contains(&b_ns.to_string()),
     )
     .await;
-
+    assert_eq!(
+        faces_to(&phone, world.hub.key),
+        before,
+        "the first contact was made again: the relay's link is widened in place, not closed"
+    );
     let cert = n("/b/member/laptop/KEY/1");
     fetch(&phone, &cert, true).await.unwrap_or_else(|e| {
         panic!(
@@ -2850,6 +2865,40 @@ async fn after_adopting_a_person_by_their_hub_their_certificates_are_fetched_thr
         "the first contact was escalated: b's hub identified a as {:?}",
         link.device
     );
+}
+
+/// A person already followed (their trust context held before the dial) is
+/// reached through their Hub at once: the first contact is judged when its
+/// link comes up, not only when a context is adopted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_already_followed_is_reached_through_their_hub_at_once() {
+    let world = hub_of_b().await;
+    let a = Person::new("/a").await;
+    let phone = embedded(&a, "/a/member/phone", Setup::default()).await;
+    let b_ns = world.b.ns.clone();
+    phone
+        .validator
+        .adopt_context(Arc::clone(&world.b.ctx))
+        .unwrap();
+    phone
+        .links
+        .dial_first(
+            b_ns.clone(),
+            world.hub.addr.unwrap(),
+            Duration::from_secs(10),
+            vec![ndn_cert::onboarding::rdr_prefix(&b_ns)],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the first contact links: {e:?}"));
+    until(
+        "the first contact to the hub of a person already followed routes their public names",
+        Duration::from_secs(20),
+        async || routed_over(&phone, world.hub.key).contains(&b_ns.to_string()),
+    )
+    .await;
+    fetch(&phone, &n("/b/member/laptop/KEY/1"), true)
+        .await
+        .unwrap_or_else(|e| panic!("b's laptop's certificate is not fetched: {e}"));
 }
 
 /// After adopting B, A still fetches nothing of B's but their public names

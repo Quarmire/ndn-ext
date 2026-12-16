@@ -1102,15 +1102,18 @@ impl LinkTable {
         }
     }
 
-    /// Give the full link paths of `key`'s link (dialled or accepted, admitted
-    /// by a grant, a peer entry or a policy) the routes of `routes` they lack
-    /// (a route a path has is left alone), and tell `apply` the face and what
+    /// Give the link paths of `key`'s link (dialled or accepted, admitted by a
+    /// grant, a peer entry or a policy) the routes of `routes` they lack (a
+    /// route a path has is left alone), and tell `apply` the face and what
     /// was added, with the table locked (it must not call back into the
-    /// links). An enrollment, introduction or departure path gets none.
-    pub(crate) fn add_grant_routes(
+    /// links). With `full_only`, an enrollment, introduction or departure path
+    /// gets none; without (a first contact this device dialled, which its
+    /// party may have told is an enrollment link), every link path does.
+    pub(crate) fn add_routes(
         &self,
         key: &KeyFingerprint,
         routes: &[Route],
+        full_only: bool,
         mut apply: impl FnMut(FaceId, &[Route]),
     ) {
         let mut live = self.live.lock();
@@ -1119,7 +1122,7 @@ impl LinkTable {
         };
         for p in &mut link.paths {
             let path = &mut p.path;
-            if !path.full || path.kind != PathKind::Link {
+            if (full_only && !path.full) || path.kind != PathKind::Link {
                 continue;
             }
             let added: Vec<Route> = routes

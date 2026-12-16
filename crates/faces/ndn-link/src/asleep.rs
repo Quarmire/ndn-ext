@@ -254,7 +254,10 @@ impl Links {
     }
 
     /// What to do with an Interest for the device asleep with key
-    /// `fingerprint`: hold it, and wake the device.
+    /// `fingerprint`: hold it, and wake the device. A key or certificate name
+    /// is Nacked instead: public key material is never worth a wake, and this
+    /// relay carries such names for strangers too (a first contact's
+    /// enrollment link), who would otherwise wake the device at will.
     pub(crate) fn asleep_interest(&self, fingerprint: KeyFingerprint, name: &Name) -> Verdict {
         if self.table.is_linked(&fingerprint) {
             // It linked again while this Interest was on its way.
@@ -263,6 +266,16 @@ impl Links {
                 total: usize::MAX,
                 max_hold: None,
             };
+        }
+        if crate::admission::names_a_key(name) {
+            return Verdict::Nack(
+                NackReason::NoRoute,
+                format!(
+                    "{name} is a key or certificate name, and a device asleep here is not woken \
+                     or waited for to answer one: ask again once it is linked, or fetch the \
+                     certificate from a device that holds it"
+                ),
+            );
         }
         let now = Instant::now();
         let mut map = self.sleepers.map.lock();
