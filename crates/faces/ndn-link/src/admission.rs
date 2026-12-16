@@ -2465,11 +2465,12 @@ fn in_dialled(carried: &(Vec<Name>, Option<Arc<std::sync::OnceLock<Name>>>), nam
 
 /// `KEY/<key-id>`, optionally followed by `<issuer>` and a typed version,
 /// where `components` is the name under a namespace and `KEY` follows the
-/// identity part at once: nothing (the root's), `CA` (the CA's) or
+/// identity part at once: nothing (the root's), `CA` (the CA's), `32=enc`
+/// (the person encryption key's, trust-context.md §3.3.14) or
 /// `<role>/<device>` with a role of the namespace schema (a device's), every
-/// component before the version a generic one. Any other name that spells a
-/// `KEY` component — the namespace's own data (`shared/KEY/a`), a collection
-/// (`32=data/…`) — is no key name.
+/// other component before the version a generic one. Any other name that
+/// spells a `KEY` component — the namespace's own data (`shared/KEY/a`), a
+/// collection (`32=data/…`) — is no key name.
 pub(crate) fn is_key_or_certificate_name(components: &[ndn_packet::NameComponent]) -> bool {
     use ndn_packet::tlv_type::{NAME_COMPONENT, VERSION};
     let generic = |c: &ndn_packet::NameComponent| c.typ == NAME_COMPONENT;
@@ -2480,15 +2481,17 @@ pub(crate) fn is_key_or_certificate_name(components: &[ndn_packet::NameComponent
         return false;
     };
     let identity = &components[..key];
-    let identity_shaped = identity.iter().all(generic)
-        && match identity {
-            [] => true,
-            [ca] => ca.value.as_ref() == b"CA",
-            [role, _device] => Role::ALL
-                .iter()
-                .any(|r| r.as_str().as_bytes() == role.value.as_ref()),
-            _ => false,
-        };
+    let enc = ndn_packet::NameComponent::keyword(bytes::Bytes::from_static(b"enc"));
+    let identity_shaped = match identity {
+        [] => true,
+        [only] if *only == enc => true,
+        _ if !identity.iter().all(generic) => false,
+        [ca] => ca.value.as_ref() == b"CA",
+        [role, _device] => Role::ALL
+            .iter()
+            .any(|r| r.as_str().as_bytes() == role.value.as_ref()),
+        _ => false,
+    };
     let after = &components[key + 1..];
     identity_shaped
         && match after {
@@ -2665,6 +2668,11 @@ mod tests {
                 false,
             ),
             (n("/home/32=data/KEY/x"), false),
+            // The person key's certificate opens the pairing grant SUCCESS
+            // carries; nothing else under `<ns>/32=enc`.
+            (n("/home/32=enc/KEY/0011223344556677"), true),
+            (n("/home/32=enc/KEY/0011223344556677/NDNCERT/v=1"), true),
+            (n("/home/32=enc/32=grant/0011223344556677/32=set"), false),
             (n("/elsewhere/CA/NEW"), false),
         ] {
             for relay in [true, false] {

@@ -80,8 +80,14 @@ pub(crate) fn routes_for(
     };
     let mut routes: Vec<Route> = own.into_iter().map(at(base)).collect();
     // The CA endpoints the peer proved it holds the key of (`Admitted::ca`,
-    // set only for a full link of a held device of their namespace).
-    let endpoints: Vec<Name> = admitted.ca.iter().map(|c| c.endpoint.clone()).collect();
+    // set only for a full link of a held device of their namespace), and
+    // the publications of that namespace its CA's device makes: the trust
+    // context and the person encryption packets.
+    let endpoints: Vec<Name> = admitted
+        .ca
+        .iter()
+        .flat_map(|c| ca_holder_prefixes(&c.endpoint))
+        .collect();
     let more = unrouted(&endpoints, &routes, base);
     routes.extend(more);
     if let Some(index) = admitted.peer {
@@ -141,6 +147,22 @@ fn unrouted(prefixes: &[Name], have: &[Route], cost: u32) -> Vec<Route> {
         }
     }
     routes
+}
+
+/// What a link whose peer proved it holds the key of the CA endpoint
+/// `endpoint` (`<ns>/CA`) routes toward it: the endpoint, the namespace's
+/// trust context ([`rdr_prefix`]) and its person encryption packets
+/// (`<ns>/32=enc`), which the CA's device (the root device) publishes.
+pub(crate) fn ca_holder_prefixes(endpoint: &Name) -> Vec<Name> {
+    let c = endpoint.components();
+    let ns = Name::from_components(c[..c.len().saturating_sub(1)].iter().cloned());
+    vec![
+        endpoint.clone(),
+        rdr_prefix(&ns),
+        ns.append_component(ndn_packet::NameComponent::keyword(
+            bytes::Bytes::from_static(b"enc"),
+        )),
+    ]
 }
 
 /// The routes a link admitted by a live grant entry gets for the public
@@ -411,7 +433,10 @@ mod tests {
     /// A full link whose peer proved it holds the key of a CA endpoint of a
     /// held namespace (`Admitted::ca`) routes that endpoint toward it, so an
     /// Interest for `/<ns>/CA/…` a phone sends on an enrollment link at the
-    /// relay (which installs no routes) reaches the CA (SHAPES-R2R3 §2.5).
+    /// relay (which installs no routes) reaches the CA (SHAPES-R2R3 §2.5),
+    /// and the namespace's publications the CA's device makes: its trust
+    /// context (`<ns>/32=trust-context`) and its person encryption packets
+    /// (`<ns>/32=enc`), so a relay that adopted the namespace reaches them.
     /// Without the proof the device is routed by its device name alone, and
     /// an enrollment link never routes it.
     #[test]
@@ -433,6 +458,8 @@ mod tests {
             [
                 route("/home/admin/laptop", 0),
                 route("/home/CA", 0),
+                route("/home/32=trust-context", 0),
+                route("/home/32=enc", 0),
                 route("/home/32=sync", 0)
             ]
         );

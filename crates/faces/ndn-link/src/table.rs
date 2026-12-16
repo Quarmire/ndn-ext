@@ -859,9 +859,10 @@ impl LinkTable {
     }
 
     /// Take from each link the CA endpoints `ended` gives a reason for
-    /// ([`CaHolding::lapse`], [`CaHolding::ended_by`]): the link stays, its
-    /// paths losing the endpoint's route. Returns the routes each face
-    /// loses, for the caller to take from the forwarder.
+    /// ([`CaHolding::lapse`], [`CaHolding::ended_by`]), with the namespace
+    /// publications routed beside each (`routes::ca_holder_prefixes`): the
+    /// link stays, its paths losing those routes. Returns the routes each
+    /// face loses, for the caller to take from the forwarder.
     pub(crate) fn end_ca_routes(
         &self,
         ended: impl Fn(&CaHolding) -> Option<String>,
@@ -875,7 +876,7 @@ impl LinkTable {
                     for p in &link.paths {
                         tracing::warn!(target: "face.quic", face = p.path.face.0, "{text}");
                     }
-                    endpoints.push(holding.endpoint.clone());
+                    endpoints.extend(crate::routes::ca_holder_prefixes(&holding.endpoint));
                     false
                 }
                 None => true,

@@ -791,7 +791,14 @@ async fn pair_over_relay_routes_ca_endpoint_to_the_device_holding_the_ca_key() {
     );
     at_relay
         .settles("the relay routes the CA endpoint to the laptop", |r| {
-            r.sorted_routes() == sorted(&["/a/admin/laptop", "/a/CA", "/a/32=sync"])
+            r.sorted_routes()
+                == sorted(&[
+                    "/a/admin/laptop",
+                    "/a/CA",
+                    "/a/32=trust-context",
+                    "/a/32=enc",
+                    "/a/32=sync",
+                ])
         })
         .await;
 
@@ -824,7 +831,9 @@ async fn pair_over_relay_routes_ca_endpoint_to_the_device_holding_the_ca_key() {
         .unwrap();
     at_relay
         .settles("the CA route goes with the revoked CA certificate", |r| {
-            !r.routed().contains(&n("/a/CA")) && r.routed().contains(&n("/a/member/desk"))
+            !r.routed().contains(&n("/a/CA"))
+                && !r.routed().contains(&n("/a/32=enc"))
+                && r.routed().contains(&n("/a/member/desk"))
         })
         .await;
     cancel.cancel();
@@ -857,7 +866,14 @@ async fn ca_routed_at_relay(
     );
     at_relay
         .settles("the relay routes the CA endpoint to the laptop", |r| {
-            r.sorted_routes() == sorted(&["/a/admin/laptop", "/a/CA", "/a/32=sync"])
+            r.sorted_routes()
+                == sorted(&[
+                    "/a/admin/laptop",
+                    "/a/CA",
+                    "/a/32=trust-context",
+                    "/a/32=enc",
+                    "/a/32=sync",
+                ])
         })
         .await;
     (keyring, at_relay, vec![relay, laptop])
@@ -893,7 +909,9 @@ async fn a_context_dropping_the_ca_endpoint_removes_the_route() {
         .unwrap();
     at_relay
         .settles("the CA route goes with the CA endpoint", |r| {
-            !r.routed().contains(&n("/a/CA")) && r.routed().contains(&n("/a/admin/laptop"))
+            !r.routed().contains(&n("/a/CA"))
+                && !r.routed().contains(&n("/a/32=enc"))
+                && r.routed().contains(&n("/a/admin/laptop"))
         })
         .await;
     cancel.cancel();
