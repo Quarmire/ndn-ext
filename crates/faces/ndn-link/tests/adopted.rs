@@ -123,19 +123,25 @@ async fn an_accepted_node_link_a_relay_peer_gives_way_to_routes_the_namespace_un
         async || routed_over(&laptop, hub.key).contains(&ns),
     )
     .await;
-    let faces = faces_to(&laptop, hub.key);
     let group: Name = format!("{}/32=trust-context/32=sync/v=3", alice.ns)
         .parse()
         .unwrap();
-    let entry = laptop
-        .engine
-        .fib()
-        .lpm(&group)
-        .expect("a route for the group");
-    assert!(
-        entry.nexthops.iter().any(|h| faces.contains(&h.face_id)),
-        "the trust-context group goes over the hub's face"
-    );
+    // The accepted link gives way and is made again as the relay's, so its
+    // routes can go for a moment between the two links: wait on the FIB.
+    until(
+        "the trust-context group goes over the hub's face",
+        LONG,
+        async || {
+            let faces = faces_to(&laptop, hub.key);
+            laptop
+                .engine
+                .fib()
+                .lpm(&group)
+                .is_some_and(|e| e.nexthops.iter().any(|h| faces.contains(&h.face_id)))
+        },
+    )
+    .await;
+    let faces = faces_to(&laptop, hub.key);
     until(
         "the hub routes the group the laptop follows, told on the relay's link",
         LONG,
