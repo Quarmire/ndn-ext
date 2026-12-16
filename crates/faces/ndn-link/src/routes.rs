@@ -81,15 +81,14 @@ pub(crate) fn routes_for(
     let mut routes: Vec<Route> = own.into_iter().map(at(base)).collect();
     // The CA endpoints the peer proved it holds the key of (`Admitted::ca`,
     // set only for a full link of a held device of their namespace), and
-    // the publications of that namespace its CA's device makes: the trust
-    // context and the person encryption packets.
-    let endpoints: Vec<Name> = admitted
-        .ca
-        .iter()
-        .flat_map(|c| ca_holder_prefixes(&c.endpoint))
-        .collect();
-    let more = unrouted(&endpoints, &routes, base);
-    routes.extend(more);
+    // that namespace behind every real path ([`ca_holder_routes`]).
+    for holding in &admitted.ca {
+        for route in ca_holder_routes(&holding.endpoint, base) {
+            if !routes.iter().any(|r| r.prefix == route.prefix) {
+                routes.push(route);
+            }
+        }
+    }
     if let Some(index) = admitted.peer {
         for reached in peers.reached_through(index) {
             routes.extend(
@@ -150,19 +149,39 @@ fn unrouted(prefixes: &[Name], have: &[Route], cost: u32) -> Vec<Route> {
 }
 
 /// What a link whose peer proved it holds the key of the CA endpoint
-/// `endpoint` (`<ns>/CA`) routes toward it: the endpoint, the namespace's
-/// trust context ([`rdr_prefix`]) and its person encryption packets
-/// (`<ns>/32=enc`), which the CA's device (the root device) publishes.
-pub(crate) fn ca_holder_prefixes(endpoint: &Name) -> Vec<Name> {
-    let c = endpoint.components();
-    let ns = Name::from_components(c[..c.len().saturating_sub(1)].iter().cloned());
-    vec![
-        endpoint.clone(),
-        rdr_prefix(&ns),
-        ns.append_component(ndn_packet::NameComponent::keyword(
-            bytes::Bytes::from_static(b"enc"),
-        )),
+/// `endpoint` (`<ns>/CA`) routes toward it, at the link's cost `base`: the
+/// endpoint, and the namespace `<ns>` itself at `base +`
+/// [`JOINED_ROUTE_COST`], above every real path's. The CA's device (the
+/// root device) publishes the trust context and the person encryption
+/// packets, so a relay that adopted the namespace reaches them; it joins
+/// the `<ns>` entry of the namespace's upstreams and never shadows them
+/// with a longer route, so a CA holder that stays silent or Nacks (a stolen
+/// root device withholding the version that revokes it) cannot keep a
+/// version or a grant from this device: the upstreams are asked first.
+pub(crate) fn ca_holder_routes(endpoint: &Name, base: u32) -> [Route; 2] {
+    [
+        Route {
+            prefix: endpoint.clone(),
+            cost: base,
+        },
+        Route {
+            prefix: ca_namespace(endpoint),
+            cost: base + JOINED_ROUTE_COST,
+        },
     ]
+}
+
+/// Whether `route` is one [`ca_holder_routes`] gives the CA endpoint
+/// `endpoint`: the endpoint, or its namespace at the CA holder's cost (a
+/// route of the namespace a link has as a real path stays).
+pub(crate) fn is_ca_holder_route(endpoint: &Name, route: &Route) -> bool {
+    route.prefix == *endpoint
+        || (route.prefix == ca_namespace(endpoint) && route.cost >= JOINED_ROUTE_COST)
+}
+
+fn ca_namespace(endpoint: &Name) -> Name {
+    let c = endpoint.components();
+    Name::from_components(c[..c.len().saturating_sub(1)].iter().cloned())
 }
 
 /// The routes a link admitted by a live grant entry gets for the public
@@ -434,9 +453,10 @@ mod tests {
     /// held namespace (`Admitted::ca`) routes that endpoint toward it, so an
     /// Interest for `/<ns>/CA/…` a phone sends on an enrollment link at the
     /// relay (which installs no routes) reaches the CA (SHAPES-R2R3 §2.5),
-    /// and the namespace's publications the CA's device makes: its trust
-    /// context (`<ns>/32=trust-context`) and its person encryption packets
-    /// (`<ns>/32=enc`), so a relay that adopted the namespace reaches them.
+    /// and the namespace itself behind every real path (`<ns>` at
+    /// [`JOINED_ROUTE_COST`]), so a relay that adopted the namespace reaches
+    /// the trust context and person encryption packets the CA's device
+    /// makes, and no longer route shadows the namespace's upstreams.
     /// Without the proof the device is routed by its device name alone, and
     /// an enrollment link never routes it.
     #[test]
@@ -458,8 +478,7 @@ mod tests {
             [
                 route("/home/admin/laptop", 0),
                 route("/home/CA", 0),
-                route("/home/32=trust-context", 0),
-                route("/home/32=enc", 0),
+                route("/home", JOINED_ROUTE_COST),
                 route("/home/32=sync", 0)
             ]
         );

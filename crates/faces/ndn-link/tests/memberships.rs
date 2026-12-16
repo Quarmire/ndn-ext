@@ -268,6 +268,22 @@ impl Recorder {
         routed
     }
 
+    /// The nexthops (face, cost) of the longest routed prefix of `name`, as
+    /// a forwarder's longest-prefix match picks them.
+    fn lpm(&self, name: &Name) -> Vec<(FaceId, u32)> {
+        let routes = self.routes.lock();
+        let longest = routes
+            .iter()
+            .filter(|(_, r)| name.has_prefix(&r.prefix))
+            .map(|(_, r)| r.prefix.len())
+            .max();
+        routes
+            .iter()
+            .filter(|(_, r)| Some(r.prefix.len()) == longest && name.has_prefix(&r.prefix))
+            .map(|(f, r)| (*f, r.cost))
+            .collect()
+    }
+
     /// Wait until `done` holds, woken by each change rather than polling.
     async fn settles(&self, what: &str, done: impl Fn(&Self) -> bool) {
         let wait = async {
@@ -791,14 +807,7 @@ async fn pair_over_relay_routes_ca_endpoint_to_the_device_holding_the_ca_key() {
     );
     at_relay
         .settles("the relay routes the CA endpoint to the laptop", |r| {
-            r.sorted_routes()
-                == sorted(&[
-                    "/a/admin/laptop",
-                    "/a/CA",
-                    "/a/32=trust-context",
-                    "/a/32=enc",
-                    "/a/32=sync",
-                ])
+            r.sorted_routes() == sorted(&["/a", "/a/admin/laptop", "/a/CA", "/a/32=sync"])
         })
         .await;
 
@@ -832,10 +841,75 @@ async fn pair_over_relay_routes_ca_endpoint_to_the_device_holding_the_ca_key() {
     at_relay
         .settles("the CA route goes with the revoked CA certificate", |r| {
             !r.routed().contains(&n("/a/CA"))
-                && !r.routed().contains(&n("/a/32=enc"))
+                && !r.routed().contains(&n("/a"))
                 && r.routed().contains(&n("/a/member/desk"))
         })
         .await;
+    cancel.cancel();
+}
+
+/// Review D1: a device linked both to its namespace's relay and to the
+/// device holding the CA key never has its trust-context refresh or its
+/// person encryption fetches taken from the relay by a longer route toward
+/// the CA holder: the CA holder joins the `/a` entry, behind the relay, so a
+/// silent or Nacking CA holder (a stolen root device withholding the
+/// version that revokes it) cannot keep N+1 or a grant from the device.
+#[tokio::test]
+async fn a_ca_holder_never_shadows_the_namespace_upstreams() {
+    let cancel = CancellationToken::new();
+    let a = namespace("/a", 10).await;
+    let root = Ed25519Signer::from_seed(&[10; 32], n("/a/KEY/root"));
+    let ca = Ed25519Signer::from_seed(&[44; 32], n("/a/CA/KEY/ca2"));
+    let ca_cert = certificate(ca.key_name(), ca.public_key_bytes(), &root, "NA").await;
+    let relay_key = a.device("node", "relay", 91).await;
+    let (_relay, _, relay_addr) = start(
+        relay_key.link_key(),
+        Trust::new(&[&a], relay_key.chain.clone(), Vec::new()),
+        Vec::new(),
+        true,
+        &cancel,
+    );
+    let laptop = a.device("admin", "laptop", 14).await;
+    let (_laptop, _, laptop_addr) = start(
+        laptop.link_key(),
+        Trust::new(&[&a], laptop.chain.clone(), Vec::new()).running_ca(&a, ca, ca_cert),
+        Vec::new(),
+        true,
+        &cancel,
+    );
+    let desk = a.device("member", "desk", 15).await;
+    let (_desk, at_desk, _) = start(
+        desk.link_key(),
+        Trust::new(&[&a], desk.chain.clone(), Vec::new()),
+        vec![
+            relay_peer("/a/node/relay", relay_addr),
+            relay_peer("/a/admin/laptop", laptop_addr),
+        ],
+        false,
+        &cancel,
+    );
+    at_desk
+        .settles("the desk routes /a over the relay and the CA holder", |r| {
+            r.routed().contains(&n("/a/CA"))
+                && r.routed().iter().filter(|p| **p == n("/a")).count() == 2
+        })
+        .await;
+    let laptop_face = at_desk
+        .routes
+        .lock()
+        .iter()
+        .find(|(_, r)| r.prefix == n("/a/CA"))
+        .map(|(f, _)| *f)
+        .unwrap();
+    for name in ["/a/32=trust-context/v=2", "/a/32=enc/v=1"] {
+        let hops = at_desk.lpm(&n(name));
+        let cheapest = hops.iter().min_by_key(|(_, c)| *c).copied();
+        assert!(
+            hops.iter().any(|(f, _)| *f != laptop_face)
+                && cheapest.is_some_and(|(f, _)| f != laptop_face),
+            "{name}: the relay serves it first, the CA holder only behind it: {hops:?}"
+        );
+    }
     cancel.cancel();
 }
 
@@ -866,14 +940,7 @@ async fn ca_routed_at_relay(
     );
     at_relay
         .settles("the relay routes the CA endpoint to the laptop", |r| {
-            r.sorted_routes()
-                == sorted(&[
-                    "/a/admin/laptop",
-                    "/a/CA",
-                    "/a/32=trust-context",
-                    "/a/32=enc",
-                    "/a/32=sync",
-                ])
+            r.sorted_routes() == sorted(&["/a", "/a/admin/laptop", "/a/CA", "/a/32=sync"])
         })
         .await;
     (keyring, at_relay, vec![relay, laptop])
@@ -910,7 +977,7 @@ async fn a_context_dropping_the_ca_endpoint_removes_the_route() {
     at_relay
         .settles("the CA route goes with the CA endpoint", |r| {
             !r.routed().contains(&n("/a/CA"))
-                && !r.routed().contains(&n("/a/32=enc"))
+                && !r.routed().contains(&n("/a"))
                 && r.routed().contains(&n("/a/admin/laptop"))
         })
         .await;

@@ -860,9 +860,9 @@ impl LinkTable {
 
     /// Take from each link the CA endpoints `ended` gives a reason for
     /// ([`CaHolding::lapse`], [`CaHolding::ended_by`]), with the namespace
-    /// publications routed beside each (`routes::ca_holder_prefixes`): the
-    /// link stays, its paths losing those routes. Returns the routes each
-    /// face loses, for the caller to take from the forwarder.
+    /// route beside each (`routes::ca_holder_routes`): the link stays, its
+    /// paths losing those routes. Returns the routes each face loses, for
+    /// the caller to take from the forwarder.
     pub(crate) fn end_ca_routes(
         &self,
         ended: impl Fn(&CaHolding) -> Option<String>,
@@ -876,7 +876,7 @@ impl LinkTable {
                     for p in &link.paths {
                         tracing::warn!(target: "face.quic", face = p.path.face.0, "{text}");
                     }
-                    endpoints.extend(crate::routes::ca_holder_prefixes(&holding.endpoint));
+                    endpoints.push(holding.endpoint.clone());
                     false
                 }
                 None => true,
@@ -885,10 +885,18 @@ impl LinkTable {
                 continue;
             }
             for p in &mut link.paths {
-                let before = p.path.routes.len();
-                p.path.routes.retain(|r| !endpoints.contains(&r.prefix));
-                if p.path.routes.len() != before {
-                    gone.push((p.path.face, endpoints.clone()));
+                let mut lost = Vec::new();
+                p.path.routes.retain(|r| {
+                    let ends = endpoints
+                        .iter()
+                        .any(|e| crate::routes::is_ca_holder_route(e, r));
+                    if ends {
+                        lost.push(r.prefix.clone());
+                    }
+                    !ends
+                });
+                if !lost.is_empty() {
+                    gone.push((p.path.face, lost));
                 }
             }
         }
