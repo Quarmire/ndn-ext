@@ -681,12 +681,8 @@ async fn conn_send_task(
                 let wire = match pin_face_id {
                     Some(fid) => {
                         let headers = LpHeaders {
-                            pit_token: None,
-                            congestion_mark: None,
-                            incoming_face_id: None,
                             next_hop_face_id: Some(fid.0),
-                            cache_policy: None,
-                            side_route: None,
+                            ..LpHeaders::default()
                         };
                         encode_lp_with_headers(&pkt, &headers)
                     }
