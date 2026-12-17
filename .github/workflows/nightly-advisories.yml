@@ -34,13 +34,13 @@ jobs:
         with: { path: ndn-ext }
       # pinned sibling; bump deliberately when adopting newer ndn-rs (see workspace STATE.md)
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: 6ee341b69f64ff08be144de2b183fb05f01d2031, path: ndn-rs }
+        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: d8fcca7171ef4eb6e93b21af0825345c57457893, path: ndn-rs }
       # pinned sibling; bump deliberately when adopting newer ndn-radio-drivers (see workspace STATE.md)
       - uses: actions/checkout@v4
         with: { repository: "${{ github.repository_owner }}/ndn-radio-drivers", ref: 985cd9d70ce0664c6b622da29545c6aa2cd0448c, path: ndn-radio-drivers }
       # pinned sibling; bump deliberately when adopting newer ndn-radio (see workspace STATE.md)
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-radio", ref: 55514d1bdf63ef1628b1db388d9d694baededc24, path: ndn-radio }
+        with: { repository: "${{ github.repository_owner }}/ndn-radio", ref: 6c08a7ef643e9088d7bfc93eacdc82d94eee3830, path: ndn-radio }
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
