@@ -79,16 +79,6 @@ pub(crate) fn routes_for(
         _ => default_routes(peer.as_deref(), &admitted.identities, dials),
     };
     let mut routes: Vec<Route> = own.into_iter().map(at(base)).collect();
-    // The CA endpoints the peer proved it holds the key of (`Admitted::ca`,
-    // set only for a full link of a held device of their namespace), and
-    // that namespace behind every real path ([`ca_holder_routes`]).
-    for holding in &admitted.ca {
-        for route in ca_holder_routes(&holding.endpoint, base) {
-            if !routes.iter().any(|r| r.prefix == route.prefix) {
-                routes.push(route);
-            }
-        }
-    }
     if let Some(index) = admitted.peer {
         for reached in peers.reached_through(index) {
             routes.extend(
@@ -110,6 +100,17 @@ pub(crate) fn routes_for(
     }
     if let Some(grant) = &admitted.grant {
         routes.extend(grant_public_routes(grant, &admitted.identities));
+    }
+    // The CA endpoints the peer proved it holds the key of (`Admitted::ca`,
+    // set only for a full link of a held device of their namespace), and
+    // that namespace behind every real path ([`ca_holder_routes`]): last,
+    // and only a prefix no route above has.
+    for holding in &admitted.ca {
+        for route in ca_holder_routes(&holding.endpoint, base) {
+            if !routes.iter().any(|r| r.prefix == route.prefix) {
+                routes.push(route);
+            }
+        }
     }
     routes
 }
@@ -477,9 +478,9 @@ mod tests {
             routes_for(&peers, &laptop, false, None),
             [
                 route("/home/admin/laptop", 0),
+                route("/home/32=sync", 0),
                 route("/home/CA", 0),
                 route("/home", JOINED_ROUTE_COST),
-                route("/home/32=sync", 0)
             ]
         );
         let mut enrolling = admitted(None, None, Some(Enrollment::Relay(vec![n("/home")], None)));

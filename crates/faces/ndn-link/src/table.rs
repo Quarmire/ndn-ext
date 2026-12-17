@@ -895,6 +895,8 @@ impl LinkTable {
                     }
                     !ends
                 });
+                // A prefix another route of the path still has stays routed.
+                lost.retain(|prefix| !p.path.routes.iter().any(|r| r.prefix == *prefix));
                 if !lost.is_empty() {
                     gone.push((p.path.face, lost));
                 }

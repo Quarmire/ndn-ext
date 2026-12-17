@@ -18,8 +18,9 @@ use ndn_face_quic::{
     Admission, CloseReason, KeyFingerprint, LinkEndpoint, LinkError, LinkHello, LinkKey,
     LinkKeySource, LinkTransportConfig, MEMBERSHIP, Membership, PeerKey,
 };
+use ndn_link::policy::VIA_RELAY_COST;
 use ndn_link::{
-    ConfiguredEndpoints, FaceSink, LinkSetup, LinkTrust, Links, OwnMembership, PeerSpec,
+    ConfiguredEndpoints, FaceSink, LinkSetup, LinkTrust, Links, OwnMembership, PeerId, PeerSpec,
     RelaySource, RelayUse, Route,
 };
 use ndn_packet::{Data, Name};
@@ -910,6 +911,95 @@ async fn a_ca_holder_never_shadows_the_namespace_upstreams() {
             "{name}: the relay serves it first, the CA holder only behind it: {hops:?}"
         );
     }
+    cancel.cancel();
+}
+
+/// Review F3: a path to the CA holder that also routes `<ns>` for a peer
+/// reached through it (a peer entry whose configured routes list `/a`)
+/// carries `/a` once, as that peer's route; when the CA routes end, the
+/// forwarder keeps the `/a` nexthop on that face.
+#[tokio::test]
+async fn the_ca_routes_ending_leave_a_real_namespace_route() {
+    let cancel = CancellationToken::new();
+    let a = namespace("/a", 10).await;
+    let root = Ed25519Signer::from_seed(&[10; 32], n("/a/KEY/root"));
+    let ca = Ed25519Signer::from_seed(&[44; 32], n("/a/CA/KEY/ca2"));
+    let ca_cert = certificate(ca.key_name(), ca.public_key_bytes(), &root, "NA").await;
+    let ca_name = Certificate::decode(&Data::decode(ca_cert.clone()).unwrap())
+        .unwrap()
+        .name
+        .to_string();
+    let laptop = a.device("node", "laptop", 14).await;
+    let (_laptop, _, laptop_addr) = start(
+        laptop.link_key(),
+        Trust::new(&[&a], laptop.chain.clone(), Vec::new()).running_ca(&a, ca, ca_cert),
+        Vec::new(),
+        true,
+        &cancel,
+    );
+    let desk = a.device("member", "desk", 15).await;
+    let trust = Trust::new(&[&a], desk.chain.clone(), Vec::new());
+    let keyring = Arc::clone(&trust.keyring);
+    let beyond = PeerSpec {
+        label: "beyond".into(),
+        device: Some(n("/a/member/tv")),
+        relay: Some(PeerId(0)),
+        routes: Some(vec![n("/a")]),
+        persistent: false,
+        ..PeerSpec::default()
+    };
+    let (_desk, at_desk, _) = start(
+        desk.link_key(),
+        trust,
+        vec![
+            PeerSpec {
+                routes: Some(vec![n("/a/node/laptop")]),
+                ..relay_peer("/a/node/laptop", laptop_addr)
+            },
+            beyond,
+        ],
+        false,
+        &cancel,
+    );
+    at_desk
+        .settles("the desk routes the CA endpoint over the laptop", |r| {
+            r.routed().contains(&n("/a/CA")) && r.routed().contains(&n("/a"))
+        })
+        .await;
+    let face = at_desk
+        .routes
+        .lock()
+        .iter()
+        .find(|(_, r)| r.prefix == n("/a/CA"))
+        .map(|(f, _)| *f)
+        .unwrap();
+    let namespace_routes = |r: &Recorder| -> Vec<u32> {
+        r.routes
+            .lock()
+            .iter()
+            .filter(|(f, r)| *f == face && r.prefix == n("/a"))
+            .map(|(_, r)| r.cost)
+            .collect()
+    };
+    assert_eq!(
+        namespace_routes(&at_desk),
+        [VIA_RELAY_COST],
+        "the path carries /a once, as the reached peer's route"
+    );
+
+    keyring
+        .adopt_update(a.context_revoking(2, Some(&ca_name)))
+        .unwrap();
+    at_desk
+        .settles("the CA endpoint route goes", |r| {
+            !r.routed().contains(&n("/a/CA"))
+        })
+        .await;
+    assert_eq!(
+        namespace_routes(&at_desk),
+        [VIA_RELAY_COST],
+        "the forwarder keeps the reached peer's /a nexthop"
+    );
     cancel.cancel();
 }
 
