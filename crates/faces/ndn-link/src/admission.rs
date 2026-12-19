@@ -2279,9 +2279,13 @@ fn key_identity(key: &Name) -> Option<Name> {
 
 /// Whether `name` is within the enrollment in one of `namespaces`: an
 /// Interest (or its answer) for the namespace's trust context, for a CA
-/// endpoint its held trust context names, or for a key or certificate name
+/// endpoint its held trust context names, for a key or certificate name
 /// in it (`<identity>/KEY/<key-id>[/<issuer>/<version>]`: the certificates
-/// an enrollment fetches, the issued one and its issuers). On a relay
+/// an enrollment fetches, the issued one and its issuers), or for the
+/// namespace's sealed encryption material a recovery opens its escrow with
+/// ([`ndn_cert::enc_material`]: person and escrow key certificates, grant
+/// sets and grants under `<ns>/32=enc`; sealed, but their names and counts
+/// are visible to the first contact, ndn-link.md §13.3A). On a relay
 /// (`relay`), only while the namespace's link policy still admits
 /// enrollment links.
 pub(crate) fn in_enrollment(
@@ -2301,6 +2305,7 @@ pub(crate) fn in_enrollment(
         name.has_prefix(&rdr_prefix(ns))
             || ctx.is_some_and(|c| c.ca_endpoints().iter().any(|ca| name.has_prefix(ca)))
             || is_key_or_certificate_name(&name.components()[ns.len()..])
+            || ndn_cert::enc_material(ns, name).is_some()
     })
 }
 
@@ -2340,9 +2345,13 @@ enum Filter {
 /// enrollment at the CA; while only requests of the peer a code made are kept, it carries what
 /// any of them allows: each one's status and the CA's own key and certificates (what validates
 /// that status, approved or denied), and, unless it is denied, the NDNCERT exchange its polls
-/// run (`<ns>/CA/NEW`, `<ns>/CA/CHALLENGE/…`, which the CA judges itself) and the certificate
-/// of the key it requested, fetched hinted toward the CA. Once neither holds for any of them
-/// and the link relays no other namespace, the link is closed.
+/// run (`<ns>/CA/NEW`, `<ns>/CA/CHALLENGE/…`, which the CA judges itself), the keys and
+/// certificates of the keys the held context lists as the root device's or as the person
+/// key's (what validates the grant SUCCESS carries; the root device, which runs the CA,
+/// answers them) and the certificate of the key it requested, fetched hinted toward the CA.
+/// No other key or certificate of the namespace: the CA device's role may not relay, and a
+/// guessed device key name must not be answered from beyond it. Once neither holds for any
+/// of them and the link relays no other namespace, the link is closed.
 struct AtCa {
     namespaces: Vec<Name>,
     /// The link relays no namespace besides these: it ends with them.
@@ -2380,6 +2389,11 @@ impl AtCa {
                         || request.poll.as_ref().is_some_and(|poll| {
                             name.has_prefix(&poll.new)
                                 || name.has_prefix(&poll.challenge)
+                                // The root device's and the person key's keys and
+                                // certificates: what validates the person-key grant SUCCESS
+                                // carries, which the joiner opens before its link is made again.
+                                // No other key, no grant or grant set.
+                                || validates_grant(&self.keyring, ns, name)
                                 || match filter {
                                     Filter::Scope => name.has_prefix(&poll.key),
                                     // A hint delegation toward the CA: the Interest's name itself
@@ -2430,6 +2444,21 @@ fn under_ca_key(keyring: &Keyring, ns: &Name, name: &Name) -> bool {
         })
 }
 
+/// Whether `name` is, or is a certificate of, a key `ns`'s held context lists with
+/// [`KeyRole::ROOT_DEVICE`] or [`KeyRole::PERSON_ENCRYPTION`]: what validates the person-key
+/// grant an enrollment's SUCCESS carries (its signer's chain and the person key's).
+fn validates_grant(keyring: &Keyring, ns: &Name, name: &Name) -> bool {
+    use ndn_security::KeyRole;
+    let ctx = keyring.context_for(ns);
+    if ctx.namespace() != ns {
+        return false;
+    }
+    let key = key_name_of(name);
+    [KeyRole::ROOT_DEVICE, KeyRole::PERSON_ENCRYPTION]
+        .into_iter()
+        .any(|role| ctx.keys_with_role(role).any(|k| *k == key || k == name))
+}
+
 /// Whether `name` is under a CA endpoint the held context of one of
 /// `namespaces` lists, while that context admits enrollment links: what an
 /// enrollment link of a namespace whose CA runs on this device carries of
@@ -2452,15 +2481,15 @@ pub(crate) fn public_key_material(ns: &Name, name: &Name) -> bool {
 }
 
 /// Whether a first contact's scope (its routes, and the namespace whose
-/// public key material it carries once it is judged a relay of one this
-/// device follows) carries `name`.
+/// public key material and sealed encryption material
+/// ([`ndn_cert::enc_material`]) it carries once it is judged a relay of one
+/// this device follows) carries `name`.
 fn in_dialled(carried: &(Vec<Name>, Option<Arc<std::sync::OnceLock<Name>>>), name: &Name) -> bool {
     let (routes, relay) = carried;
     routes.iter().any(|r| name.has_prefix(r))
-        || relay
-            .as_ref()
-            .and_then(|r| r.get())
-            .is_some_and(|ns| public_key_material(ns, name))
+        || relay.as_ref().and_then(|r| r.get()).is_some_and(|ns| {
+            public_key_material(ns, name) || ndn_cert::enc_material(ns, name).is_some()
+        })
 }
 
 /// `KEY/<key-id>`, optionally followed by `<issuer>` and a typed version,
@@ -2669,10 +2698,30 @@ mod tests {
             ),
             (n("/home/32=data/KEY/x"), false),
             // The person key's certificate opens the pairing grant SUCCESS
-            // carries; nothing else under `<ns>/32=enc`.
+            // carries; a recovery's escrow material is the namespace's sealed
+            // grants, grant sets and escrow certificates (R53). Nothing else
+            // under `<ns>/32=enc`.
             (n("/home/32=enc/KEY/0011223344556677"), true),
             (n("/home/32=enc/KEY/0011223344556677/NDNCERT/v=1"), true),
-            (n("/home/32=enc/32=grant/0011223344556677/32=set"), false),
+            (n("/home/32=enc/ESCROW/0011223344556677"), true),
+            (n("/home/32=enc/ESCROW/0011223344556677/NDNCERT/v=1"), true),
+            (n("/home/32=enc/32=grant/0011223344556677/32=set"), true),
+            (n("/home/32=enc/32=grant/0011223344556677/32=set/v=1"), true),
+            (
+                n(
+                    "/home/32=enc/32=grant/0011223344556677/%00%01%02%03%04%05%06%07%08%09%0A%0B%0C%0D%0E%0F",
+                ),
+                true,
+            ),
+            (n("/home/32=enc/32=grant/0011223344556677/short"), false),
+            (
+                n("/home/32=enc/32=grant/0011223344556677/32=set/v=1/x"),
+                false,
+            ),
+            (n("/home/32=enc/other"), false),
+            (n("/home/32=enc/32=grant/not-a-kid/32=set/v=1"), false),
+            (n("/home/32=enc/32=grant/0011223344556677"), false),
+            (n("/home/shared/x"), false),
             (n("/elsewhere/CA/NEW"), false),
         ] {
             for relay in [true, false] {
@@ -4375,7 +4424,21 @@ mod tests {
     async fn ca_device_with(codes: Arc<Codes>) -> World {
         let a = namespace("/a", 10).await;
         let keyring = Arc::new(Keyring::new());
-        keyring.adopt(Arc::new(a.context())).unwrap();
+        let ctx = namespace_context(&a.name)
+            .unwrap()
+            .with_version(1)
+            .with_key_role(
+                ndn_security::KeyRole::ROOT_DEVICE,
+                n("/a/admin/laptop/KEY/device"),
+            )
+            .with_key_role(
+                ndn_security::KeyRole::PERSON_ENCRYPTION,
+                n("/a/32=enc/KEY/p1"),
+            );
+        assert!(
+            ctx.add_anchor(Certificate::decode(&Data::decode(a.root.clone()).unwrap()).unwrap())
+        );
+        keyring.adopt(Arc::new(ctx)).unwrap();
         let (_, chain) = a.device("admin", "laptop", 20).await;
         let ca = OwnMembership {
             namespace: a.name.clone(),
@@ -4436,9 +4499,10 @@ mod tests {
 
     /// R28, L2: a joiner whose request a code made is still kept after the code was used keeps
     /// its enrollment link at the CA for that request alone: its status, and the certificate of
-    /// the key it requested fetched hinted toward the CA. No NDNCERT exchange, record, other
-    /// status or other key crosses it; another key's request admits nobody; once the CA keeps
-    /// the request no more the link is closed.
+    /// the key it requested fetched hinted toward the CA. No record or other status crosses
+    /// it (the namespace's public keys do while it is not denied:
+    /// `a_joiners_request_link_carries_what_validates_its_grant`); another key's request admits
+    /// nobody; once the CA keeps the request no more the link is closed.
     #[tokio::test]
     async fn a_joiner_whose_code_was_used_fetches_only_its_own_decision() {
         let codes = Arc::new(Codes::default());
@@ -4476,13 +4540,15 @@ mod tests {
         assert!(carried("/a/CA/KEY/ca/NA/v=1", &[]));
         assert!(carried("/a/member/phone/KEY/k1/NDNCERT/v=1", &["/a/CA"]));
         for (name, hint) in [
-            ("/a/member/phone/KEY/k1/NDNCERT/v=1", &[][..]),
             ("/a/CA/INFO", &[][..]),
+            ("/a/member/phone/KEY/k1/NDNCERT/v=1", &[][..]),
             ("/a/CA/PROBE", &[][..]),
             ("/a/CA/32=hint/t", &[][..]),
             ("/a/CA/STATUS/r2", &[][..]),
             ("/a/KEY/root", &["/a/CA"][..]),
             ("/a/member/other/KEY/k2/NDNCERT/v=1", &["/a/CA"][..]),
+            ("/a/member/x/KEY/device", &[][..]),
+            ("/a/member/x/KEY/device/NDNCERT/v=1", &[][..]),
         ] {
             assert!(
                 !carried(name, hint),
@@ -4524,6 +4590,65 @@ mod tests {
         codes.requests.lock().clear();
         assert!(!carried("/a/CA/STATUS/r1", &[]));
         assert!(admitted.end.is_ended());
+    }
+
+    /// R53 gap 3: while a joiner's request a code made is not denied, its enrollment link at
+    /// the CA carries the namespace's public keys and certificates (the grant SUCCESS carries
+    /// is checked against its signer's and the person key's) — never a grant or grant set;
+    /// once denied, none of them.
+    #[tokio::test]
+    async fn a_joiners_request_link_carries_what_validates_its_grant() {
+        let codes = Arc::new(Codes::default());
+        codes.requests.lock().push((
+            n("/a"),
+            THEIRS,
+            crate::introduce::CodeRequest {
+                status: n("/a/CA/STATUS/r1"),
+                poll: Some(crate::introduce::CodePoll {
+                    new: n("/a/CA/NEW"),
+                    challenge: n("/a/CA/CHALLENGE"),
+                    key: n("/a/member/phone/KEY/k1"),
+                }),
+            },
+        ));
+        let world = ca_device_with(Arc::clone(&codes)).await;
+        let judge = world.judge();
+        let admitted =
+            decide_identified(&judge, THEIRS, Err(Unidentified::NoCertificate), None, None)
+                .expect("its request is kept: its enrollment link is admitted");
+        let scope = judge.scoped_admission(&admitted).scope.unwrap();
+        let within = scope.interests_in.as_ref().unwrap();
+        let carried = |name: &str| {
+            let name = n(name);
+            (scope.names)(&name) && (within.names)(&name)
+        };
+        // The keys the held context lists as the root device's and as the person key.
+        let public = [
+            "/a/admin/laptop/KEY/device",
+            "/a/admin/laptop/KEY/device/NDNCERT/v=1",
+            "/a/32=enc/KEY/p1",
+            "/a/32=enc/KEY/p1/NDNCERT/v=1",
+        ];
+        for name in public {
+            assert!(carried(name), "{name} is carried while the request stands");
+        }
+        for name in [
+            "/a/32=enc/32=grant/p1/32=set",
+            "/a/32=enc/32=grant/p1/32=set/v=1",
+            "/a/32=enc/32=grant/p1/rrrrrrrrrrrrrrrr",
+            "/a/shared/KEY/a",
+            "/a/KEY/root",
+            "/a/member/x/KEY/device",
+            "/a/member/x/KEY/device/NDNCERT/v=1",
+            "/a/admin/laptop/KEY/k",
+            "/a/32=enc/KEY/p2/NDNCERT/v=1",
+        ] {
+            assert!(!carried(name), "{name} is not carried");
+        }
+        codes.requests.lock()[0].2.poll = None;
+        for name in public {
+            assert!(!carried(name), "{name} is not carried once denied");
+        }
     }
 
     /// The causes of a refusal's `no-enrollment-link`.

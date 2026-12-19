@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ndn_cert::roles::Role;
-use ndn_cert::{ApprovalPolicy, NamespacePolicies, NewRootStore, PolicyInput, RequestStore};
+use ndn_cert::{PolicyInput, RequestStore};
 use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
 use ndn_face_quic::{KeyFingerprint, LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
 use ndn_link::{
@@ -153,9 +153,16 @@ impl LinkTrust for Trust {
 /// An engine with a security manager of its own, the content store off (every fetch reaches
 /// its producer).
 async fn engine() -> (ForwarderEngine, ShutdownHandle, Arc<SecurityManager>) {
+    engine_with(SecurityProfile::Disabled).await
+}
+
+/// [`engine`], validating by `profile`.
+async fn engine_with(
+    profile: SecurityProfile,
+) -> (ForwarderEngine, ShutdownHandle, Arc<SecurityManager>) {
     let mgr = Arc::new(SecurityManager::new());
     let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
-        .security_profile(SecurityProfile::Disabled)
+        .security_profile(profile)
         .security(Arc::clone(&mgr))
         .build()
         .await
@@ -217,24 +224,47 @@ struct Laptop {
     _shutdown: ShutdownHandle,
 }
 
+/// Asks no secret: the laptop's root is in a `file` store.
+struct NoSecrets;
+
+#[async_trait::async_trait]
+impl ndn_namespace::root::SecretSource for NoSecrets {
+    async fn secret(
+        &self,
+        _: &ndn_namespace::root::SecretRequest,
+    ) -> Result<ndn_cert::RootSecret, ndn_namespace::root::RootError> {
+        Err(ndn_namespace::root::RootError::new(
+            ndn_cert::report::code::SECRET_UNAVAILABLE,
+            "no secret in this test",
+        ))
+    }
+}
+
+/// `/home/bob` made as a host makes a namespace (`root::init`): its root in a `file` store, its
+/// person encryption key listed.
 async fn laptop(dir: &Path, cancel: &CancellationToken) -> Laptop {
-    let pib = FilePib::create(dir, None, KeyStore::File).unwrap();
-    let made = ndn_cert::init_namespace_in_pib_with(
-        &pib,
-        &n("/home/bob"),
-        "desk",
-        false,
-        &NewRootStore::File,
-        &NamespacePolicies {
-            approval: ApprovalPolicy {
-                roles: vec![Role::Admin, Role::Node, Role::Member],
-                invite_also: true,
+    use ndn_namespace::root::init::{InitNamespace, InitRequest, RootStoreChoice, init};
+    let made = init(
+        InitRequest {
+            pib_dir: dir.to_path_buf(),
+            namespace: InitNamespace::Named(n("/home/bob")),
+            device: "desk".into(),
+            force: false,
+            stated: PolicyInput {
+                approval_roles: Some(vec!["admin".into(), "node".into(), "member".into()]),
+                approval_requires_invite: Some(true),
+                ..Default::default()
             },
-            ..Default::default()
+            root: RootStoreChoice::File,
+            keeper: None,
+            key_store: Some(KeyStore::File),
         },
+        &NoSecrets,
     )
     .await
-    .expect("namespace init");
+    .expect("namespace init")
+    .persisted;
+    let pib = FilePib::open(dir, None).unwrap();
     let cfg = CaHostConfig {
         identity: n("/home/bob/CA"),
         prefix: n("/home/bob"),
@@ -324,7 +354,17 @@ async fn phone(dir: &Path, cancel: &CancellationToken) -> Phone {
 
 /// [`phone`], its links listening at `bind` when given.
 async fn joiner(dir: &Path, bind: Option<SocketAddr>, cancel: &CancellationToken) -> Phone {
-    let (engine, shutdown, mgr) = engine().await;
+    joiner_with(dir, bind, SecurityProfile::Disabled, cancel).await
+}
+
+/// [`joiner`], its engine validating by `profile`.
+async fn joiner_with(
+    dir: &Path,
+    bind: Option<SocketAddr>,
+    profile: SecurityProfile,
+    cancel: &CancellationToken,
+) -> Phone {
+    let (engine, shutdown, mgr) = engine_with(profile).await;
     let keys = SecurityManager::new();
     let link_key = keys
         .generate_ed25519(n("/phone/link/KEY/1"))
@@ -461,6 +501,11 @@ async fn pair(
         code: made.code.clone(),
         device: None,
     };
+    // The CA's record is signed by a namespace the joiner does not have yet: its prefix is
+    // carried in transit for the length of the join, as ndn-fwd's and ndn-agent's joins do.
+    let read = ndn_namespace::pair::join::read_code(&made.code).expect("the code reads");
+    let hint = ndn_pair_code::hint_prefix(&read.code.device);
+    joiner.p.engine().transit().add(&hint, || {});
     let joining = join(
         &joiner.p,
         &joiner.vault,
@@ -950,5 +995,86 @@ async fn a_peers_observed_address_never_removes_an_endpoint() {
         "{own} stays an endpoint: {:?}",
         hub.listen_endpoints()
     );
+    cancel.cancel();
+}
+
+/// R53 gap 3: a member device on a first-contact node, holding its encryption keys before it
+/// pairs (as ndn-agent's pairing does), pairs over real links with the laptop running its
+/// encryption duties: the moment `join` returns, with no wait, the PIB it pairs into holds the
+/// namespace's current person key (the grant SUCCESS carried, applied before `join` returns).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_paired_over_real_links_holds_the_person_key_when_join_returns() {
+    let cancel = CancellationToken::new();
+    common::log_to_file();
+    let laptop_dir = tempfile::tempdir().unwrap();
+    let phone_dir = tempfile::tempdir().unwrap();
+    let laptop = laptop(laptop_dir.path(), &cancel).await;
+    // The laptop as the running root device: its encryption duties and own certificates served.
+    let tasks = tokio_util::task::TaskTracker::new();
+    let engine = laptop.p.engine().clone();
+    let store = PibContextStore::new(laptop_dir.path());
+    let (face, publisher) = ndn_namespace::publish::prepare(&store, engine.faces().alloc_id());
+    engine.add_face(face, cancel.child_token());
+    let published = publisher.spawn(&engine, cancel.child_token(), &tasks);
+    let pib = FilePib::open(laptop_dir.path(), None).unwrap();
+    let own: Vec<Bytes> = pib
+        .list_keys()
+        .unwrap()
+        .iter()
+        .filter_map(|k| pib.get_issued_cert(k).ok().flatten())
+        .collect();
+    let keyring = engine.security().unwrap().keyring().clone();
+    let _ = ndn_cert::load_persisted_contexts(laptop_dir.path(), &keyring);
+    let _own = ndn_namespace::publish::OwnCertificates::spawn(
+        &engine,
+        own,
+        &[],
+        &keyring,
+        cancel.child_token(),
+        &tasks,
+    );
+    let enc = laptop.host.run_enc(published);
+    enc.started().await;
+    let (ctx, _) = ndn_cert::read_stored_context(laptop_dir.path(), &n("/home/bob"))
+        .unwrap()
+        .expect("the namespace is kept");
+    let current = ctx
+        .keys_with_role(ndn_security::KeyRole::PERSON_ENCRYPTION)
+        .next()
+        .expect("the namespace lists a person key")
+        .clone();
+
+    // As ndn-agent's first-contact node: its engine validates by the default profile, and it
+    // holds its encryption keys (an empty PIB's) before it pairs.
+    let phone = joiner_with(phone_dir.path(), None, SecurityProfile::Default, &cancel).await;
+    let keys = || ndn_security::EncKeys::open(Arc::new(phone.vault.pib().unwrap()));
+    phone
+        .p
+        .hold_enc_keys(keys(), &phone.vault)
+        .await
+        .expect("encryption keys held");
+    let own = LinkHints::new(Arc::clone(&laptop.links))
+        .hint()
+        .expect("the laptop listens: it has a link hint");
+    let joined = pair(
+        &laptop,
+        &phone,
+        Role::Member,
+        "phone",
+        own,
+        ndn_cert::Decision::Approve,
+        &cancel,
+    )
+    .await;
+    // No wait: what the PIB holds the moment the join returns.
+    let held: Vec<Name> = keys().held().unwrap().into_iter().map(|(k, _)| k).collect();
+    let Ok(Joined::Enrolled { .. }) = joined else {
+        panic!("the phone is not enrolled: {joined:?}");
+    };
+    assert!(
+        held.contains(&current),
+        "the paired member holds {current} when the join returns; it holds {held:?}"
+    );
+    drop(enc);
     cancel.cancel();
 }
