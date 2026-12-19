@@ -213,16 +213,47 @@ impl LinkTrust for Trust {
 
 // ── nodes ──────────────────────────────────────────────────────────────────
 
-/// An engine with a security manager of its own, the content store off (every fetch reaches
-/// its producer).
-async fn engine() -> (ForwarderEngine, ShutdownHandle, Arc<SecurityManager>) {
+/// `NDN_LINK_TEST_LOG=<file> RUST_LOG=…` writes the tracing of a run to a file.
+fn log_to_file() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let Ok(path) = std::env::var("NDN_LINK_TEST_LOG")
+            && let Ok(file) = std::fs::File::create(path)
+        {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+                .with_writer(std::sync::Mutex::new(file))
+                .with_ansi(false)
+                .try_init();
+        }
+    });
+}
+
+/// An engine with a security manager of its own, the content store off (every
+/// fetch reaches its producer). `Default` validates Data in the pipeline, as the person's agent
+/// runs every node (its first-contact node too), with the engine's certificate fetcher attached:
+/// without one, the pipeline sends no Interest for a signer's certificate it does not hold, and
+/// the Data waiting on it is dropped (R54).
+async fn engine(validating: bool) -> (ForwarderEngine, ShutdownHandle, Arc<SecurityManager>) {
+    log_to_file();
     let mgr = Arc::new(SecurityManager::new());
+    let profile = if validating {
+        SecurityProfile::Default
+    } else {
+        SecurityProfile::Disabled
+    };
     let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
-        .security_profile(SecurityProfile::Disabled)
+        .security_profile(profile)
         .security(Arc::clone(&mgr))
         .build()
         .await
         .expect("engine builds");
+    if validating {
+        assert!(
+            ndn_app::install_engine_cert_fetcher(&engine, shutdown.cancel_token()),
+            "the validating engine takes its certificate fetcher"
+        );
+    }
     engine.cs().set_admit(false);
     engine.cs().set_serve(false);
     (engine, shutdown, mgr)
@@ -313,8 +344,12 @@ struct Root {
 }
 
 impl Root {
-    async fn start(pib: &Path, made: &ndn_namespace::root::init::Initialized) -> Root {
-        let (engine, shutdown, mgr) = engine().await;
+    async fn start(
+        pib: &Path,
+        made: &ndn_namespace::root::init::Initialized,
+        validating: bool,
+    ) -> Root {
+        let (engine, shutdown, mgr) = engine(validating).await;
         let cancel = CancellationToken::new();
         let cfg = CaHostConfig {
             identity: n("/home/bob/CA"),
@@ -455,10 +490,17 @@ fn join(a: &ForwarderEngine, to_b: &[Name], b: &ForwarderEngine) -> ndn_transpor
 
 impl Hub {
     /// The Hub enrolls as `/home/bob/node/hub` by an invite of `root` (over an in-process face
-    /// taken away once enrolled), then links to the root over ndn-link by its key.
-    async fn start(dir: &Path, root: &Root, link: &ndn_cert::AnchorLink) -> Hub {
+    /// taken away once enrolled), then links to the root over ndn-link by its key, routing
+    /// `routes` (none: the link's own); its forwarder validates Data when `validating`.
+    async fn start(
+        dir: &Path,
+        root: &Root,
+        link: &ndn_cert::AnchorLink,
+        routes: Vec<Name>,
+        validating: bool,
+    ) -> Hub {
         let pib = dir.join("pib");
-        let (engine, shutdown, mgr) = engine().await;
+        let (engine, shutdown, mgr) = engine(validating).await;
         let cancel = CancellationToken::new();
         let (p, _) = participant(&engine, &mgr, &pib, Vec::new(), Vec::new(), &cancel);
         let vault = Vault { root: pib.clone() };
@@ -531,7 +573,7 @@ impl Hub {
                 Some(n("/home/bob/admin/desk")),
                 vec![root.addr],
                 Duration::from_secs(20),
-                vec![ns()],
+                routes,
             )
             .await
             .expect("the hub links to the root over ndn-link");
@@ -562,8 +604,8 @@ struct NewComputer {
 }
 
 impl NewComputer {
-    async fn new(pib: &Path, hub: SocketAddr) -> NewComputer {
-        let (engine, shutdown, mgr) = engine().await;
+    async fn new(pib: &Path, hub: SocketAddr, validating: bool) -> NewComputer {
+        let (engine, shutdown, mgr) = engine(validating).await;
         let cancel = CancellationToken::new();
         let (p, _) = participant(&engine, &mgr, pib, Vec::new(), Vec::new(), &cancel);
         let keys = SecurityManager::new();
@@ -819,9 +861,25 @@ impl DeviceSession for RootSession {
 
 /// R53: a word kit with escrow, every device lost with no rotation in between, recovered onto
 /// an empty computer through the Hub over real ndn-link QUIC: the recovery succeeds and
-/// `agree` with the old person key answers as on the root device before.
+/// `agree` with the old person key answers as on the root device before. The Hub links to the
+/// root routing the whole namespace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r53_an_escrow_word_kit_recovers_through_the_hub_over_real_links() {
+    escrow_word_kit_recovers_through_the_hub(vec![ns()], false).await;
+}
+
+/// R54: as the person's agent runs it, every forwarder validating Data in its pipeline (with
+/// its certificate fetcher), and the Hub linked to the root device as a paired device is (by
+/// its key, the link's own routes). With the root device gone, the certificates that validate
+/// the namespace's encryption material (the CA's, the root device's) come from the Hub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r54_an_escrow_word_kit_recovers_through_the_hub_alone_after_the_root_device_is_gone() {
+    escrow_word_kit_recovers_through_the_hub(Vec::new(), true).await;
+}
+
+/// The Hub links to the root routing `hub_routes` (none: the link's own); every forwarder
+/// validates Data when `validating`.
+async fn escrow_word_kit_recovers_through_the_hub(hub_routes: Vec<Name>, validating: bool) {
     let root_dir = tempfile::tempdir().unwrap();
     let made = ndn_namespace::root::init::init(
         InitRequest {
@@ -841,10 +899,10 @@ async fn r53_an_escrow_word_kit_recovers_through_the_hub_over_real_links() {
     )
     .await
     .expect("init");
-    let root = Root::start(root_dir.path(), &made).await;
+    let root = Root::start(root_dir.path(), &made, validating).await;
     let link = ndn_cert::AnchorLink::from_envelope(&made.fingerprint_link).unwrap();
     let hub_dir = tempfile::tempdir().unwrap();
-    let hub = Hub::start(hub_dir.path(), &root, &link).await;
+    let hub = Hub::start(hub_dir.path(), &root, &link, hub_routes, validating).await;
     let key = root
         .held()
         .keys_with_role(KeyRole::PERSON_ENCRYPTION)
@@ -917,7 +975,7 @@ async fn r53_an_escrow_word_kit_recovers_through_the_hub_over_real_links() {
 
     // 5. The new computer, an empty PIB, its only route the first contact with the Hub.
     let new_dir = tempfile::tempdir().unwrap();
-    let new = NewComputer::new(new_dir.path(), hub.addr).await;
+    let new = NewComputer::new(new_dir.path(), hub.addr, validating).await;
     // An ordinary namespace's link is adopted first over the same first contact, as the
     // person's agent does.
     let session = new.session();
