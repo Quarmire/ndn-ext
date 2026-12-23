@@ -42,6 +42,10 @@ const LSA_INTEREST_LIFETIME: Duration = Duration::from_secs(4);
 /// genuine one was lost to it, but answers forged one after the other must
 /// not have this router flood its neighbour.
 const PROMPT_RETRIES: u32 = 3;
+/// Between any two attempts, of whatever LSAs: a hundred a second, so that
+/// announcements of ever more routers do not have this router flood its
+/// neighbour. The LSAs of 500 routers take ten seconds.
+const PACE: Duration = Duration::from_millis(10);
 /// `LSA_REFRESH_TIME_MAX` (`NLSR/src/conf-parameter.hpp`).
 const FETCH_DEADLINE: Duration = Duration::from_secs(7200);
 
@@ -56,6 +60,18 @@ pub(super) struct LsaFetcher {
     pub neighbors: Vec<Name>,
     pub conn: Arc<DemuxConnection>,
     pub pending: Pending,
+    pub pace: Pace,
+}
+
+/// Lets attempts through, in turn, [`PACE`] apart.
+pub(super) struct Pace(tokio::sync::Mutex<tokio::time::Interval>);
+
+impl Pace {
+    pub fn new() -> Self {
+        let mut interval = tokio::time::interval(PACE);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self(tokio::sync::Mutex::new(interval))
+    }
 }
 
 /// The LSAs being fetched, one per router and type.
@@ -225,6 +241,7 @@ impl LsaFetcher {
             .lifetime(LSA_INTEREST_LIFETIME)
             .must_be_fresh()
             .can_be_prefix();
+        self.pace.0.lock().await.tick().await;
         let mut consumer = Consumer::new(Arc::clone(&self.conn) as Arc<dyn Connection>);
         let fetched = match self.neighbor {
             Some(face) => consumer.fetch_with_on(face, interest).await,
@@ -321,6 +338,7 @@ mod tests {
             neighbors: vec![],
             conn: DemuxConnection::new(Arc::new(InProcConnection::new(handle))),
             pending: Pending::default(),
+            pace: Pace::new(),
         });
         (face, fetcher)
     }
@@ -402,6 +420,22 @@ mod tests {
         fetcher.begin(&mut tasks, key(1), 5);
         tokio::time::sleep(2 * LSA_INTEREST_LIFETIME).await;
         assert_eq!(seq_no(1), 5, "and announced again, it has another");
+    }
+
+    /// Nor do announcements of ever more routers.
+    #[tokio::test(start_paused = true)]
+    async fn attempts_are_paced_overall() {
+        use ndn_transport::Transport as _;
+        let (face, fetcher) = fetcher();
+        let mut tasks = JoinSet::new();
+        for router in 0..MAX_PENDING {
+            fetcher.begin(&mut tasks, key(router), 1);
+        }
+        let started = tokio::time::Instant::now();
+        for _ in 0..200 {
+            face.recv_bytes().await.unwrap();
+        }
+        assert!(started.elapsed() >= Duration::from_secs(1));
     }
 
     /// A refused answer is asked for again at once, and forgeries however

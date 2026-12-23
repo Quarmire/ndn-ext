@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, debug, info, warn};
 
 use crate::protocols::nlsr::{
-    fetch::LsaFetcher,
+    fetch::{LsaFetcher, Pace},
     hello::{HelloConfig, HelloNeighborConfig, HelloProtocol},
     lsa::LsaType,
     lsdb::Lsdb,
@@ -559,6 +559,7 @@ impl RoutingProtocol for NlsrProtocol {
                     neighbors: config.neighbors.iter().map(|n| n.name.clone()).collect(),
                     conn: fetch_conn,
                     pending: Default::default(),
+                    pace: Pace::new(),
                 });
                 tokio::spawn(
                     fetcher
