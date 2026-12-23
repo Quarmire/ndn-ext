@@ -8,15 +8,15 @@
 //! ```
 //!
 //! `NlsrSync` subscribes to LSDB events and:
-//! - on own-LSA install/update, publishes user prefix + seq_no to PSync
-//!   with the wire-encoded LSA as mapping bytes;
-//! - on PSync `SyncUpdate` carrying mapping bytes, decodes and installs
-//!   (`Stale`/`Duplicate` silently dropped, `Invalid` counter-bumped).
+//! - on own-LSA install/update, publishes user prefix + seq_no to PSync;
+//! - on a PSync `SyncUpdate`, has the LSA it names fetched
+//!   (`super::fetch`). Sync state itself is not authenticated, by the
+//!   reference either (`PSync/full-producer.cpp` accepts any signer), so it
+//!   carries no LSA.
 //!
 //! C++ ref: `NLSR/src/communication/sync-{logic-handler,protocol-adapter}.{hpp,cpp}`.
 
-use portable_atomic::AtomicU64;
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::Arc;
 
 use ndn_engine::observability::targets as t;
 use ndn_packet::Name;
@@ -26,17 +26,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::protocols::nlsr::lsa::LsaType;
-use crate::protocols::nlsr::lsdb::{InstallResult, Lsdb, LsdbUpdate};
-
-/// A single LSA sequence-number update learned from a sync peer: which router
-/// and LSA type advanced, and to what sequence number.
-pub struct SeqUpdate {
-    pub origin_router: Name,
-    pub lsa_type: LsaType,
-    pub seq_no: u64,
-    /// Face the sync update arrived on (for localhop scoping).
-    pub incoming_face_id: Option<u64>,
-}
+use crate::protocols::nlsr::lsdb::{Lsdb, LsdbUpdate};
 
 /// Drives LSDB synchronization: reconciles LSA sequence numbers with peers and
 /// requests the LSAs this router is missing.
@@ -49,10 +39,8 @@ pub struct NlsrSync {
     lsa_prefix: Name,
     lsdb: Arc<Lsdb>,
     route_notify: Arc<tokio::sync::Notify>,
-    /// Receives `(origin_router, lsa_type, seq_no)` when a PSync
-    /// update arrives without inline mapping bytes (C++ NLSR path).
+    /// Receives the `(origin_router, lsa_type, seq_no)` PSync announces.
     lsa_fetch_tx: mpsc::Sender<(Name, LsaType, u64)>,
-    pub invalid_counter: Arc<AtomicU64>,
 }
 
 impl NlsrSync {
@@ -67,7 +55,6 @@ impl NlsrSync {
         lsa_fetch_tx: mpsc::Sender<(Name, LsaType, u64)>,
     ) -> (Self, Arc<tokio::sync::Notify>) {
         let notify = Arc::new(tokio::sync::Notify::new());
-        let counter = Arc::new(AtomicU64::new(0));
         (
             Self {
                 own_router,
@@ -76,7 +63,6 @@ impl NlsrSync {
                 lsdb,
                 route_notify: notify.clone(),
                 lsa_fetch_tx,
-                invalid_counter: counter,
             },
             notify,
         )
@@ -87,17 +73,12 @@ impl NlsrSync {
     /// NLSR stores only `siteName + routerName` in the IBLT
     /// (`makeLsaUserPrefix`, NLSR/src/communication/sync-logic-handler.hpp:47).
     pub fn user_prefix_for(&self, lsa_type: LsaType) -> Name {
-        let type_str: &[u8] = match lsa_type {
-            LsaType::Adjacency => b"ADJACENCY",
-            LsaType::Name => b"NAME",
-            LsaType::Coordinate => b"COORDINATE",
-        };
         let network_len = self.network.components().len();
         let mut name = self.lsa_prefix.clone();
         for comp in self.own_router.components().iter().skip(network_len) {
             name = name.append_component(comp.clone());
         }
-        name.append(type_str)
+        name.append(lsa_type.component())
     }
 
     /// Parses `<lsa_prefix>/<router_components…>/<LSA_TYPE>/<seq_no>`.
@@ -123,12 +104,7 @@ impl NlsrSync {
             .or_else(|| parse_u64_component(&seq_comp.value))?;
 
         let type_comp = &comps[comps.len() - 2];
-        let lsa_type = match type_comp.value.as_ref() {
-            b"NAME" => LsaType::Name,
-            b"ADJACENCY" => LsaType::Adjacency,
-            b"COORDINATE" => LsaType::Coordinate,
-            _ => return None,
-        };
+        let lsa_type = LsaType::from_component(&type_comp.value)?;
 
         // Prepend `network` to reconstruct the full origin router
         // name stored in the LSDB (C++ NLSR/src/lsdb.cpp:241).
@@ -148,9 +124,8 @@ impl NlsrSync {
     }
 
     /// Background task: own-LSA installs/updates publish user-prefix + seq_no
-    /// to PSync with the wire-encoded LSA as mapping bytes; inbound PSync
-    /// updates with mapping bytes install into LSDB; any AdjLSA / NameLSA
-    /// change fires `route_notify`.
+    /// to PSync; what PSync announces is queued for fetching; any AdjLSA /
+    /// NameLSA change fires `route_notify`.
     pub async fn run(self: Arc<Self>, mut sync_handle: SyncHandle, cancel: CancellationToken) {
         let mut events = self.lsdb.event_stream();
 
@@ -170,10 +145,7 @@ impl NlsrSync {
                 let user_prefix = self
                     .user_prefix_for(lsa.lsa_type())
                     .append_component(ndn_packet::NameComponent::generic(seq_bytes));
-                let lsa_bytes = lsa.wire_encode();
-                let _ = sync_handle
-                    .publish_with_mapping(user_prefix, lsa_bytes)
-                    .await;
+                let _ = sync_handle.publish(user_prefix).await;
             }
         }
 
@@ -195,8 +167,7 @@ impl NlsrSync {
                         let user_prefix = self
                             .user_prefix_for(event.lsa.lsa_type())
                             .append_component(ndn_packet::NameComponent::generic(seq_bytes));
-                        let lsa_bytes = event.lsa.wire_encode();
-                        let _ = sync_handle.publish_with_mapping(user_prefix, lsa_bytes).await;
+                        let _ = sync_handle.publish(user_prefix).await;
                     }
 
                     if matches!(event.lsa.lsa_type(), LsaType::Adjacency | LsaType::Name) {
@@ -205,52 +176,24 @@ impl NlsrSync {
                 }
 
                 Some(update) = sync_handle.recv() => {
-                    if let Some(lsa_bytes) = update.mapping {
-                        // Inline mapping bytes (in-process peers).
-                        if let Some((_, lsa_type, _)) = self.parse_update_name(&update.name) {
-                            match crate::protocols::nlsr::lsa::Lsa::wire_decode(lsa_type, lsa_bytes) {
-                                Ok(lsa) => {
-                                    match self.lsdb.install(lsa) {
-                                        InstallResult::Newer => {}
-                                        InstallResult::Stale | InstallResult::Duplicate => {}
-                                        InstallResult::Invalid => {
-                                            warn!(target: t::ROUTING_NLSR, "NlsrSync: received invalid LSA from sync");
-                                            self.invalid_counter.fetch_add(1, Ordering::Relaxed);
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    warn!(target: t::ROUTING_NLSR, "NlsrSync: failed to decode LSA: {e}");
-                                }
-                            }
+                    // Sync says only what exists: the LSA is fetched, and
+                    // verified, by name (NLSR/src/lsdb.cpp:137).
+                    match self.parse_update_name(&update.name) {
+                        None => {
+                            warn!(
+                                target: t::ROUTING_NLSR,
+                                name = %update.name,
+                                "NlsrSync: malformed sync update name, skipping"
+                            );
                         }
-                    } else {
-                        // C++ NLSR path: no inline bytes — fetch the
-                        // LSA via Interest/Data (NLSR/src/lsdb.cpp:137,
-                        // `processUpdateFromSync` →
-                        // `expressInterest(lsaInterest.appendNumber(seqNo))`).
-                        match self.parse_update_name(&update.name) {
-                            None => {
-                                warn!(
-                                    target: t::ROUTING_NLSR,
-                                    name = %update.name,
-                                    "NlsrSync: malformed sync update name, skipping"
-                                );
-                            }
-                            Some((origin_router, lsa_type, seq_no)) => {
-                                if origin_router == self.own_router {
-                                    // Avoid self-fetch.
-                                } else {
-                                    tracing::trace!(
-                                        target: t::ROUTING_NLSR,
-                                        %origin_router, ?lsa_type, seq_no,
-                                        "PSync update without mapping — queuing LSA fetch"
-                                    );
-                                    let _ = self.lsa_fetch_tx
-                                        .send((origin_router, lsa_type, seq_no))
-                                        .await;
-                                }
-                            }
+                        // A router does not fetch its own LSAs.
+                        Some((origin_router, lsa_type, seq_no))
+                            if origin_router == self.own_router =>
+                        {
+                            self.lsdb.continue_own_seq(lsa_type, seq_no);
+                        }
+                        Some(announced) => {
+                            let _ = self.lsa_fetch_tx.send(announced).await;
                         }
                     }
                 }
@@ -261,7 +204,7 @@ impl NlsrSync {
 
 /// Matches C++ `appendNumber()` output
 /// (NLSR/src/communication/sync-logic-handler.cpp:49).
-fn encode_nni_minimal(n: u64) -> bytes::Bytes {
+pub(super) fn encode_nni_minimal(n: u64) -> bytes::Bytes {
     let b = n.to_be_bytes();
     bytes::Bytes::copy_from_slice(match n {
         0..=0xFF => &b[7..],
@@ -317,6 +260,46 @@ mod tests {
             tx,
         );
         sync
+    }
+
+    /// A router whose sequence numbers start over (a restart) learns from
+    /// sync what it had reached and goes on from there, as in the reference
+    /// (`Lsdb::processUpdateFromSync`): lower ones are old LSAs to everybody.
+    #[tokio::test]
+    async fn own_lsas_go_on_from_what_sync_remembers() {
+        let sync = make_sync("/ndn/site/routerA", "/ndn");
+        let own = name("/ndn/site/routerA");
+        let lsdb = Arc::clone(&sync.lsdb);
+        lsdb.build_own_name_lsa(&[name("/of/a")], 300_000);
+        let mine = sync.user_prefix_for(LsaType::Name);
+        let (update_tx, update_rx) = mpsc::channel(1);
+        let (publish_tx, mut published) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = SyncHandle::new(update_rx, publish_tx, cancel.clone());
+        tokio::spawn(Arc::new(sync).run(handle, cancel.clone()));
+        let numbered = |n| {
+            mine.clone()
+                .append_component(ndn_packet::NameComponent::generic(encode_nni_minimal(n)))
+        };
+        assert_eq!(published.recv().await.unwrap().0, numbered(1));
+
+        let update = ndn_sync::SyncUpdate {
+            publisher: mine.to_string(),
+            name: numbered(57),
+            low_seq: 57,
+            high_seq: 57,
+            mapping: None,
+            serving_party: None,
+        };
+        update_tx.send(update).await.unwrap();
+        let next = tokio::time::timeout(std::time::Duration::from_secs(5), published.recv());
+        assert_eq!(next.await.expect("published").unwrap().0, numbered(58));
+        let Some(Lsa::Name(lsa)) = lsdb.lookup(&own, LsaType::Name) else {
+            panic!("no own name LSA");
+        };
+        assert_eq!(lsa.seq_no, 58);
+        assert_eq!(lsa.prefixes[0].name, name("/of/a"));
+        cancel.cancel();
     }
 
     #[test]

@@ -14,13 +14,12 @@
 //! state machine drives deterministically under
 //! `tokio::time::advance`.
 
-use portable_atomic::AtomicU64;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, atomic::Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use ndn_app::Consumer;
+use ndn_app::{AppError, Consumer};
 use ndn_engine::observability::targets as t;
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_packet::{Name, NameComponent};
@@ -33,6 +32,7 @@ use tracing::{Instrument as _, debug};
 use crate::protocols::nlsr::NlsrError;
 use crate::protocols::nlsr::lsa::adjacency::Adjacent;
 use crate::protocols::nlsr::lsdb::Lsdb;
+use crate::protocols::nlsr::security::NlsrSecurity;
 
 // Defaults from NLSR/src/hello-protocol.hpp.
 pub const HELLO_INTERVAL_DEFAULT: u32 = 60;
@@ -100,7 +100,7 @@ struct HelloInner {
     states: Mutex<HashMap<Name, NeighborEntry>>,
     adj_tx: watch::Sender<AdjacencySnapshot>,
     lsdb: Arc<Lsdb>,
-    adj_seq: AtomicU64,
+    security: Arc<NlsrSecurity>,
 }
 
 /// C++ equivalent: `HelloProtocol` in `NLSR/src/hello-protocol.hpp:38`.
@@ -113,7 +113,11 @@ pub struct HelloProtocol {
 }
 
 impl HelloProtocol {
-    pub fn new(config: HelloConfig, lsdb: Arc<Lsdb>) -> (Self, watch::Receiver<AdjacencySnapshot>) {
+    pub fn new(
+        config: HelloConfig,
+        lsdb: Arc<Lsdb>,
+        security: Arc<NlsrSecurity>,
+    ) -> (Self, watch::Receiver<AdjacencySnapshot>) {
         let initial = AdjacencySnapshot {
             neighbors: config
                 .neighbors
@@ -143,7 +147,7 @@ impl HelloProtocol {
             states: Mutex::new(states),
             adj_tx,
             lsdb,
-            adj_seq: AtomicU64::new(1),
+            security,
         });
         (Self { inner }, adj_rx)
     }
@@ -189,10 +193,9 @@ impl HelloProtocol {
         let data_name = interest_name.clone().append_version(version_us);
 
         // FreshnessPeriod = 0 ms per NLSR/src/hello-protocol.cpp:135.
-        let wire = DataBuilder::new(data_name, INFO_COMPONENT)
-            .freshness(Duration::ZERO)
-            .build();
-        Some(wire)
+        self.inner
+            .security
+            .sign(DataBuilder::new(data_name, INFO_COMPONENT).freshness(Duration::ZERO))
     }
 
     /// `neighbors` maps each neighbour name to the engine FaceId of
@@ -263,6 +266,8 @@ async fn run_neighbor_loop(
     let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    // `Adjacent::m_interestTimedOutNo`.
+    let mut timeouts = 0;
     loop {
         tokio::select! {
             biased;
@@ -270,14 +275,17 @@ async fn run_neighbor_loop(
             _ = interval.tick() => {}
         }
 
-        send_hello_with_retries(&inner, &neighbor, face_id, &mut consumer).await;
+        send_hello_with_retries(&inner, &neighbor, face_id, &mut consumer, &mut timeouts).await;
     }
     debug!(target: t::ROUTING_NLSR, "Hello loop for {:?} exiting", neighbor);
 }
 
 /// Expresses Hello Interest with up to `hello_retries` retries.
 /// Success → mark Active (if not already), install AdjLSA.
-/// Exhausted → mark Inactive (if was Active), install AdjLSA.
+/// `hello_retries` unanswered since the last success → mark Inactive (if was
+/// Active), install AdjLSA. A response that does not verify is neither: it
+/// need not be the neighbour's, and anyone could take the adjacency down
+/// with it (`onContentValidationFailed` changes nothing).
 /// C++: `HelloProtocol::expressInterest` + `processInterestTimedOut`
 /// (`NLSR/src/hello-protocol.cpp:65-201`).
 async fn send_hello_with_retries(
@@ -285,6 +293,7 @@ async fn send_hello_with_retries(
     neighbor: &Name,
     face_id: FaceId,
     consumer: &mut Consumer,
+    timeouts: &mut u32,
 ) {
     let interest_name = build_hello_interest_name(neighbor, &inner.config.own_router);
     let timeout = Duration::from_secs(inner.config.hello_timeout_secs as u64);
@@ -304,24 +313,43 @@ async fn send_hello_with_retries(
             .must_be_fresh()
             .can_be_prefix();
 
-        match consumer.fetch_with_on(face_id, builder).await {
-            Ok(_data) => {
-                on_hello_data(inner, neighbor);
-                return;
+        let failed = match consumer.fetch_with_on(face_id, builder).await {
+            // Data of another shape is no hello of the neighbour's
+            // (`onContentValidated`: `INFO` third from last).
+            Ok(data) if data.name.len() != interest_name.len() + 1 => {
+                format!("{} is no hello", data.name)
             }
+            Ok(data) => match inner.security.check(&data, neighbor, Some(face_id)).await {
+                Ok(()) => {
+                    *timeouts = 0;
+                    on_hello_data(inner, neighbor);
+                    return;
+                }
+                Err(why) => why,
+            },
+            // This forwarder refused the Data before NLSR saw it.
+            Err(e @ AppError::Refused { .. }) => e.to_string(),
             Err(e) => {
-                debug!(
-                    target: t::ROUTING_NLSR,
-                    neighbor = %neighbor,
-                    attempt,
-                    error = %e,
-                    "Hello no valid Data response"
-                );
+                *timeouts += 1;
+                e.to_string()
             }
+        };
+        debug!(
+            target: t::ROUTING_NLSR,
+            neighbor = %neighbor,
+            attempt,
+            error = %failed,
+            "Hello no valid Data response"
+        );
+        if *timeouts >= retries {
+            break;
         }
     }
 
-    on_hello_failure(inner, neighbor);
+    if *timeouts >= retries {
+        *timeouts = 0;
+        on_hello_failure(inner, neighbor);
+    }
 }
 
 /// Resets strike counter, transitions Inactive → Active if needed,
@@ -383,11 +411,10 @@ fn rebuild_and_install_adj_lsa(inner: &HelloInner) {
             .collect()
     };
 
-    let seq = inner.adj_seq.fetch_add(1, Ordering::Relaxed);
     let result = inner
         .lsdb
-        .build_own_adj_lsa(adjacencies, seq, inner.config.lsa_refresh_ms);
-    debug!(target: t::ROUTING_NLSR, "installed own AdjLSA seq={seq}: {:?}", result);
+        .build_own_adj_lsa(adjacencies, inner.config.lsa_refresh_ms);
+    debug!(target: t::ROUTING_NLSR, "installed own AdjLSA: {:?}", result);
 }
 
 fn publish_snapshot(inner: &HelloInner) {
@@ -432,7 +459,8 @@ mod nlsr_hello {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        HelloConfig, HelloNeighborConfig, HelloProtocol, NeighborState, build_hello_interest_name,
+        AdjacencySnapshot, HelloConfig, HelloNeighborConfig, HelloProtocol, NeighborState,
+        NlsrSecurity, build_hello_interest_name,
     };
     use crate::protocols::nlsr::lsa::LsaType;
     use crate::protocols::nlsr::lsdb::Lsdb;
@@ -509,6 +537,19 @@ mod nlsr_hello {
         Arc::new(Lsdb::new(n(own)))
     }
 
+    /// A hello protocol that neither verifies nor signs: what is tested here
+    /// is liveness (`tests/nlsr_verification.rs` tests verification).
+    fn hello(
+        config: HelloConfig,
+        lsdb: Arc<Lsdb>,
+    ) -> (
+        HelloProtocol,
+        tokio::sync::watch::Receiver<AdjacencySnapshot>,
+    ) {
+        let security = Arc::new(NlsrSecurity::Unverified { key: None });
+        HelloProtocol::new(config, lsdb, security)
+    }
+
     fn hello_config(own: &str, neighbors: &[&str]) -> HelloConfig {
         HelloConfig {
             own_router: n(own),
@@ -560,9 +601,9 @@ mod nlsr_hello {
         });
 
         let (hello_a, mut rx_a) =
-            HelloProtocol::new(hello_config("/ndn/test/A", &["/ndn/test/B"]), db_a.clone());
+            hello(hello_config("/ndn/test/A", &["/ndn/test/B"]), db_a.clone());
         let (hello_b, mut rx_b) =
-            HelloProtocol::new(hello_config("/ndn/test/B", &["/ndn/test/A"]), db_b.clone());
+            hello(hello_config("/ndn/test/B", &["/ndn/test/A"]), db_b.clone());
 
         let cancel = CancellationToken::new();
         let _h_a = hello_a.start(
@@ -620,8 +661,7 @@ mod nlsr_hello {
             move |_| Some(hello_data_for(&iname))
         });
 
-        let (hello, _rx) =
-            HelloProtocol::new(hello_config("/ndn/test/A", &["/ndn/test/B"]), db.clone());
+        let (hello, _rx) = hello(hello_config("/ndn/test/A", &["/ndn/test/B"]), db.clone());
 
         let cancel = CancellationToken::new();
         let _h = hello.start(
@@ -661,7 +701,7 @@ mod nlsr_hello {
             }
         });
 
-        let (hello, mut rx) = HelloProtocol::new(
+        let (hello, mut rx) = hello(
             HelloConfig {
                 hello_interval_secs: 2, // short for test
                 hello_retries: 3,
@@ -738,7 +778,7 @@ mod nlsr_hello {
     /// correctly named Data wire.  For an unknown requester, we return None.
     #[test]
     fn responder_returns_data_for_known_neighbor() {
-        let (hello, _rx) = HelloProtocol::new(
+        let (hello, _rx) = hello(
             hello_config("/ndn/test/A", &["/ndn/test/B"]),
             lsdb("/ndn/test/A"),
         );
@@ -767,7 +807,7 @@ mod nlsr_hello {
 
     #[test]
     fn responder_returns_none_for_unknown_requester() {
-        let (hello, _rx) = HelloProtocol::new(
+        let (hello, _rx) = hello(
             hello_config("/ndn/test/A", &["/ndn/test/B"]),
             lsdb("/ndn/test/A"),
         );

@@ -2,15 +2,18 @@
 //!
 //! C++ reference: `NLSR/src/` (named-data/NLSR).
 
+mod fetch;
 pub mod hello;
 pub mod lsa;
 pub mod lsdb;
 pub mod name_prefix_table;
 pub mod protocol;
 pub mod routing_table;
+pub mod security;
 pub mod sync;
 
 pub use protocol::{NlsrConfig, NlsrIo, NlsrProtocol};
+pub use security::{NlsrSecurity, RouterKey, Verifier, may_certify};
 
 #[derive(Debug)]
 pub enum NlsrError {

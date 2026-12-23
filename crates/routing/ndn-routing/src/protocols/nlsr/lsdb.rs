@@ -10,7 +10,8 @@
 //! scans for expired entries — no per-entry cancellation bookkeeping.
 //! The linear scan is negligible at NLSR scale.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
@@ -116,12 +117,27 @@ struct LsaEntry {
 /// Refresh when 20% of lifetime remains (= 80% elapsed).
 const REFRESH_THRESHOLD_REMAINING: f64 = 0.20;
 
+/// The number after the last one `own` holds for `lsa_type`, now its last.
+fn next_seq(own: &mut HashMap<LsaType, u64>, lsa_type: LsaType) -> u64 {
+    let last = own.entry(lsa_type).or_default();
+    *last = last.saturating_add(1);
+    *last
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 /// The Link State Database: every known LSA keyed by origin router and type,
 /// with refresh/expiry tracking for the router's own LSAs.
 pub struct Lsdb {
     store: DashMap<LsaKey, LsaEntry>,
     pub own_router: Name,
     events: tokio::sync::broadcast::Sender<LsdbEvent>,
+    own_seqs: Mutex<HashMap<LsaType, u64>>,
 }
 
 impl Lsdb {
@@ -131,6 +147,7 @@ impl Lsdb {
             store: DashMap::new(),
             own_router,
             events: tx,
+            own_seqs: Mutex::default(),
         }
     }
 
@@ -328,20 +345,12 @@ impl Lsdb {
     }
 
     /// C++: `Lsdb::buildAndInstallOwnNameLsa` (`NLSR/src/lsdb.cpp:90`).
-    pub fn build_own_name_lsa(
-        &self,
-        prefixes: &[Name],
-        seq_no: u64,
-        lsa_refresh_ms: u64,
-    ) -> InstallResult {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        let lsa = Lsa::Name(NameLsa {
+    pub fn build_own_name_lsa(&self, prefixes: &[Name], lsa_refresh_ms: u64) -> InstallResult {
+        let mut own = self.own_seqs();
+        self.install(Lsa::Name(NameLsa {
             origin_router: self.own_router.clone(),
-            seq_no,
-            expiration_ms: now_ms + lsa_refresh_ms,
+            seq_no: next_seq(&mut own, LsaType::Name),
+            expiration_ms: now_ms() + lsa_refresh_ms,
             prefixes: prefixes
                 .iter()
                 .map(|n| PrefixInfo {
@@ -349,28 +358,55 @@ impl Lsdb {
                     cost: 0.0,
                 })
                 .collect(),
-        });
-        self.install(lsa)
+        }))
     }
 
     /// C++: `Lsdb::buildAndInstallOwnAdjLsa` (`NLSR/src/lsdb.cpp:130`).
     pub fn build_own_adj_lsa(
         &self,
         adjacencies: Vec<Adjacent>,
-        seq_no: u64,
         lsa_refresh_ms: u64,
     ) -> InstallResult {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        let lsa = Lsa::Adjacency(AdjacencyLsa {
+        let mut own = self.own_seqs();
+        self.install(Lsa::Adjacency(AdjacencyLsa {
             origin_router: self.own_router.clone(),
-            seq_no,
-            expiration_ms: now_ms + lsa_refresh_ms,
+            seq_no: next_seq(&mut own, LsaType::Adjacency),
+            expiration_ms: now_ms() + lsa_refresh_ms,
             adjacencies,
-        });
-        self.install(lsa)
+        }))
+    }
+
+    /// Sync says this router's LSA of `lsa_type` had reached `seen`, more
+    /// than it knows itself: its numbers started over (a restart), and LSAs
+    /// numbered below `seen` are old to everybody. Go on from there,
+    /// re-originating the one held. C++: the own-router branch of
+    /// `Lsdb::processUpdateFromSync` (`NLSR/src/lsdb.cpp`).
+    pub fn continue_own_seq(&self, lsa_type: LsaType, seen: u64) {
+        let mut own = self.own_seqs();
+        let last = own.entry(lsa_type).or_default();
+        if seen <= *last {
+            return;
+        }
+        *last = seen;
+        let key = LsaKey {
+            origin_router: self.own_router.clone(),
+            lsa_type,
+        };
+        let Some((mut lsa, lifetime)) = self.store.get(&key).map(|e| (e.lsa.clone(), e.lifetime))
+        else {
+            return;
+        };
+        lsa.renew(
+            next_seq(&mut own, lsa_type),
+            now_ms() + lifetime.as_millis() as u64,
+        );
+        self.install(lsa);
+    }
+
+    /// The last sequence number of each own LSA, held while one is built and
+    /// installed: a newer number never carries older content.
+    fn own_seqs(&self) -> MutexGuard<'_, HashMap<LsaType, u64>> {
+        self.own_seqs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// C++: `Lsdb::processUpdateFromSync` (`NLSR/src/lsdb.cpp:350`).

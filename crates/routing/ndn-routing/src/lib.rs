@@ -12,7 +12,9 @@ pub mod protocols;
 
 pub use protocols::nlsr::protocol::NeighborConfig;
 pub mod nlsr {
-    pub use crate::protocols::nlsr::{NlsrConfig, NlsrIo, NlsrProtocol};
+    pub use crate::protocols::nlsr::{
+        NlsrConfig, NlsrIo, NlsrProtocol, NlsrSecurity, RouterKey, Verifier, may_certify,
+    };
 }
-pub use protocols::nlsr::{NlsrConfig, NlsrIo, NlsrProtocol};
+pub use protocols::nlsr::{NlsrConfig, NlsrIo, NlsrProtocol, NlsrSecurity};
 pub use protocols::r#static::{StaticProtocol, StaticRoute};

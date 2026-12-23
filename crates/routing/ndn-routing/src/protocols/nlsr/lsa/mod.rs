@@ -41,6 +41,24 @@ pub enum LsaType {
     Coordinate,
 }
 
+impl LsaType {
+    /// The component naming the type in LSA names (`NLSR/src/lsa/lsa.cpp`
+    /// `operator<<`).
+    pub(crate) fn component(self) -> &'static [u8] {
+        match self {
+            LsaType::Adjacency => b"ADJACENCY",
+            LsaType::Name => b"NAME",
+            LsaType::Coordinate => b"COORDINATE",
+        }
+    }
+
+    pub(crate) fn from_component(value: &[u8]) -> Option<Self> {
+        [LsaType::Adjacency, LsaType::Name, LsaType::Coordinate]
+            .into_iter()
+            .find(|t| t.component() == value)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Lsa {
     Adjacency(AdjacencyLsa),
@@ -79,6 +97,17 @@ impl Lsa {
             Lsa::Name(l) => l.expiration_ms,
             Lsa::Coordinate(l) => l.expiration_ms,
         }
+    }
+
+    /// The same LSA under another number, expiring at `expires_ms`.
+    pub(crate) fn renew(&mut self, seq: u64, expires_ms: u64) {
+        let (seq_no, expiration_ms) = match self {
+            Lsa::Adjacency(l) => (&mut l.seq_no, &mut l.expiration_ms),
+            Lsa::Name(l) => (&mut l.seq_no, &mut l.expiration_ms),
+            Lsa::Coordinate(l) => (&mut l.seq_no, &mut l.expiration_ms),
+        };
+        *seq_no = seq;
+        *expiration_ms = expires_ms;
     }
 
     pub fn wire_encode(&self) -> bytes::Bytes {

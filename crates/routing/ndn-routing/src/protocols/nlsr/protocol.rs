@@ -10,15 +10,16 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use ndn_app::{Connection, Consumer, InProcConnection};
+use ndn_app::{Connection, Consumer, DemuxConnection, InProcConnection};
 use ndn_engine::observability::targets as t;
 use ndn_engine::{
     LsdbEntry, NeighborInfo, RibRoute, RoutingHandle, RoutingProtocol, RoutingProtocolStatus,
 };
 use ndn_face::local::InProcHandle;
 use ndn_mgmt_wire::control_parameters::{origin, route_flags};
+use ndn_packet::Name;
 use ndn_packet::lp::{LpHeaders, encode_lp_with_headers};
-use ndn_packet::{Name, NameComponent};
+use ndn_security::trust_schema::{NamePattern, PatternComponent, SchemaRule};
 use ndn_sync::{PSyncConfig, SyncHandle, SyncUpdate, join_psync_group};
 use ndn_transport::{FaceId, FaceTable};
 use tokio::sync::mpsc;
@@ -26,11 +27,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, debug, info, warn};
 
 use crate::protocols::nlsr::{
+    fetch::LsaFetcher,
     hello::{HelloConfig, HelloNeighborConfig, HelloProtocol},
     lsa::LsaType,
     lsdb::Lsdb,
     name_prefix_table::NamePrefixTable,
     routing_table::{NextHop, RoutingTable},
+    security::NlsrSecurity,
     sync::NlsrSync,
 };
 
@@ -98,6 +101,27 @@ impl NlsrConfig {
             .append(b"sync" as &[u8])
             .append_version(12)
     }
+
+    /// The trust-schema rules a forwarder that validates Data needs to carry
+    /// this network's LSAs and sync state: named under `/localhop`, they are
+    /// signed by keys under the network (the reference signs sync Data too).
+    /// They let such Data reach NLSR, which decides whose LSA it is.
+    pub fn schema_rules(&self) -> [SchemaRule; 2] {
+        let under = |name: &Name| {
+            let mut pattern: Vec<PatternComponent> = name
+                .components()
+                .iter()
+                .cloned()
+                .map(PatternComponent::Literal)
+                .collect();
+            pattern.push(PatternComponent::MultiCapture("_".into()));
+            NamePattern(pattern)
+        };
+        [&self.lsa_prefix, &self.sync_prefix].map(|data| SchemaRule {
+            data_pattern: under(data),
+            key_pattern: under(&self.network),
+        })
+    }
 }
 
 impl Default for NlsrConfig {
@@ -133,8 +157,10 @@ impl Default for NlsrConfig {
 ///    pairs into `neighbor_face_ids`.
 /// 2. Allocate one `InProcFace`/`InProcHandle` pair per Hello loop;
 ///    pass the handle as `hello_neighbor_handles`.
-/// 3. Allocate one shared `InProcFace`/`InProcHandle` pair for the
-///    Sync + LSA outbound consumer; pass as `sync_lsa_handle`.
+/// 3. Allocate one `InProcFace`/`InProcHandle` pair for outbound Sync
+///    Interests and one for fetching LSAs and certificates; pass as
+///    `sync_handle` and `fetch_handle`. These and the Hello faces opt
+///    into LocalFields, without which the pinned next hop is ignored.
 /// 4. Mount three `Producer::serve` instances (Hello / Sync / LSA) for
 ///    inbound Interests with FIB entries pointing at their faces;
 ///    owned by the caller, not represented here.
@@ -152,10 +178,13 @@ pub struct NlsrIo {
     /// [`HelloProtocol::start`].
     pub hello_neighbor_handles: Vec<(Name, InProcHandle)>,
 
-    /// Shared `InProcHandle` for outbound Sync + LSA fetch traffic and
-    /// the inbound-Data path that those fetches generate via the
-    /// engine PIT.
-    pub sync_lsa_handle: InProcHandle,
+    /// `InProcHandle` the Sync Interests leave through and their
+    /// answers come back on.
+    pub sync_handle: InProcHandle,
+
+    /// `InProcHandle` LSAs, and the certificates that verify them and
+    /// the hellos, are fetched through.
+    pub fetch_handle: InProcHandle,
 }
 
 /// NLSR routing protocol.
@@ -167,6 +196,7 @@ pub struct NlsrIo {
 /// by [`crate::protocols::dv::DvProtocol`].
 pub struct NlsrProtocol {
     config: Arc<NlsrConfig>,
+    security: Arc<NlsrSecurity>,
     lsdb: Arc<Lsdb>,
     hello: HelloProtocol,
     nlsr_sync: Arc<NlsrSync>,
@@ -221,21 +251,22 @@ impl NlsrProtocol {
             &self.config.network,
             &self.config.own_router,
             &self.lsdb,
+            &self.security,
         )
     }
 
     /// Stub mode: `start()` runs but exchanges no wire traffic. Used
     /// by unit tests that exercise only LSDB / routing-table state.
-    pub fn new(config: NlsrConfig) -> Arc<Self> {
-        Self::build(config, None)
+    pub fn new(config: NlsrConfig, security: Arc<NlsrSecurity>) -> Arc<Self> {
+        Self::build(config, security, None)
     }
 
     /// See [`NlsrIo`] for the wiring contract.
-    pub fn with_io(config: NlsrConfig, io: NlsrIo) -> Arc<Self> {
-        Self::build(config, Some(io))
+    pub fn with_io(config: NlsrConfig, security: Arc<NlsrSecurity>, io: NlsrIo) -> Arc<Self> {
+        Self::build(config, security, Some(io))
     }
 
-    fn build(config: NlsrConfig, io: Option<NlsrIo>) -> Arc<Self> {
+    fn build(config: NlsrConfig, security: Arc<NlsrSecurity>, io: Option<NlsrIo>) -> Arc<Self> {
         let config = Arc::new(config);
         let lsdb = Arc::new(Lsdb::new(config.own_router.clone()));
 
@@ -264,7 +295,8 @@ impl NlsrProtocol {
             hello_timeout_secs: config.hello_timeout_secs,
             lsa_refresh_ms: config.lsa_refresh_secs as u64 * 1000,
         };
-        let (hello, _adj_rx) = HelloProtocol::new(hello_cfg, Arc::clone(&lsdb));
+        let (hello, _adj_rx) =
+            HelloProtocol::new(hello_cfg, Arc::clone(&lsdb), Arc::clone(&security));
 
         let (routing_table, _snap_rx) = RoutingTable::new();
 
@@ -272,6 +304,7 @@ impl NlsrProtocol {
 
         Arc::new(Self {
             config,
+            security,
             lsdb,
             hello,
             nlsr_sync: Arc::new(nlsr_sync),
@@ -345,6 +378,7 @@ impl RoutingProtocol for NlsrProtocol {
         let config = Arc::clone(&self.config);
         let lsdb = Arc::clone(&self.lsdb);
         let hello = self.hello.clone();
+        let security = Arc::clone(&self.security);
         let nlsr_sync = Arc::clone(&self.nlsr_sync);
         let routing_table = Arc::clone(&self.routing_table);
         let (rib, fib, faces) = (
@@ -377,20 +411,23 @@ impl RoutingProtocol for NlsrProtocol {
         tokio::spawn(
           async move {
             info!(target: t::ROUTING_NLSR, router = %config.own_router, "NLSR starting");
+            if !security.is_verified() {
+                warn!(
+                    target: t::ROUTING_NLSR,
+                    router = %config.own_router,
+                    "NLSR does not verify hellos and LSAs: anyone who can reach this router can \
+                     change its routes"
+                );
+            }
 
             // 1. LSDB age-out background task.
             let _age_out = Arc::clone(&lsdb).start_age_out_task(cancel.child_token());
 
             // 2. Originate own NameLSA so remote nodes learn our prefixes —
             // configured static prefixes plus any readvertised app prefixes.
-            let name_lsa_seq = Arc::new(portable_atomic::AtomicU64::new(1));
             let refresh_ms = config.lsa_refresh_secs as u64 * 1000;
             let merged = merge_name_prefixes(&config.name_prefixes, &readvertised);
-            lsdb.build_own_name_lsa(
-                &merged,
-                name_lsa_seq.load(std::sync::atomic::Ordering::Relaxed),
-                refresh_ms,
-            );
+            lsdb.build_own_name_lsa(&merged, refresh_ms);
             debug!(
                 target: t::ROUTING_NLSR,
                 router = %config.own_router,
@@ -405,23 +442,19 @@ impl RoutingProtocol for NlsrProtocol {
                 let lsdb_r = Arc::clone(&lsdb);
                 let config_r = Arc::clone(&config);
                 let readv = Arc::clone(&readvertised);
-                let seq = Arc::clone(&name_lsa_seq);
                 let reorig_cancel = cancel.child_token();
                 tokio::spawn(async move {
                     loop {
                         tokio::select! {
                             _ = reorig_cancel.cancelled() => break,
                             _ = readv.changed() => {
-                                let s = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                                 let merged = merge_name_prefixes(&config_r.name_prefixes, &readv);
                                 lsdb_r.build_own_name_lsa(
                                     &merged,
-                                    s,
                                     config_r.lsa_refresh_secs as u64 * 1000,
                                 );
                                 debug!(
                                     target: t::ROUTING_NLSR,
-                                    seq = s,
                                     prefixes = merged.len(),
                                     "own NameLSA re-originated (readvertise change)"
                                 );
@@ -437,10 +470,11 @@ impl RoutingProtocol for NlsrProtocol {
             // (NDNLPv2 `NextHopFaceId`, TLV 0x0330).
             type HelloPairs = Vec<(Name, FaceId, Consumer)>;
             type NeighborIds = Vec<(Name, FaceId)>;
-            let (hello_neighbors, neighbor_face_ids, sync_lsa_handle): (
+            type Outbound = Option<(InProcHandle, Arc<DemuxConnection>)>;
+            let (hello_neighbors, neighbor_face_ids, outbound): (
                 HelloPairs,
                 NeighborIds,
-                Option<InProcHandle>,
+                Outbound,
             ) = if let Some(io) = io {
                 let face_id_by_name: std::collections::HashMap<Name, FaceId> =
                     io.neighbor_face_ids.iter().cloned().collect();
@@ -457,38 +491,42 @@ impl RoutingProtocol for NlsrProtocol {
                     let conn: Arc<dyn Connection> = Arc::new(InProcConnection::new(h));
                     hello_pairs.push((name, fid, Consumer::new(conn)));
                 }
-                (hello_pairs, io.neighbor_face_ids, Some(io.sync_lsa_handle))
+                // Before the first hello goes out: its answer needs the
+                // neighbour's certificates.
+                let fetch_conn =
+                    DemuxConnection::new(Arc::new(InProcConnection::new(io.fetch_handle)));
+                security.fetch_certificates_over(Arc::clone(&fetch_conn));
+                (
+                    hello_pairs,
+                    io.neighbor_face_ids,
+                    Some((io.sync_handle, fetch_conn)),
+                )
             } else {
                 (Vec::new(), Vec::new(), None)
             };
             let _hello_task = hello.start(hello_neighbors, cancel.child_token());
 
-            // PSync + LSA I/O wiring.
+            // PSync wiring.
             //
-            // Outbound Interests (PSync + LSA fetch) leave through the
-            // shared `sync_lsa_handle`: a single bridge task drains
-            // `face_send_tx`, wraps each Interest with `NextHopFaceId`
-            // pinning the first neighbour's face, and calls
-            // `Connection::send`. The engine honours the LP header and
-            // forwards directly, bypassing the FIB so we don't loop
-            // back through our own Producer mounts.
-            //
-            // Inbound Data (responses) arrives via PIT match at the
-            // same handle; `conn_recv_demux` splits by name prefix
-            // into PSync vs LSA install.
+            // Sync Interests leave through `sync_handle`: a bridge task
+            // drains `face_send_tx`, wraps each Interest with
+            // `NextHopFaceId` pinning the first neighbour's face, and
+            // calls `Connection::send`. The engine honours the LP header
+            // and forwards directly, bypassing the FIB so we don't loop
+            // back through our own Producer mounts. Their answers arrive
+            // via PIT match at the same handle.
             //
             // Inbound Sync Interests do NOT use this handle — they
             // enter through the dedicated `Producer::serve` mount at
             // `sync_prefix` (owned by `binaries/ndn-fwd`) and
             // arrive on `engine_psync_in_rx` (folded below).
 
-            let psync_handle: SyncHandle = if let Some(handle) = sync_lsa_handle {
+            let psync_handle: SyncHandle = if let Some((handle, fetch_conn)) = outbound {
                 let pin_face_id = neighbor_face_ids.first().map(|(_, f)| *f);
                 let conn: Arc<dyn Connection> = Arc::new(InProcConnection::new(handle));
 
                 let (face_send_tx, face_send_rx) = mpsc::channel::<bytes::Bytes>(256);
                 let (psync_in_tx, psync_in_rx) = mpsc::channel::<ndn_sync::PSyncInbound>(256);
-                let (lsa_in_tx, lsa_in_rx) = mpsc::channel::<bytes::Bytes>(256);
 
                 // Bridge engine-side inbound Sync Interests (from the
                 // Producer mount at sync_prefix) into the same PSync
@@ -516,14 +554,8 @@ impl RoutingProtocol for NlsrProtocol {
                 });
 
                 tokio::spawn(
-                    conn_recv_demux(
-                        Arc::clone(&conn),
-                        config.lsa_prefix.clone(),
-                        psync_in_tx,
-                        lsa_in_tx,
-                        cancel.child_token(),
-                    )
-                    .instrument(tracing::info_span!(target: t::ROUTING_NLSR, "nlsr_conn_demux")),
+                    sync_recv_task(Arc::clone(&conn), psync_in_tx, cancel.child_token())
+                        .instrument(tracing::info_span!(target: t::ROUTING_NLSR, "nlsr_conn_recv")),
                 );
 
                 tokio::spawn(
@@ -536,21 +568,20 @@ impl RoutingProtocol for NlsrProtocol {
                     .instrument(tracing::info_span!(target: t::ROUTING_NLSR, "nlsr_conn_send")),
                 );
 
-                // LSA I/O task is outbound-fetch only; inbound serve
-                // is handled by the `Producer::serve` mount in
-                // `binaries/ndn-fwd` calling
-                // [`NlsrProtocol::handle_lsa_interest`].
+                let fetcher = Arc::new(LsaFetcher {
+                    lsa_prefix: config.lsa_prefix.clone(),
+                    network: config.network.clone(),
+                    lsdb: Arc::clone(&lsdb),
+                    security: Arc::clone(&security),
+                    neighbor: pin_face_id,
+                    neighbors: config.neighbors.iter().map(|n| n.name.clone()).collect(),
+                    conn: fetch_conn,
+                    pending: Default::default(),
+                });
                 tokio::spawn(
-                    lsa_io_task(
-                        config.lsa_prefix.clone(),
-                        config.network.clone(),
-                        lsa_in_rx,
-                        face_send_tx.clone(),
-                        lsa_fetch_rx,
-                        Arc::clone(&lsdb),
-                        cancel.child_token(),
-                    )
-                    .instrument(tracing::info_span!(target: t::ROUTING_NLSR, "lsa_io")),
+                    fetcher
+                        .run(lsa_fetch_rx, cancel.child_token())
+                        .instrument(tracing::info_span!(target: t::ROUTING_NLSR, "lsa_fetch")),
                 );
 
                 let psync_cfg = PSyncConfig {
@@ -697,16 +728,10 @@ async fn conn_send_task(
     }
 }
 
-/// Splits inbound bytes onto PSync vs LSA paths by inspecting the
-/// first TLV byte (0x05 Interest / 0x06 Data) and checking whether
-/// the name falls under `lsa_prefix`. Inbound bytes here are usually
-/// Data (PIT matches for our outbound fetches), but the demux also
-/// handles Interests that arrive opportunistically.
-async fn conn_recv_demux(
+/// Hands what answers the Sync Interests to PSync.
+async fn sync_recv_task(
     conn: Arc<dyn Connection>,
-    lsa_prefix: Name,
     psync_tx: mpsc::Sender<ndn_sync::PSyncInbound>,
-    lsa_tx: mpsc::Sender<bytes::Bytes>,
     cancel: CancellationToken,
 ) {
     loop {
@@ -714,106 +739,11 @@ async fn conn_recv_demux(
             biased;
             _ = cancel.cancelled() => break,
             opt = conn.recv() => {
-                match opt {
-                    Some(pkt) => {
-                        if is_lsa_packet(&pkt, &lsa_prefix) {
-                            let _ = lsa_tx.send(pkt).await;
-                        } else {
-                            let _ = psync_tx.send(pkt.into()).await;
-                        }
-                    }
-                    None => {
-                        warn!(target: t::ROUTING_NLSR, "NLSR conn recv demux: connection closed");
-                        break;
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn is_lsa_packet(raw: &bytes::Bytes, lsa_prefix: &Name) -> bool {
-    if raw.len() < 2 {
-        return false;
-    }
-    let name = match raw[0] {
-        0x05 => ndn_packet::Interest::decode(raw.clone())
-            .ok()
-            .map(|i| (*i.name).clone()),
-        0x06 => ndn_packet::Data::decode(raw.clone())
-            .ok()
-            .map(|d| (*d.name).clone()),
-        _ => None,
-    };
-    name.map(|n| n.has_prefix(lsa_prefix)).unwrap_or(false)
-}
-
-/// Outbound: when `NlsrSync` receives a PSync update without inline
-/// mapping bytes (C++ NLSR path), we get `(origin_router, lsa_type,
-/// seq)` and build/send an LSA Interest via `face_send_tx`.
-///
-/// Inbound: Data returned via PIT match on the shared sync/LSA
-/// handle arrives on `lsa_in_rx` and is installed in the LSDB.
-///
-/// Inbound LSA *Interests* are handled by the `Producer::serve`
-/// mount in `binaries/ndn-fwd` calling
-/// [`NlsrProtocol::handle_lsa_interest`].
-async fn lsa_io_task(
-    lsa_prefix: Name,
-    network: Name,
-    mut lsa_in_rx: mpsc::Receiver<bytes::Bytes>,
-    face_send_tx: mpsc::Sender<bytes::Bytes>,
-    mut lsa_fetch_rx: mpsc::Receiver<(Name, LsaType, u64)>,
-    lsdb: Arc<Lsdb>,
-    cancel: CancellationToken,
-) {
-    use ndn_packet::encode::InterestBuilder;
-
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break,
-
-            // Outbound fetch: PSync update arrived without mapping bytes.
-            Some((origin_router, lsa_type, seq_no)) = lsa_fetch_rx.recv() => {
-                // Build Interest name: <lsa_prefix>/<router_suffix>/<TYPE>/<seqNo>
-                // router_suffix = origin_router minus network prefix components.
-                // C++ NLSR: lsdb.cpp:137 — lsaInterest = updateName; lsaInterest.appendNumber(seqNo)
-                let type_str: &[u8] = match lsa_type {
-                    LsaType::Adjacency => b"ADJACENCY",
-                    LsaType::Name => b"NAME",
-                    LsaType::Coordinate => b"COORDINATE",
+                let Some(pkt) = opt else {
+                    warn!(target: t::ROUTING_NLSR, "NLSR sync recv: connection closed");
+                    break;
                 };
-                let network_len = network.components().len();
-                let mut interest_name = lsa_prefix.clone();
-                for comp in origin_router.components().iter().skip(network_len) {
-                    interest_name = interest_name.append_component(comp.clone());
-                }
-                // seqNo as GenericNameComponent with NNI value — C++ appendNumber().
-                interest_name = interest_name
-                    .append(type_str)
-                    .append_component(NameComponent::generic(encode_nni_minimal(seq_no)));
-
-                // LsaInterestLifetime = 4 s per C++ lsdb.cpp:497.
-                let interest_bytes = InterestBuilder::new(interest_name.clone())
-                    .lifetime(Duration::from_secs(4))
-                    .can_be_prefix()
-                    .build();
-
-                tracing::trace!(
-                    target: t::ROUTING_NLSR,
-                    %interest_name, %origin_router, ?lsa_type, seq_no,
-                    "LSA fetch: expressing Interest"
-                );
-                let _ = face_send_tx.send(interest_bytes).await;
-            }
-
-            // Inbound LSA Data — install into the LSDB.
-            Some(pkt) = lsa_in_rx.recv() => {
-                if pkt.is_empty() { continue; }
-                if pkt[0] == 0x06 {
-                    install_lsa_from_data(pkt, &lsa_prefix, &network, &lsdb).await;
-                }
+                let _ = psync_tx.send(pkt.into()).await;
             }
         }
     }
@@ -826,7 +756,8 @@ fn serve_lsa_interest_sync(
     lsa_prefix: &Name,
     network: &Name,
     own_router: &Name,
-    lsdb: &Arc<Lsdb>,
+    lsdb: &Lsdb,
+    security: &NlsrSecurity,
 ) -> Option<bytes::Bytes> {
     use ndn_packet::encode::DataBuilder;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -858,12 +789,7 @@ fn serve_lsa_interest_sync(
     }
 
     let seq_no = nni_from_comp(&base[base.len() - 1])?;
-    let lsa_type = match base[base.len() - 2].value.as_ref() {
-        b"ADJACENCY" => LsaType::Adjacency,
-        b"NAME" => LsaType::Name,
-        b"COORDINATE" => LsaType::Coordinate,
-        _ => return None,
-    };
+    let lsa_type = LsaType::from_component(&base[base.len() - 2].value)?;
 
     let router_comps = &base[prefix_len..base.len() - 2];
     let origin_router = Name::from_components(
@@ -910,98 +836,16 @@ fn serve_lsa_interest_sync(
     let base_name = Name::from_components(base.iter().cloned());
     let data_name = base_name.append_version(version).append_segment(0);
 
-    // DigestSha256 matches the testbed's permissive_validation=true.
-    // Engine identity-key signing is a follow-up once the receive
-    // path threads the engine Validator.
-    let data_bytes = DataBuilder::new(data_name.clone(), &lsa_bytes)
-        .freshness(Duration::from_secs(3600))
-        .final_block_id_typed_seg(0)
-        .sign_digest_sha256();
-
     tracing::trace!(
         target: t::ROUTING_NLSR,
         %data_name, %origin_router, ?lsa_type, seq_no,
         "LSA serve: sending Data"
     );
-    Some(data_bytes)
-}
-
-/// Data name:
-/// `<lsa_prefix>/<router_suffix>/<TYPE>/<seqNo>/<version>/<seg=0>`.
-/// C++ ref: `Lsdb::afterFetchLsa` (`NLSR/src/lsdb.cpp:557`).
-async fn install_lsa_from_data(
-    pkt: bytes::Bytes,
-    lsa_prefix: &Name,
-    network: &Name,
-    lsdb: &Arc<Lsdb>,
-) {
-    let Ok(data) = ndn_packet::Data::decode(pkt) else {
-        return;
-    };
-    let data_name = (*data.name).clone();
-    let comps = data_name.components();
-
-    // Strip trailing /<version>/<segment> to get the base (= Interest) name.
-    let base: &[ndn_packet::NameComponent] = if comps.len() >= 2
-        && comps[comps.len() - 1].as_segment().is_some()
-        && comps[comps.len() - 2].as_version().is_some()
-    {
-        &comps[..comps.len() - 2]
-    } else {
-        comps
-    };
-
-    let prefix_len = lsa_prefix.components().len();
-    if base.len() < prefix_len + 3 {
-        return;
-    }
-
-    let seq_no = match nni_from_comp(&base[base.len() - 1]) {
-        Some(n) => n,
-        None => return,
-    };
-    let lsa_type = match base[base.len() - 2].value.as_ref() {
-        b"ADJACENCY" => LsaType::Adjacency,
-        b"NAME" => LsaType::Name,
-        b"COORDINATE" => LsaType::Coordinate,
-        _ => return,
-    };
-
-    let router_comps = &base[prefix_len..base.len() - 2];
-    let origin_router = Name::from_components(
-        network
-            .components()
-            .iter()
-            .chain(router_comps.iter())
-            .cloned(),
-    );
-
-    let Some(content) = data.content() else {
-        tracing::warn!(target: t::ROUTING_NLSR, %origin_router, ?lsa_type, seq_no, "LSA Data has no content");
-        return;
-    };
-
-    // Data-signature validation is not yet wired into this receive
-    // path — the engine Validator supports RSA/ECDSA but lives on a
-    // separate codepath. Until lsa_io_task threads it, NLSR keeps
-    // permissive_validation=true.
-    match crate::protocols::nlsr::lsa::Lsa::wire_decode(lsa_type, content.clone()) {
-        Ok(lsa) => {
-            let result = lsdb.install(lsa);
-            tracing::trace!(
-                target: t::ROUTING_NLSR,
-                %origin_router, ?lsa_type, seq_no, ?result,
-                "LSA installed from Data"
-            );
-        }
-        Err(e) => {
-            tracing::warn!(
-                target: t::ROUTING_NLSR,
-                %origin_router, ?lsa_type, seq_no, error = %e,
-                "LSA Data: wire_decode failed"
-            );
-        }
-    }
+    security.sign(
+        DataBuilder::new(data_name, &lsa_bytes)
+            .freshness(Duration::from_secs(3600))
+            .final_block_id_typed_seg(0),
+    )
 }
 
 /// Handles typed (`SequenceNum`, `Segment`) and raw generic NNI
@@ -1020,17 +864,6 @@ fn parse_nni_bytes(value: &[u8]) -> Option<u64> {
         8 => Some(u64::from_be_bytes(value.try_into().ok()?)),
         _ => None,
     }
-}
-
-/// Minimal big-endian NNI; C++ `appendNumber()` format.
-fn encode_nni_minimal(n: u64) -> bytes::Bytes {
-    let b = n.to_be_bytes();
-    bytes::Bytes::copy_from_slice(match n {
-        0..=0xFF => &b[7..],
-        0x100..=0xFFFF => &b[6..],
-        0x10000..=0xFFFF_FFFF => &b[4..],
-        _ => &b,
-    })
 }
 
 fn stub_sync_handle(cancel: CancellationToken) -> SyncHandle {
