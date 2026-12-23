@@ -19,7 +19,6 @@ use ndn_face::local::InProcHandle;
 use ndn_mgmt_wire::control_parameters::{origin, route_flags};
 use ndn_packet::Name;
 use ndn_packet::lp::{LpHeaders, encode_lp_with_headers};
-use ndn_security::trust_schema::{NamePattern, PatternComponent, SchemaRule};
 use ndn_sync::{PSyncConfig, SyncHandle, SyncUpdate, join_psync_group};
 use ndn_transport::{FaceId, FaceTable};
 use tokio::sync::mpsc;
@@ -101,27 +100,6 @@ impl NlsrConfig {
             .append(b"sync" as &[u8])
             .append_version(12)
     }
-
-    /// The trust-schema rules a forwarder that validates Data needs to carry
-    /// this network's LSAs and sync state: named under `/localhop`, they are
-    /// signed by keys under the network (the reference signs sync Data too).
-    /// They let such Data reach NLSR, which decides whose LSA it is.
-    pub fn schema_rules(&self) -> [SchemaRule; 2] {
-        let under = |name: &Name| {
-            let mut pattern: Vec<PatternComponent> = name
-                .components()
-                .iter()
-                .cloned()
-                .map(PatternComponent::Literal)
-                .collect();
-            pattern.push(PatternComponent::MultiCapture("_".into()));
-            NamePattern(pattern)
-        };
-        [&self.lsa_prefix, &self.sync_prefix].map(|data| SchemaRule {
-            data_pattern: under(data),
-            key_pattern: under(&self.network),
-        })
-    }
 }
 
 impl Default for NlsrConfig {
@@ -160,7 +138,11 @@ impl Default for NlsrConfig {
 /// 3. Allocate one `InProcFace`/`InProcHandle` pair for outbound Sync
 ///    Interests and one for fetching LSAs and certificates; pass as
 ///    `sync_handle` and `fetch_handle`. These and the Hello faces opt
-///    into LocalFields, without which the pinned next hop is ignored.
+///    into LocalFields, without which the pinned next hop is ignored, and
+///    into judging their own Data
+///    (`ForwarderEngine::set_consumer_validates`): a forwarder that
+///    validates Data would hold a forgery back, or cache one it took for
+///    valid, and the neighbour's genuine answer would never reach NLSR.
 /// 4. Mount three `Producer::serve` instances (Hello / Sync / LSA) for
 ///    inbound Interests with FIB entries pointing at their faces;
 ///    owned by the caller, not represented here.
@@ -588,6 +570,7 @@ impl RoutingProtocol for NlsrProtocol {
                     sync_interval: Duration::from_millis(
                         config.sync_interest_lifetime_ms / 60,
                     ),
+                    confirm_learned: true,
                     ..PSyncConfig::default()
                 };
                 // PSync group `/localhop/<network>/nlsr/sync/v=12`

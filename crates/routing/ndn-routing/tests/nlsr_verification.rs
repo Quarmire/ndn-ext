@@ -20,8 +20,8 @@ use ndn_routing::nlsr::{RouterKey, Verifier};
 use ndn_routing::protocols::nlsr::lsa::{Lsa, LsaType};
 use ndn_routing::{NeighborConfig, NlsrConfig, NlsrIo, NlsrProtocol, NlsrSecurity};
 use ndn_security::{
-    CertSet, Certificate, SecurityManager, SecurityProfile, SignWith, Signer, TrustSchema,
-    Validator,
+    CertSet, Certificate, SecurityManager, SecurityProfile, SignWith, SignedTrustContext, Signer,
+    TrustSchema, Validator,
 };
 use ndn_transport::{FaceError, FaceId, FaceKind, Transport};
 use tokio::sync::mpsc;
@@ -192,10 +192,25 @@ fn rebuilt(data: &Data, content: &[u8]) -> DataBuilder {
     DataBuilder::new((*data.name).clone(), content).final_block_id_typed_seg(0)
 }
 
+/// The first answer is a digest a cache keeps fresh for a day, every later
+/// one is genuine.
+fn once_and_long_fresh() -> Resign {
+    let forged = AtomicBool::new(false);
+    Arc::new(move |data| {
+        if forged.swap(true, Ordering::AcqRel) {
+            return data.raw().clone();
+        }
+        rebuilt(&data, data.content().expect("content"))
+            .freshness(Duration::from_secs(24 * 3600))
+            .sign_digest_sha256()
+    })
+}
+
 #[derive(Default)]
 struct Forge {
     hello: Option<Resign>,
     lsa: Option<Resign>,
+    cert: Option<Resign>,
 }
 
 /// How a router's forwarder treats Data from the link.
@@ -205,6 +220,9 @@ enum Forwarder {
     Carries,
     /// Validates it, as `[security] profile = "default"`, with this anchor.
     Validates(Certificate),
+    /// As `Validates`, by the trust context of the network, which the node
+    /// adopted (a device enrolled in the namespace NLSR routes for).
+    Adopted(Certificate),
 }
 
 struct Router {
@@ -315,13 +333,17 @@ async fn router(
             assert!(validator.add_trust_anchor(anchor));
             SecurityProfile::Custom(Arc::new(validator))
         }
+        Forwarder::Adopted(anchor) => {
+            let validator = Validator::new(TrustSchema::hierarchical());
+            let context = SignedTrustContext::hierarchical(name(NET));
+            assert!(context.add_anchor(anchor));
+            validator.keyring().adopt(Arc::new(context)).unwrap();
+            SecurityProfile::Custom(Arc::new(validator))
+        }
     };
     let mut builder = EngineBuilder::new(EngineConfig::default())
         .security_profile(profile)
         .face(link);
-    for rule in cfg.schema_rules() {
-        builder.add_schema_rule(rule);
-    }
     let face = |builder: &mut EngineBuilder| {
         let id = builder.alloc_face_id();
         let (f, h) = InProcFace::new(id, 256);
@@ -349,6 +371,7 @@ async fn router(
     let (engine, shutdown) = builder.build().await.expect("engine builds");
     for id in [hello_id, sync_id, fetch_id] {
         engine.set_local_fields(id, true);
+        engine.set_consumer_validates(id, true);
     }
     ndn_app::install_engine_cert_fetcher(&engine, Default::default());
     // Every Interest reaches the router under test, not a cache.
@@ -376,10 +399,13 @@ async fn router(
     }
     let serves_certs = Arc::new(AtomicBool::new(true));
     let open = Arc::clone(&serves_certs);
+    let resign = secured.forge.cert;
     serve(cert_srv, Arc::clone(&asked), move |i| {
-        open.load(Ordering::Acquire)
+        let wire = open
+            .load(Ordering::Acquire)
             .then(|| certs.answer(&i.name, i.selectors().can_be_prefix))
-            .flatten()
+            .flatten()?;
+        Some(answered(wire, resign.as_ref()))
     });
     let sync_tx = nlsr.sync_inbound_sender();
     tokio::spawn(async move {
@@ -410,6 +436,9 @@ async fn router(
     ] {
         engine.fib().add_nexthop(prefix, id, 0);
     }
+    // A certificate it lacks is met with silence, not a Nack: how long a
+    // forwarder waits for one is then the forger's to use.
+    keys.push(name(own).append("nlsr").append("KEY"));
     for key in &keys {
         engine.fib().add_nexthop(key, cert_srv_id, 0);
     }
@@ -441,10 +470,15 @@ async fn until(what: &str, cond: impl Fn() -> bool) {
 
 /// Router A of `pki`, and B as `b` has it, joined.
 async fn joined(pki: &Pki, b: Secured) -> (Router, Router) {
+    joined_by(pki, Forwarder::Carries, b).await
+}
+
+/// As [`joined`], A's forwarder treating Data as `forwarder` says.
+async fn joined_by(pki: &Pki, forwarder: Forwarder, b: Secured) -> (Router, Router) {
     let (la, lb) = MemoryLink::pair();
     let a = pki.router(&[A]).await;
     (
-        router(A, B, A_PREFIX, la, a, Forwarder::Carries).await,
+        router(A, B, A_PREFIX, la, a, forwarder).await,
         router(B, A, B_PREFIX, lb, b, Forwarder::Carries).await,
     )
 }
@@ -597,16 +631,46 @@ async fn converge(a: &Router, b: &Router) {
 /// is no answer and no timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forged_hellos_do_not_take_an_adjacency_down() {
+    assert_adjacency_outlives(digest(), &Pki::new(), Forwarder::Carries).await;
+}
+
+/// Signed by B's NLSR key, says the KeyLocator, by a certificate nobody has.
+async fn by_a_missing_certificate() -> Resign {
+    let id = Pki::new().issue(&[B, "/net/b/nlsr"]).await;
+    signed_by(Arc::clone(&id.signer))
+}
+
+/// A forwarder that validates Data itself would hold such a hello back while
+/// it looks for the certificate, having let it consume the pending Interest:
+/// the genuine answer is dropped and NLSR hears nothing, which reads as
+/// silence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hello_whose_certificate_is_missing_takes_no_adjacency_down() {
     let pki = Pki::new();
+    let forwarder = Forwarder::Validates(pki.root.clone());
+    assert_adjacency_outlives(by_a_missing_certificate().await, &pki, forwarder).await;
+}
+
+/// The same under an adopted trust context, which transit marks do not
+/// exempt anything from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nor_does_it_in_a_namespace_the_node_adopted() {
+    let pki = Pki::new();
+    let forwarder = Forwarder::Adopted(pki.root.clone());
+    assert_adjacency_outlives(by_a_missing_certificate().await, &pki, forwarder).await;
+}
+
+/// A and B are adjacent; then every hello of B's is answered by `forged`
+/// before B answers it.
+async fn assert_adjacency_outlives(forged: Resign, pki: &Pki, forwarder: Forwarder) {
     let mut b = pki.router(&[B]).await;
     let forging = Arc::new(AtomicBool::new(false));
     let on = Arc::clone(&forging);
-    let forged = digest();
     b.forge.hello = Some(Arc::new(move |data| match on.load(Ordering::Acquire) {
         true => forged(data),
         false => data.raw().clone(),
     }));
-    let (a, b) = joined(&pki, b).await;
+    let (a, b) = joined_by(pki, forwarder, b).await;
     converge(&a, &b).await;
     // Its adjacency LSA is a new one, with another number, whenever a
     // neighbour comes up or goes down.
@@ -637,6 +701,46 @@ async fn forged_hellos_do_not_take_an_adjacency_down() {
     stop(a, b).await;
 }
 
+/// One forgery of B's `forge`, which A's own cache would keep fresh for a
+/// day (its forwarder takes a digest for valid), keeps nothing from A: what
+/// NLSR asks for comes from the neighbour.
+async fn assert_outlives_a_cached(forge: Forge) {
+    let pki = Pki::new();
+    let mut b = pki.router(&[B]).await;
+    b.forge = forge;
+    let (a, b) = joined_by(&pki, Forwarder::Validates(pki.root.clone()), b).await;
+    a.engine.cs().set_serve(true);
+    converge(&a, &b).await;
+    stop(a, b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cached_forged_hello_is_not_served_again() {
+    assert_outlives_a_cached(Forge {
+        hello: Some(once_and_long_fresh()),
+        ..Forge::default()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cached_forged_lsa_is_not_served_again() {
+    assert_outlives_a_cached(Forge {
+        lsa: Some(once_and_long_fresh()),
+        ..Forge::default()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cached_forged_certificate_is_not_served_again() {
+    assert_outlives_a_cached(Forge {
+        cert: Some(once_and_long_fresh()),
+        ..Forge::default()
+    })
+    .await;
+}
+
 /// A trusted router's hello and LSAs are accepted; what it lacks of the
 /// chain is asked of the neighbour that sent them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -650,7 +754,7 @@ async fn two_routers_with_keys_under_one_anchor_converge() {
 
 /// The reference's whole hierarchy (`NLSR/docs/SECURITY-CONFIG.rst`): root,
 /// site, operator, router, NLSR key; through forwarders that validate Data
-/// themselves, and so must be told how LSAs are signed.
+/// themselves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn routers_certified_by_their_sites_operator_converge() {
     const A: &str = "/net/x/%C1.Router/a";

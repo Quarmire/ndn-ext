@@ -4,13 +4,15 @@
 //! ([`NlsrSecurity`]) and only then installs it; an LSA whose certificate is
 //! not held waits in its task while the certificate is fetched. As in the
 //! reference (`Lsdb::expressInterest`, `Lsdb::onFetchLsaError`), one that
-//! cannot be had or does not verify is asked for again, until a newer one of
-//! the router is announced or [`FETCH_DEADLINE`] passes: sync announces a
-//! sequence number once.
+//! cannot be had or does not verify is asked for again.
 //!
-//! What sync announces is not authenticated, by the reference either, so at
-//! most [`MAX_PENDING`] LSAs are pursued at a time, those of routers known
-//! to exist before others.
+//! What sync announces is not authenticated, by the reference either: its
+//! routers and numbers may be invented. So at most [`MAX_PENDING`] LSAs are
+//! pursued at a time, those of routers known to exist before others, and of
+//! each router and type one number, with at most one other waiting its turn:
+//! no announcement interrupts an attempt. One turned away is not lost: sync
+//! announces a number again and again until its LSA is installed
+//! (`PSyncConfig::confirm_learned`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -27,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use super::lsa::{Lsa, LsaType};
-use super::lsdb::{LsaKey, Lsdb};
+use super::lsdb::{InstallResult, LsaKey, Lsdb};
 use super::security::NlsrSecurity;
 use super::sync::encode_nni_minimal;
 
@@ -36,6 +38,10 @@ const MAX_PENDING: usize = 256;
 /// `LSA_INTEREST_LIFETIME_DEFAULT` (`NLSR/src/conf-parameter.hpp`): also the
 /// pause before asking again after anything but a timeout.
 const LSA_INTEREST_LIFETIME: Duration = Duration::from_secs(4);
+/// How often a refused answer is asked for again at once before a pause: the
+/// genuine one was lost to it, but answers forged one after the other must
+/// not have this router flood its neighbour.
+const PROMPT_RETRIES: u32 = 3;
 /// `LSA_REFRESH_TIME_MAX` (`NLSR/src/conf-parameter.hpp`).
 const FETCH_DEADLINE: Duration = Duration::from_secs(7200);
 
@@ -57,8 +63,11 @@ pub(super) struct LsaFetcher {
 pub(super) struct Pending(Mutex<HashMap<LsaKey, Fetch>>);
 
 struct Fetch {
+    /// The number asked for.
     seq_no: u64,
-    /// Of a neighbour, or of a router an LSA of which is held.
+    /// Another announced since, asked for when that one fails.
+    next: Option<u64>,
+    /// Of a router known to exist, as of when that was last asked.
     known: bool,
     /// Attempts that brought no LSA to install.
     failures: u32,
@@ -71,13 +80,9 @@ impl Pending {
     }
 }
 
-/// Why an attempt brought no LSA to install.
-enum Miss {
-    /// Ask again after this long.
-    Retry(Duration, String),
-    /// The LSA itself is unusable; asking again brings the same one.
-    Unusable(String),
-}
+/// Why an attempt brought no LSA to install, and how long to wait before the
+/// next.
+struct Miss(Duration, String);
 
 impl LsaFetcher {
     pub async fn run(
@@ -99,11 +104,12 @@ impl LsaFetcher {
         }
     }
 
-    /// Whether any LSA of `key`'s router is held: it exists.
-    fn holds_lsa_of(&self, key: &LsaKey) -> bool {
-        [LsaType::Adjacency, LsaType::Name, LsaType::Coordinate]
-            .into_iter()
-            .any(|t| self.lsdb.lookup(&key.origin_router, t).is_some())
+    /// Whether `router` exists: it is a neighbour, or an LSA of it is held.
+    fn knows(&self, router: &Name) -> bool {
+        self.neighbors.contains(router)
+            || [LsaType::Adjacency, LsaType::Name]
+                .into_iter()
+                .any(|t| self.lsdb.lookup(router, t).is_some())
     }
 
     fn begin(self: &Arc<Self>, tasks: &mut JoinSet<()>, key: LsaKey, seq_no: u64) {
@@ -113,44 +119,52 @@ impl LsaFetcher {
         {
             return;
         }
-        let known = self.neighbors.contains(&key.origin_router) || self.holds_lsa_of(&key);
+        let known = self.knows(&key.origin_router);
         let mut pending = self.pending.lock();
-        match pending.get(&key) {
-            Some(current) if current.seq_no >= seq_no => return,
-            Some(older) => older.task.abort(),
-            None if pending.len() >= MAX_PENDING => {
-                // Room is made first of routers only sync has named, which it
-                // may have invented, then of what has failed most: a router
-                // that exists usually answers the first time.
-                let expendable = |known: bool, failures: u32| (!known, failures);
-                let worst = pending
-                    .iter()
-                    .map(|(k, f)| (expendable(f.known, f.failures), k))
-                    .max_by_key(|(rank, _)| *rank)
-                    .filter(|(rank, _)| *rank > expendable(known, 0))
-                    .map(|(_, k)| k.clone());
-                let Some(dropped) = worst.and_then(|k| pending.remove_entry(&k)) else {
-                    warn!(
-                        target: t::ROUTING_NLSR,
-                        router = %key.origin_router, lsa_type = ?key.lsa_type, seq_no,
-                        "NLSR: {MAX_PENDING} LSAs are being fetched; this one is not"
-                    );
-                    return;
-                };
-                dropped.1.task.abort();
-                warn!(
-                    target: t::ROUTING_NLSR,
-                    router = %dropped.0.origin_router, lsa_type = ?dropped.0.lsa_type,
-                    "NLSR: {MAX_PENDING} LSAs are being fetched; gave this one up"
-                );
+        // Either number may be the invented one: each has its turn.
+        if let Some(current) = pending.get_mut(&key) {
+            if current.seq_no != seq_no {
+                current.next.get_or_insert(seq_no);
             }
-            None => {}
+            return;
+        }
+        if pending.len() >= MAX_PENDING {
+            // Room is made first of routers only sync has named, which it
+            // may have invented, then of what has failed most: a router
+            // that exists usually answers the first time.
+            let worst = loop {
+                let worst = pending
+                    .iter_mut()
+                    .max_by_key(|(_, f)| (!f.known, f.failures));
+                let Some((k, f)) = worst else { break None };
+                // It may have become known since it was last asked.
+                if !f.known && self.knows(&k.origin_router) {
+                    f.known = true;
+                    continue;
+                }
+                break ((!f.known, f.failures) > (!known, 0)).then(|| k.clone());
+            };
+            let Some(dropped) = worst.and_then(|k| pending.remove_entry(&k)) else {
+                debug!(
+                    target: t::ROUTING_NLSR,
+                    router = %key.origin_router, lsa_type = ?key.lsa_type, seq_no,
+                    "NLSR: {MAX_PENDING} LSAs are being fetched; this one is not"
+                );
+                return;
+            };
+            dropped.1.task.abort();
+            debug!(
+                target: t::ROUTING_NLSR,
+                router = %dropped.0.origin_router, lsa_type = ?dropped.0.lsa_type,
+                "NLSR: {MAX_PENDING} LSAs are being fetched; gave this one up"
+            );
         }
         let task = tasks.spawn(Arc::clone(self).pursue(key.clone(), seq_no));
         pending.insert(
             key,
             Fetch {
                 seq_no,
+                next: None,
                 known,
                 failures: 0,
                 task,
@@ -158,15 +172,15 @@ impl LsaFetcher {
         );
     }
 
-    /// Ask for the LSA until it is installed, unusable or given up.
-    async fn pursue(self: Arc<Self>, key: LsaKey, seq_no: u64) {
+    /// Ask for the LSA until it, or another of its key announced meanwhile,
+    /// is installed or given up.
+    async fn pursue(self: Arc<Self>, key: LsaKey, mut seq_no: u64) {
+        let mut prompt = 0;
         let deadline = tokio::time::Instant::now() + FETCH_DEADLINE;
         let mut said = false;
         loop {
-            let (pause, why) = match self.attempt(&key, seq_no).await {
-                Ok(()) => break,
-                Err(Miss::Retry(pause, why)) => (Some(pause), why),
-                Err(Miss::Unusable(why)) => (None, why),
+            let Err(Miss(pause, why)) = self.attempt(&key, seq_no).await else {
+                break;
             };
             // Once per LSA: a neighbour can keep one failing.
             if !said {
@@ -183,25 +197,30 @@ impl LsaFetcher {
                     "NLSR: LSA still not installed"
                 );
             }
-            let Some(pause) = pause else { break };
             if tokio::time::Instant::now() + pause >= deadline {
                 break;
             }
             if let Some(fetch) = self.pending.lock().get_mut(&key) {
                 fetch.failures += 1;
+                if let Some(next) = fetch.next.take() {
+                    fetch.seq_no = next;
+                    seq_no = next;
+                }
             }
-            tokio::time::sleep(pause).await;
+            if prompt < PROMPT_RETRIES {
+                prompt += 1;
+            } else {
+                prompt = 0;
+                tokio::time::sleep(pause).await;
+            }
         }
-        let mut pending = self.pending.lock();
-        if pending.get(&key).is_some_and(|f| f.seq_no == seq_no) {
-            pending.remove(&key);
-        }
+        self.pending.lock().remove(&key);
     }
 
     async fn attempt(&self, key: &LsaKey, seq_no: u64) -> Result<(), Miss> {
         let name = self.lsa_name(key, seq_no);
-        // A forgery cached on the way is not had again once it is stale
-        // (ndn-cxx `SegmentFetcher` asks the same).
+        // As ndn-cxx's `SegmentFetcher` asks. This forwarder's own cache is
+        // not consulted at all (`NlsrIo`).
         let interest = InterestBuilder::new(name.clone())
             .lifetime(LSA_INTEREST_LIFETIME)
             .must_be_fresh()
@@ -216,9 +235,9 @@ impl LsaFetcher {
                 AppError::Timeout => Duration::ZERO,
                 _ => LSA_INTEREST_LIFETIME,
             };
-            Miss::Retry(pause, e.to_string())
+            Miss(pause, e.to_string())
         })?;
-        let refused = |why| Miss::Retry(LSA_INTEREST_LIFETIME, why);
+        let refused = |why| Miss(LSA_INTEREST_LIFETIME, why);
         if !is_first_segment_of(&data, &name) {
             return Err(refused(format!("{} answered for it", data.name)));
         }
@@ -228,7 +247,7 @@ impl LsaFetcher {
             .map_err(refused)?;
         let content = data.content().cloned().unwrap_or_default();
         let lsa = Lsa::wire_decode(key.lsa_type, content)
-            .map_err(|e| Miss::Unusable(format!("it does not decode: {e}")))?;
+            .map_err(|e| refused(format!("it does not decode: {e}")))?;
         // The signature binds the Data's name to its router; the LSA inside
         // must be that router's too, or one router could speak for another.
         // The reference installs whatever origin the content claims.
@@ -238,7 +257,14 @@ impl LsaFetcher {
                 lsa.origin_router()
             )));
         }
+        // Its name's number is its own (`Lsdb::processInterestForLsa`).
+        if lsa.seq_no() != seq_no {
+            return Err(refused(format!("its content is number {}", lsa.seq_no())));
+        }
         let result = self.lsdb.install(lsa);
+        if result == InstallResult::Invalid {
+            return Err(refused("it has expired".to_owned()));
+        }
         debug!(
             target: t::ROUTING_NLSR,
             router = %key.origin_router, lsa_type = ?key.lsa_type, seq_no, ?result,
@@ -282,13 +308,9 @@ mod tests {
         }
     }
 
-    /// Sync is not authenticated: however many routers it announces, at most
-    /// `MAX_PENDING` LSAs are pursued. One that failed makes room; none that
-    /// has not yet been tried does.
-    #[tokio::test(start_paused = true)]
-    async fn announcements_cannot_grow_the_queue() {
-        // Nothing answers on the face, which is kept.
-        let (_face, handle) = InProcFace::new(FaceId(1), 1024);
+    /// A fetcher and its face, to be kept, on which nothing answers.
+    fn fetcher() -> (InProcFace, Arc<LsaFetcher>) {
+        let (face, handle) = InProcFace::new(FaceId(1), 1024);
         let network: Name = "/net".parse().unwrap();
         let fetcher = Arc::new(LsaFetcher {
             lsa_prefix: "/localhop/net/nlsr/LSA".parse().unwrap(),
@@ -300,6 +322,15 @@ mod tests {
             conn: DemuxConnection::new(Arc::new(InProcConnection::new(handle))),
             pending: Pending::default(),
         });
+        (face, fetcher)
+    }
+
+    /// Sync is not authenticated: however many routers it announces, at most
+    /// `MAX_PENDING` LSAs are pursued. One that failed makes room; none that
+    /// has not yet been tried does.
+    #[tokio::test(start_paused = true)]
+    async fn announcements_cannot_grow_the_queue() {
+        let (_face, fetcher) = fetcher();
         let mut tasks = JoinSet::new();
         for router in 0..MAX_PENDING + 10 {
             fetcher.begin(&mut tasks, key(router), 1);
@@ -329,5 +360,68 @@ mod tests {
         let pending = fetcher.pending.lock();
         assert_eq!(pending.len(), MAX_PENDING);
         assert!(pending.contains_key(&known));
+
+        // Nor is one whose first LSA came while another was being fetched.
+        drop(pending);
+        let proven = key(8);
+        fetcher.pending.lock().get_mut(&proven).unwrap().failures = 9;
+        fetcher
+            .lsdb
+            .install(Lsa::Adjacency(super::super::lsa::AdjacencyLsa {
+                origin_router: proven.origin_router.clone(),
+                seq_no: 1,
+                expiration_ms: 4_102_444_800_000,
+                adjacencies: vec![],
+            }));
+        fetcher.pending.lock().get_mut(&key(9)).unwrap().failures = 1;
+        fetcher.begin(&mut tasks, key(MAX_PENDING + 1), 1);
+        let pending = fetcher.pending.lock();
+        assert!(pending.contains_key(&proven));
+        assert!(!pending.contains_key(&key(9)));
+    }
+
+    /// A number sync invents for a router does not displace the genuine one
+    /// being fetched, nor keep it out once it has failed itself.
+    #[tokio::test(start_paused = true)]
+    async fn an_invented_number_does_not_keep_out_the_genuine_one() {
+        let (_face, fetcher) = fetcher();
+        let mut tasks = JoinSet::new();
+        let seq_no = |k| fetcher.pending.lock().get(&key(k)).unwrap().seq_no;
+        fetcher.begin(&mut tasks, key(1), 5);
+        fetcher.begin(&mut tasks, key(2), u64::MAX);
+        for invented in 100..200 {
+            fetcher.begin(&mut tasks, key(1), invented);
+        }
+        fetcher.begin(&mut tasks, key(2), 5);
+        assert_eq!(seq_no(1), 5, "the genuine fetch goes on");
+        assert_eq!(tasks.len(), 2, "one fetch for each router's LSA");
+
+        // An Interest goes unanswered for its lifetime (and a margin).
+        tokio::time::sleep(2 * LSA_INTEREST_LIFETIME).await;
+        assert_eq!(seq_no(2), 5, "the invented one had its turn");
+        fetcher.begin(&mut tasks, key(1), 5);
+        tokio::time::sleep(2 * LSA_INTEREST_LIFETIME).await;
+        assert_eq!(seq_no(1), 5, "and announced again, it has another");
+    }
+
+    /// A refused answer is asked for again at once, and forgeries however
+    /// fast do not make this router flood the neighbour.
+    #[tokio::test(start_paused = true)]
+    async fn refusals_are_answered_promptly_but_not_endlessly() {
+        use ndn_transport::Transport as _;
+        let (face, fetcher) = fetcher();
+        let mut tasks = JoinSet::new();
+        fetcher.begin(&mut tasks, key(1), 5);
+        let started = tokio::time::Instant::now();
+        let mut asked = Vec::new();
+        while asked.len() < 9 {
+            let lp = ndn_packet::lp::LpPacket::decode(face.recv_bytes().await.unwrap()).unwrap();
+            let interest = ndn_packet::Interest::decode(lp.fragment.unwrap()).unwrap();
+            asked.push(started.elapsed().as_secs());
+            let name = (*interest.name).clone().append("forged");
+            let forged = ndn_packet::encode::DataBuilder::new(name, b"").sign_digest_sha256();
+            face.send_bytes(forged).await.unwrap();
+        }
+        assert_eq!(asked, [0, 0, 0, 0, 4, 4, 4, 4, 8]);
     }
 }

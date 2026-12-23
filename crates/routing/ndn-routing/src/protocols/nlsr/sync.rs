@@ -8,11 +8,14 @@
 //! ```
 //!
 //! `NlsrSync` subscribes to LSDB events and:
-//! - on own-LSA install/update, publishes user prefix + seq_no to PSync;
+//! - on every LSA install/update, publishes user prefix + seq_no to PSync;
 //! - on a PSync `SyncUpdate`, has the LSA it names fetched
-//!   (`super::fetch`). Sync state itself is not authenticated, by the
+//!   (`super::fetch`). Sync Data itself is not authenticated, by the
 //!   reference either (`PSync/full-producer.cpp` accepts any signer), so it
-//!   carries no LSA.
+//!   carries no LSA, and what it names enters this router's sync state only
+//!   with the LSA, once that verified and was installed
+//!   (`PSyncConfig::confirm_learned`). The reference takes any number in at
+//!   once, and an invented one then hides the router's genuine LSAs.
 //!
 //! C++ ref: `NLSR/src/communication/sync-{logic-handler,protocol-adapter}.{hpp,cpp}`.
 
@@ -23,9 +26,9 @@ use ndn_packet::Name;
 use ndn_sync::SyncHandle;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::debug;
 
-use crate::protocols::nlsr::lsa::LsaType;
+use crate::protocols::nlsr::lsa::{Lsa, LsaType};
 use crate::protocols::nlsr::lsdb::{Lsdb, LsdbUpdate};
 
 /// Drives LSDB synchronization: reconciles LSA sequence numbers with peers and
@@ -69,16 +72,57 @@ impl NlsrSync {
     }
 
     /// `<lsa_prefix>/<router_suffix>/<LSA_TYPE>` where `router_suffix`
-    /// is `own_router` with leading network components stripped — C++
+    /// is `router` with leading network components stripped — C++
     /// NLSR stores only `siteName + routerName` in the IBLT
     /// (`makeLsaUserPrefix`, NLSR/src/communication/sync-logic-handler.hpp:47).
-    pub fn user_prefix_for(&self, lsa_type: LsaType) -> Name {
+    pub fn user_prefix_for(&self, router: &Name, lsa_type: LsaType) -> Name {
         let network_len = self.network.components().len();
         let mut name = self.lsa_prefix.clone();
-        for comp in self.own_router.components().iter().skip(network_len) {
+        for comp in router.components().iter().skip(network_len) {
             name = name.append_component(comp.clone());
         }
         name.append(lsa_type.component())
+    }
+
+    /// Put `lsa` in the sync state: this router originated or verified it.
+    /// The number is a GenericNameComponent (0x08) with minimal NNI encoding
+    /// (C++ `appendNumber()`, NLSR/src/communication/sync-logic-handler.cpp:49);
+    /// `append_sequence_num()` (0x3A) would hash differently and break
+    /// reconciliation.
+    async fn publish(&self, sync: &SyncHandle, lsa: &Lsa) {
+        let seq = ndn_packet::NameComponent::generic(encode_nni_minimal(lsa.seq_no()));
+        let name = self
+            .user_prefix_for(lsa.origin_router(), lsa.lsa_type())
+            .append_component(seq);
+        let _ = sync.publish(name).await;
+    }
+
+    /// Act on `router`'s LSA number `seq_no` being announced.
+    async fn on_announced(&self, sync: &SyncHandle, router: Name, lsa_type: LsaType, seq_no: u64) {
+        // Hyperbolic routing is not implemented; with it off the reference
+        // ignores these too (`Lsdb::processUpdateFromSync`).
+        if lsa_type == LsaType::Coordinate {
+            return;
+        }
+        // A router does not fetch its own LSAs.
+        if router == self.own_router {
+            if !self.lsdb.continue_own_seq(lsa_type, seq_no) {
+                debug!(
+                    target: t::ROUTING_NLSR,
+                    ?lsa_type, seq_no,
+                    "NlsrSync: a peer announces an LSA of this router numbered beyond any it can \
+                     have made; ignored"
+                );
+            }
+            return;
+        }
+        match self.lsdb.lookup(&router, lsa_type) {
+            // Held already, and its event missed.
+            Some(held) if held.seq_no() >= seq_no => self.publish(sync, &held).await,
+            _ => {
+                let _ = self.lsa_fetch_tx.send((router, lsa_type, seq_no)).await;
+            }
+        }
     }
 
     /// Parses `<lsa_prefix>/<router_components…>/<LSA_TYPE>/<seq_no>`.
@@ -123,8 +167,8 @@ impl NlsrSync {
         Some((origin_router, lsa_type, seq_no))
     }
 
-    /// Background task: own-LSA installs/updates publish user-prefix + seq_no
-    /// to PSync; what PSync announces is queued for fetching; any AdjLSA /
+    /// Background task: LSA installs/updates publish user-prefix + seq_no to
+    /// PSync; what PSync announces is queued for fetching; any AdjLSA /
     /// NameLSA change fires `route_notify`.
     pub async fn run(self: Arc<Self>, mut sync_handle: SyncHandle, cancel: CancellationToken) {
         let mut events = self.lsdb.event_stream();
@@ -140,13 +184,7 @@ impl NlsrSync {
             .chain(snap.name.iter())
             .chain(snap.coordinate.iter())
         {
-            if lsa.origin_router() == &self.own_router {
-                let seq_bytes = encode_nni_minimal(lsa.seq_no());
-                let user_prefix = self
-                    .user_prefix_for(lsa.lsa_type())
-                    .append_component(ndn_packet::NameComponent::generic(seq_bytes));
-                let _ = sync_handle.publish(user_prefix).await;
-            }
+            self.publish(&sync_handle, lsa).await;
         }
 
         loop {
@@ -154,20 +192,8 @@ impl NlsrSync {
                 _ = cancel.cancelled() => break,
 
                 Ok(event) = events.recv() => {
-                    if event.lsa.origin_router() == &self.own_router
-                        && matches!(event.update, LsdbUpdate::Installed | LsdbUpdate::Updated)
-                    {
-                        // Seq must be a GenericNameComponent (0x08)
-                        // with minimal NNI encoding (matches C++
-                        // NLSR `appendNumber()`,
-                        // NLSR/src/communication/sync-logic-handler.cpp:49).
-                        // `append_sequence_num()` (0x3A) would produce
-                        // a different IBLT hash and break reconciliation.
-                        let seq_bytes = encode_nni_minimal(event.lsa.seq_no());
-                        let user_prefix = self
-                            .user_prefix_for(event.lsa.lsa_type())
-                            .append_component(ndn_packet::NameComponent::generic(seq_bytes));
-                        let _ = sync_handle.publish(user_prefix).await;
+                    if matches!(event.update, LsdbUpdate::Installed | LsdbUpdate::Updated) {
+                        self.publish(&sync_handle, &event.lsa).await;
                     }
 
                     if matches!(event.lsa.lsa_type(), LsaType::Adjacency | LsaType::Name) {
@@ -180,20 +206,14 @@ impl NlsrSync {
                     // verified, by name (NLSR/src/lsdb.cpp:137).
                     match self.parse_update_name(&update.name) {
                         None => {
-                            warn!(
+                            debug!(
                                 target: t::ROUTING_NLSR,
                                 name = %update.name,
                                 "NlsrSync: malformed sync update name, skipping"
                             );
                         }
-                        // A router does not fetch its own LSAs.
-                        Some((origin_router, lsa_type, seq_no))
-                            if origin_router == self.own_router =>
-                        {
-                            self.lsdb.continue_own_seq(lsa_type, seq_no);
-                        }
-                        Some(announced) => {
-                            let _ = self.lsa_fetch_tx.send(announced).await;
+                        Some((router, lsa_type, seq_no)) => {
+                            self.on_announced(&sync_handle, router, lsa_type, seq_no).await;
                         }
                     }
                 }
@@ -271,7 +291,7 @@ mod tests {
         let own = name("/ndn/site/routerA");
         let lsdb = Arc::clone(&sync.lsdb);
         lsdb.build_own_name_lsa(&[name("/of/a")], 300_000);
-        let mine = sync.user_prefix_for(LsaType::Name);
+        let mine = sync.user_prefix_for(&own, LsaType::Name);
         let (update_tx, update_rx) = mpsc::channel(1);
         let (publish_tx, mut published) = mpsc::channel(8);
         let cancel = CancellationToken::new();
@@ -302,18 +322,35 @@ mod tests {
         cancel.cancel();
     }
 
+    /// Anybody can put a number into sync. One no router reaches is not gone
+    /// on from: after the last there is none for a newer LSA.
+    #[test]
+    fn a_number_no_router_reaches_is_not_gone_on_from() {
+        let lsdb = Lsdb::new(name("/ndn/site/routerA"));
+        lsdb.build_own_name_lsa(&[name("/of/a")], 300_000);
+        lsdb.continue_own_seq(LsaType::Name, u64::MAX);
+        let newer = lsdb.build_own_name_lsa(&[name("/of/a"), name("/of/b")], 300_000);
+        assert_eq!(newer, InstallResult::Newer);
+        lsdb.continue_own_seq(LsaType::Name, u64::MAX - 1);
+        let newer = lsdb.build_own_name_lsa(&[name("/of/b")], 300_000);
+        assert_eq!(newer, InstallResult::Newer);
+        lsdb.continue_own_seq(LsaType::Name, u64::MAX);
+        let newer = lsdb.build_own_name_lsa(&[], 300_000);
+        assert_eq!(newer, InstallResult::Newer);
+    }
+
     #[test]
     fn user_prefix_for_name_lsa() {
         // network=/ndn (1 component) — router suffix = /site/routerA (skip /ndn)
         let sync = make_sync("/ndn/site/routerA", "/ndn");
-        let prefix = sync.user_prefix_for(LsaType::Name);
+        let prefix = sync.user_prefix_for(&name("/ndn/site/routerA"), LsaType::Name);
         assert_eq!(prefix.to_string(), "/ndn/nlsr/LSA/site/routerA/NAME");
     }
 
     #[test]
     fn user_prefix_for_adjacency_lsa() {
         let sync = make_sync("/ndn/site/routerA", "/ndn");
-        let prefix = sync.user_prefix_for(LsaType::Adjacency);
+        let prefix = sync.user_prefix_for(&name("/ndn/site/routerA"), LsaType::Adjacency);
         assert_eq!(prefix.to_string(), "/ndn/nlsr/LSA/site/routerA/ADJACENCY");
     }
 

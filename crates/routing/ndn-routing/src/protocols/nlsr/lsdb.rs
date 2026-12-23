@@ -117,6 +117,10 @@ struct LsaEntry {
 /// Refresh when 20% of lifetime remains (= 80% elapsed).
 const REFRESH_THRESHOLD_REMAINING: f64 = 0.20;
 
+/// How many LSAs a router may have originated in an earlier run: one a second
+/// for 136 years.
+const OWN_SEQ_REACH: u64 = 1 << 32;
+
 /// The number after the last one `own` holds for `lsa_type`, now its last.
 fn next_seq(own: &mut HashMap<LsaType, u64>, lsa_type: LsaType) -> u64 {
     let last = own.entry(lsa_type).or_default();
@@ -381,11 +385,18 @@ impl Lsdb {
     /// numbered below `seen` are old to everybody. Go on from there,
     /// re-originating the one held. C++: the own-router branch of
     /// `Lsdb::processUpdateFromSync` (`NLSR/src/lsdb.cpp`).
-    pub fn continue_own_seq(&self, lsa_type: LsaType, seen: u64) {
+    ///
+    /// Sync is anybody's to write, so a number more than [`OWN_SEQ_REACH`]
+    /// ahead is not gone on from: after `u64::MAX` there is none for a newer
+    /// LSA. Whether it was `seen` or passed already, or gone on from.
+    pub fn continue_own_seq(&self, lsa_type: LsaType, seen: u64) -> bool {
         let mut own = self.own_seqs();
         let last = own.entry(lsa_type).or_default();
         if seen <= *last {
-            return;
+            return true;
+        }
+        if seen - *last > OWN_SEQ_REACH {
+            return false;
         }
         *last = seen;
         let key = LsaKey {
@@ -394,13 +405,14 @@ impl Lsdb {
         };
         let Some((mut lsa, lifetime)) = self.store.get(&key).map(|e| (e.lsa.clone(), e.lifetime))
         else {
-            return;
+            return true;
         };
         lsa.renew(
             next_seq(&mut own, lsa_type),
             now_ms() + lifetime.as_millis() as u64,
         );
         self.install(lsa);
+        true
     }
 
     /// The last sequence number of each own LSA, held while one is built and
