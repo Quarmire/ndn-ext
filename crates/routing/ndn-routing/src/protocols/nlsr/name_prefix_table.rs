@@ -121,7 +121,15 @@ impl NamePrefixTable {
             .collect()
     }
 
+    /// Track `prefix` as reached through `dest_router`. The one place an LSA's
+    /// names become routes: one under `/localhost` or `/localhop` is not taken
+    /// in, since a route for it would take this host's own commands from its
+    /// management.
     fn add_prefix(&mut self, prefix: Name, dest_router: Name) {
+        if prefix.is_host_scoped() {
+            tracing::warn!(%prefix, router = %dest_router, "NLSR: a router advertises a name of this host's own scope (/localhost, /localhop); not routed");
+            return;
+        }
         self.entries
             .entry(prefix)
             .or_insert_with(|| NptEntry {
@@ -234,6 +242,20 @@ mod tests {
         // After install, the prefix is tracked but nexthops are empty until routing runs.
         let hops = npt.nexthops_for_prefix(&name("/prefix/a"));
         assert!(hops.is_empty(), "no nexthops before routing table update");
+    }
+
+    /// A router advertises whatever prefixes it likes; one of each host's own
+    /// scope would take the host's commands from its management.
+    #[test]
+    fn a_prefix_under_localhost_is_not_taken_in() {
+        let mut npt = NamePrefixTable::new();
+        let own = name("/self");
+        let prefixes = ["/localhost/nfd/rib", "/localhop/nfd", "/prefix/a"];
+        npt.update_from_lsdb(&install_event("/routerA", &prefixes), &own);
+        npt.update_from_lsdb(&install_event("/localhost/nfd/fib", &[]), &own);
+        let mut held: Vec<Name> = npt.snapshot().into_iter().map(|(p, _)| p).collect();
+        held.sort();
+        assert_eq!(held, [name("/prefix/a"), name("/routerA")]);
     }
 
     #[test]

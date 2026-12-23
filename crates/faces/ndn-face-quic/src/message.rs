@@ -163,7 +163,9 @@ impl Default for LinkHello {
 /// one to [`FOLLOW_SPACE_MAX`] generic components, and at most
 /// [`FOLLOW_DEPTH_MAX`] components in all. A namespace and the owner's whole
 /// group (`<owner>/32=sync`, the prefix of every space of the owner) are
-/// not one: a claim names the spaces it follows, never more.
+/// not one: a claim names the spaces it follows, never more. Nor is a name
+/// under `/localhost` or `/localhop`: a followed group is routed to the peer
+/// that claims it, and those names are each host's own.
 ///
 /// `Err` says what the name lacks.
 pub fn check_followed_group(name: &Name) -> Result<(), String> {
@@ -180,6 +182,11 @@ pub fn check_followed_group(name: &Name) -> Result<(), String> {
     };
     if at == 0 {
         return Err(format!("{name} has no owner namespace before 32=sync"));
+    }
+    if name.is_host_scoped() {
+        return Err(format!(
+            "{name} is under /localhost or /localhop, each host's own: no peer follows it"
+        ));
     }
     if comps[..at]
         .iter()
@@ -969,6 +976,9 @@ mod tests {
         assert!(!ok("/a/32=sync/32=sync"));
         assert!(!ok("/a/32=sync/x/32=sync/y"));
         assert!(!ok("/a/32=sync/x/v=3"));
+        // No group of each host's own scope.
+        assert!(!ok("/localhop/a/32=sync/x"));
+        assert!(!ok("/localhost/a/32=sync/x"));
         // The deepest group is FOLLOW_DEPTH_MAX components; one more is malformed.
         let deepest = |owner: usize| format!("{}/32=sync/w/x/y/z", "/o".repeat(owner));
         assert!(ok(&deepest(FOLLOW_DEPTH_MAX - 5)));

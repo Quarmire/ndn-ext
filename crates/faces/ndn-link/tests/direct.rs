@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use ndn_engine::{EngineBuilder, EngineConfig, ShutdownHandle};
+use ndn_engine::fib::FibEntry;
+use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
 use ndn_face_local::{InProcFace, InProcHandle};
 use ndn_face_quic::{KeyFingerprint, LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
 use ndn_link::{
@@ -36,16 +37,12 @@ fn n(s: &str) -> Name {
 struct Home {
     root: SecurityManager,
     root_key: Name,
+    anchor: Certificate,
     context: Arc<SignedTrustContext>,
 }
 
 impl Home {
     fn new() -> Self {
-        Self::advertising(Vec::new())
-    }
-
-    /// The namespace, its context advertising `relays`.
-    fn advertising(relays: Vec<AdvertisedRelay>) -> Self {
         let root = SecurityManager::new();
         let root_key = n(&format!("{NS}/KEY/root"));
         root.generate_ed25519(root_key.clone()).unwrap();
@@ -53,15 +50,23 @@ impl Home {
         let anchor = root
             .issue_self_signed(&root_key, signer.public_key().unwrap(), u64::MAX)
             .unwrap();
-        let context = SignedTrustContext::hierarchical(n(NS))
-            .with_version(1)
-            .with_relays(relays);
-        context.add_anchor(anchor);
+        let context = SignedTrustContext::hierarchical(n(NS)).with_version(1);
+        context.add_anchor(anchor.clone());
         Self {
             root,
             root_key,
+            anchor,
             context: Arc::new(context),
         }
+    }
+
+    /// The devices made from now on hold a context that advertises `relays`.
+    fn advertise(&mut self, relays: Vec<AdvertisedRelay>) {
+        let context = SignedTrustContext::hierarchical(n(NS))
+            .with_version(1)
+            .with_relays(relays);
+        context.add_anchor(self.anchor.clone());
+        self.context = Arc::new(context);
     }
 
     async fn certify(&self, key_name: &Name, public_key: Bytes) -> Certificate {
@@ -104,6 +109,7 @@ struct Device {
     links: Arc<Links>,
     key: KeyFingerprint,
     addr: SocketAddr,
+    engine: ForwarderEngine,
     /// Where its forwarder sends what is asked under `/localhost/nfd`: a
     /// stand-in for its management.
     management: InProcHandle,
@@ -170,7 +176,7 @@ async fn device_showing(
                     .into_iter()
                     .collect(),
             }),
-            faces: Arc::new(EngineFaces(engine)),
+            faces: Arc::new(EngineFaces(engine.clone())),
             paths: Arc::new(ConfiguredEndpoints),
             // Devices on one machine: loopback host candidates.
             candidates: vec![Arc::new(HostCandidates {
@@ -190,6 +196,7 @@ async fn device_showing(
         links,
         key: fingerprint,
         addr,
+        engine,
         management,
         cancel,
         _shutdown: shutdown,
@@ -223,32 +230,89 @@ async fn member(home: &Home, name: &str, seed: u8, relay: &Device) -> Device {
     .await
 }
 
-/// A device's name may be another's word: a relay a namespace's trust context
-/// advertises by its key is held under whatever name the context gives it, and
-/// is admitted by that key showing no certificate. A punch is an Interest this
-/// host sends to that name; one under `/localhost` would command this host's
-/// own management. After a network change it is refused, in words, and never
-/// sent.
+/// The link key fingerprint of the device made with `seed`.
+fn key_of(seed: u8) -> KeyFingerprint {
+    let signer = Ed25519Signer::from_seed(&[seed; 32], n("/any/KEY/k"));
+    LinkKey::from_signer(Arc::new(signer))
+        .unwrap()
+        .fingerprint()
+}
+
+/// A relay a namespace's trust context advertises by its key may carry any
+/// name, and is admitted by that key showing no certificate, its name routed
+/// toward it. One under `/localhost/nfd` would take this host's commands from
+/// its management. That entry alone is not taken: no peer, no route; the relay
+/// advertised beside it is used.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_advertised_under_localhost_gets_no_peer_and_no_route() {
+    let mut home = Home::new();
+    let good = device(&home, "/node/relay", 1, true, Vec::new()).await;
+    let admits_a = PeerSpec {
+        label: "a".into(),
+        key: Some(key_of(2)),
+        ..Default::default()
+    };
+    let bad = device_showing(&home, "/node/bad", 9, true, vec![admits_a], false).await;
+    let advertised = |device: &str, relay: &Device, preference| AdvertisedRelay {
+        device: n(device),
+        key: Some(relay.key.0),
+        endpoints: vec![relay.addr.to_string()],
+        preference,
+    };
+    home.advertise(vec![
+        advertised("/localhost/nfd/rib", &bad, 0),
+        advertised(&format!("{NS}/node/relay"), &good, 1),
+    ]);
+    let a = device(&home, "/member/a", 2, false, Vec::new()).await;
+    let command = n("/localhost/nfd/rib/register");
+    let alone = |e: &FibEntry| e.nexthops.len() == 1;
+    let own = a.engine.fib().get(&n("/localhost/nfd")).expect("routed");
+    assert!(alone(&own));
+    let link_to = |to: KeyFingerprint| {
+        let report = a.links.report();
+        report.links.into_iter().find(|l| l.key == Some(to))
+    };
+    let linked = |to| link_to(to).is_some_and(|l| !l.paths.is_empty());
+    within(
+        "the relays taken in linked",
+        Duration::from_secs(20),
+        || linked(bad.key) || (linked(good.key) && link_to(bad.key).is_none()),
+    )
+    .await;
+    let now = a.engine.fib().lpm(&command).expect("routed");
+    assert!(
+        alone(&now) && now.nexthops[0].face_id == own.nexthops[0].face_id,
+        "{command} goes to {now:?}, not to management at {own:?}"
+    );
+    assert!(link_to(bad.key).is_none(), "the relay is no peer");
+}
+
+/// A device's name may be another's word, and a device admitted by its key need
+/// show no certificate. A punch is an Interest this host sends to that name;
+/// one under `/localhost` would command this host's own management. After a
+/// network change it is never sent.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_named_under_localhost_is_never_punched() {
-    let stranger = Ed25519Signer::from_seed(&[9; 32], n(&format!("{NS}/member/s/KEY/k9")));
-    let stranger = LinkKey::from_signer(Arc::new(stranger))
-        .unwrap()
-        .fingerprint();
-    let home = Home::advertising(vec![AdvertisedRelay {
-        device: n("/localhost/nfd/status/shutdown"),
-        key: Some(stranger.0),
-        // Nothing answers there: the stranger's only path is the punched one.
-        endpoints: vec!["127.0.0.1:9".into()],
-        preference: 0,
-    }]);
-    let admits_stranger = PeerSpec {
+    let stranger = key_of(9);
+    let home = Home::new();
+    let by_key = PeerSpec {
         label: "stranger".into(),
         key: Some(stranger),
         ..Default::default()
     };
-    let relay = device(&home, "/node/relay", 1, true, vec![admits_stranger]).await;
-    let a = member(&home, "a", 2, &relay).await;
+    let misnamed = PeerSpec {
+        device: Some(n("/localhost/nfd/status/shutdown")),
+        ..by_key.clone()
+    };
+    let relay = device(&home, "/node/relay", 1, true, vec![by_key]).await;
+    let a = device(
+        &home,
+        "/member/a",
+        2,
+        false,
+        vec![to_relay(&relay), misnamed],
+    )
+    .await;
     let to_a = PeerSpec {
         label: "a".into(),
         device: Some(n(&format!("{NS}/member/a"))),

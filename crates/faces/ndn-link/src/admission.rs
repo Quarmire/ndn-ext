@@ -18,7 +18,9 @@ use ndn_face_quic::{
 };
 use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::{Data, Name};
+use ndn_security::cert_cache::resolves_to;
 use ndn_security::cert_name::key_name_of;
+use ndn_security::safe_data::TrustPath;
 use ndn_security::self_certifying::{key_digest, self_certifying_digest};
 use ndn_security::{
     CertCache, Certificate, Keyring, SignedTrustContext, ValidationResult, Validator,
@@ -988,8 +990,11 @@ impl Judge<'_> {
             cache.insert(cert.clone());
         }
         let validator = Validator::with_keyring(Arc::new(keyring), cache, None, MAX_CHAIN);
-        match validator.validate_chain_cached(leaf_data).await.0 {
-            ValidationResult::Valid(safe) if safe.is_authenticated() => {}
+        let verified = match validator.validate_chain_cached(leaf_data).await.0 {
+            ValidationResult::Valid(safe) if safe.is_authenticated() => match safe.trust_path() {
+                TrustPath::CertChain(signers) => signers.clone(),
+                _ => Vec::new(),
+            },
             ValidationResult::Valid(_) => {
                 return unusable(certificate_unauthenticated(&leaf.name, &ns));
             }
@@ -1020,9 +1025,17 @@ impl Judge<'_> {
                     .with("root", &root.name),
                 );
             }
-        }
+        };
+        // Only the issuers the chain was verified through: a hello may carry any
+        // certificate beside them, under any name, and the issuers' names are
+        // routed to the peer (`routes::issuer_routes`).
+        let issuers: Vec<Certificate> = chain
+            .iter()
+            .filter(|c| verified.iter().any(|signer| resolves_to(signer, &c.name)))
+            .cloned()
+            .collect();
         let mut certificates = vec![(*leaf.name).clone()];
-        certificates.extend(chain.iter().map(|c| (*c.name).clone()));
+        certificates.extend(issuers.iter().map(|c| (*c.name).clone()));
         let device_name = ns
             .clone()
             .append(device.role.as_str())
@@ -1034,7 +1047,7 @@ impl Judge<'_> {
             role: device.role,
             certificates,
             served: Some(KeyFingerprint::of_ndn_key(&root.public_key)),
-            lapses: first_lapse(leaf, chain),
+            lapses: first_lapse(leaf, &issuers),
         })
     }
 
@@ -3564,6 +3577,45 @@ mod tests {
             refusal.detail.text.contains("it expired"),
             "{}",
             refusal.detail.text
+        );
+    }
+
+    /// A served device's hello may carry any certificate beside its chain, under any
+    /// name. Only the issuers its chain was verified through are routed toward it: a
+    /// name slipped in between them, one of this host's management here, is not.
+    #[tokio::test]
+    async fn a_served_device_is_routed_only_the_issuers_its_chain_was_verified_through() {
+        let (a, b) = (namespace("/a", 10).await, namespace("/b", 20).await);
+        let open = relay(
+            &a,
+            &[],
+            ServePolicy::Open {
+                quotas: Quotas::default(),
+            },
+        )
+        .await;
+        let (bob, mut chain) = b.device("member", "phone", 22).await;
+        for slipped in ["/localhost/nfd/rib", "/a/CA/KEY/ca"] {
+            chain.push(certificate(&n(slipped), [7; 32], &b.ca, "NA").await);
+        }
+        chain.push(b.root.clone());
+        let admitted = open
+            .judge()
+            .decide(&bob, &hello(chain), &CH, None)
+            .await
+            .unwrap();
+        assert!(admitted.identity().unwrap().served.is_some());
+        let routed: Vec<Name> =
+            crate::routes::routes_for(&Peers::new(Vec::new()), &admitted, false, None)
+                .into_iter()
+                .map(|r| r.prefix)
+                .collect();
+        for issuer in ["/b/CA/KEY/ca", "/b/KEY/root"] {
+            assert!(routed.contains(&n(issuer)), "{issuer} in {routed:?}");
+        }
+        assert!(
+            routed.iter().all(|p| p.has_prefix(&n("/b"))),
+            "routed a name its chain was not verified through: {routed:?}"
         );
     }
 

@@ -418,7 +418,7 @@ impl Links {
     /// is dropped with a warning that says why).
     ///
     /// A route is a path, not a right: the inviter's own filter decides what
-    /// crosses it. [`LinkHints::serve`](crate::LinkHints::serve) calls this
+    /// crosses it. `LinkHints::serve` (feature `introductions`) calls this
     /// from the device's joined folders and again at every change of them; a
     /// host whose link key is not its device key calls it itself, with the
     /// link key of each folder's inviter. The forwarder is told while the link

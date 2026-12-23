@@ -715,7 +715,7 @@ impl Links {
     /// handshake proved and the peer the dial added ([`FirstContact`]). The
     /// link is kept as [`dial_by_key`](Self::dial_by_key) keeps its own: not
     /// persistent, judged again once when this device comes to hold
-    /// `device`'s namespace ([`relink_identified`](Self::relink_identified)),
+    /// `device`'s namespace (the link is then made again, identified),
     /// and taken down by [`undial_by_key`](Self::undial_by_key) with the key
     /// returned while it is unidentified, or by
     /// [`remove_peer`](Self::remove_peer) with the peer returned whatever it

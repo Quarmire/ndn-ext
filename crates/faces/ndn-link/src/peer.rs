@@ -120,8 +120,8 @@ pub struct PeerSpec {
     /// Ask the peer (a relay) to hold Interests for this device while it is
     /// asleep, and deliver them when it links again.
     pub hold: bool,
-    /// This entry was made from the link memory ([`Links::remember`]
-    /// (crate::Links::remember)): its `key` pins the dial (the handshake
+    /// This entry was made from the link memory
+    /// ([`Links::remember`](crate::Links::remember)): its `key` pins the dial (the handshake
     /// accepts only the holder of the key) and admits no one. A remembered
     /// peer is admitted only as an identified device, by a certificate that
     /// validates in a namespace this device holds and proves the `device`;

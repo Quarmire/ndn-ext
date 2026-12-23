@@ -113,7 +113,7 @@ impl LinkHints {
     /// The joiner's half for a short code's first contact: dial `inviter` at
     /// the one address `addr` with **no key to expect**, within `within`
     /// ([`Links::dial_first`]). `Ok(key)` is the 32 octets of the key the
-    /// handshake proved; the link routes only [`first_contact_routes`] —
+    /// handshake proved; the link routes only
     /// `inviter`'s introduction prefixes (the offers' and asks' and the hint
     /// record's names: [`introduction_prefixes`]) and `inviter`'s own
     /// certificates — until the device behind it shows a certificate of

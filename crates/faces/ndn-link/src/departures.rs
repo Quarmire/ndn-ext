@@ -76,8 +76,8 @@ pub struct DepartureOptions {
     pub marks_max: usize,
     /// The person's half: how long the link layer waits before it asks its
     /// sink again for a departure the sink was not ready for. Default 15 s (so
-    /// the six asks of [`TAKE_TRIES`] outlast the data layer's bound of a
-    /// minute).
+    /// six asks the link layer makes of one departure outlast the data layer's
+    /// bound of a minute).
     pub retry: Duration,
 }
 
@@ -135,7 +135,7 @@ pub type DepartureTaking<'a> = Pin<Box<dyn Future<Output = Result<(), NotTaken>>
 
 /// The person's half: what to do with the members record the inviter named.
 /// For an `ndn-invite` device it fetches and takes the record
-/// (`Surface::take_departure`); [`LinkHints::serve`](crate::LinkHints::serve)
+/// (`Surface::take_departure`); `LinkHints::serve` (feature `introductions`)
 /// registers the invitations'.
 pub trait DepartureSink: Send + Sync {
     /// The peer `from` told this device that the members record named
@@ -518,7 +518,7 @@ impl Links {
     /// admits a returning device). Replaces the mark of the same key and
     /// folder; at most [`DepartureOptions::marks_max`] are kept, the oldest
     /// forgotten. A host with `ndn-invite` invitations calls it by
-    /// [`LinkHints::serve`](crate::LinkHints::serve).
+    /// `LinkHints::serve` (feature `introductions`).
     pub fn depart(&self, d: Departure) {
         self.departures.put(d, SystemTime::now());
     }

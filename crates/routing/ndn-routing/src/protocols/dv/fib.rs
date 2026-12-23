@@ -83,6 +83,12 @@ pub fn compute_fib_updates(
         merge_into(&mut out, psync_route, &next_hops_to_router, 0);
 
         for (prefix, announce_cost) in prefix_table.prefixes_for_router(&entry.destination) {
+            // A router announces what it likes; a route for a name of this
+            // host's own scope would take its commands from its management.
+            if prefix.is_host_scoped() {
+                tracing::debug!(%prefix, router = %entry.destination, "DV: a router announces a name under /localhost or /localhop, this host's own; not routed");
+                continue;
+            }
             merge_into(&mut out, prefix, &next_hops_to_router, announce_cost);
         }
     }
@@ -234,6 +240,30 @@ mod tests {
         assert_eq!(shop.next_hops[0].face, FaceId(7));
         // Composed cost: announce_cost (5) + rib_cost_via_neighbor (3) = 8.
         assert_eq!(shop.next_hops[0].cost, 8);
+    }
+
+    /// A router announces whatever prefixes it likes; one of each host's own
+    /// scope would take the host's commands from its management.
+    #[test]
+    fn a_prefix_under_localhost_gets_no_fib_entry() {
+        let (rib, pt, map, network) = fixture();
+        let add = |prefix| crate::protocols::dv::tlv::PrefixOpAdd {
+            name: name(prefix),
+            cost: 5,
+        };
+        pt.apply_op_list(&crate::protocols::dv::tlv::PrefixOpList {
+            exit_router: name("/r1"),
+            reset: false,
+            adds: vec![
+                add("/localhost/nfd/rib"),
+                add("/localhop/nfd"),
+                add("/shop"),
+            ],
+            removes: vec![],
+        });
+        let out = compute_fib_updates(&rib, &pt, &network, lookup(&map));
+        assert!(out.iter().any(|u| u.prefix == name("/shop")));
+        assert!(out.iter().all(|u| !u.prefix.is_host_scoped()), "{out:?}");
     }
 
     #[test]

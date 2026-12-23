@@ -44,8 +44,8 @@ pub struct LinkReport {
     /// The grants in force now ([`Links::grants`](crate::Links::grants)),
     /// linked or not.
     pub grants: Vec<Grant>,
-    /// What the link memory holds and does ([`Links::remember`]
-    /// (crate::Links::remember)); `None` when it was not asked for.
+    /// What the link memory holds and does
+    /// ([`Links::remember`](crate::Links::remember)); `None` when it was not asked for.
     pub memory: Option<crate::memory::MemoryReport>,
     /// The fault layer, when this build has it: `Some` exactly when ndn-link was
     /// built with the cargo feature `fault-injection` (**tests only**), else `None`.
