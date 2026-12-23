@@ -121,6 +121,10 @@ const REFRESH_THRESHOLD_REMAINING: f64 = 0.20;
 /// for 136 years.
 const OWN_SEQ_REACH: u64 = 1 << 32;
 
+fn is_reached(last: u64, seen: u64) -> bool {
+    seen > last && seen - last <= OWN_SEQ_REACH
+}
+
 /// The number after the last one `own` holds for `lsa_type`, now its last.
 fn next_seq(own: &mut HashMap<LsaType, u64>, lsa_type: LsaType) -> u64 {
     let last = own.entry(lsa_type).or_default();
@@ -386,17 +390,12 @@ impl Lsdb {
     /// re-originating the one held. C++: the own-router branch of
     /// `Lsdb::processUpdateFromSync` (`NLSR/src/lsdb.cpp`).
     ///
-    /// Sync is anybody's to write, so a number more than `OWN_SEQ_REACH`
-    /// ahead is not gone on from: after `u64::MAX` there is none for a newer
-    /// LSA. Whether it was `seen` or passed already, or gone on from.
-    pub fn continue_own_seq(&self, lsa_type: LsaType, seen: u64) -> bool {
+    /// Only from one [`own_seq_reaches`](Self::own_seq_reaches).
+    pub fn continue_own_seq(&self, lsa_type: LsaType, seen: u64) {
         let mut own = self.own_seqs();
         let last = own.entry(lsa_type).or_default();
-        if seen <= *last {
-            return true;
-        }
-        if seen - *last > OWN_SEQ_REACH {
-            return false;
+        if !is_reached(*last, seen) {
+            return;
         }
         *last = seen;
         let key = LsaKey {
@@ -405,14 +404,21 @@ impl Lsdb {
         };
         let Some((mut lsa, lifetime)) = self.store.get(&key).map(|e| (e.lsa.clone(), e.lifetime))
         else {
-            return true;
+            return;
         };
         lsa.renew(
             next_seq(&mut own, lsa_type),
             now_ms() + lifetime.as_millis() as u64,
         );
         self.install(lsa);
-        true
+    }
+
+    /// Whether this router may have numbered an LSA of `lsa_type` `seen` in
+    /// an earlier run. Sync is anybody's to write, and after `u64::MAX` there
+    /// is no number for a newer LSA.
+    pub fn own_seq_reaches(&self, lsa_type: LsaType, seen: u64) -> bool {
+        let last = self.own_seqs().get(&lsa_type).copied().unwrap_or(0);
+        is_reached(last, seen)
     }
 
     /// The last sequence number of each own LSA, held while one is built and

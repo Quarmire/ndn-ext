@@ -19,7 +19,9 @@
 //!
 //! C++ ref: `NLSR/src/communication/sync-{logic-handler,protocol-adapter}.{hpp,cpp}`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ndn_engine::observability::targets as t;
 use ndn_packet::Name;
@@ -30,6 +32,10 @@ use tracing::debug;
 
 use crate::protocols::nlsr::lsa::{Lsa, LsaType};
 use crate::protocols::nlsr::lsdb::{Lsdb, LsdbUpdate};
+
+/// How often at most this router goes on from its own numbers seen in sync,
+/// originating new LSAs: anybody can put them there.
+const OWN_SEQ_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Drives LSDB synchronization: reconciles LSA sequence numbers with peers and
 /// requests the LSAs this router is missing.
@@ -97,8 +103,16 @@ impl NlsrSync {
         let _ = sync.publish(name).await;
     }
 
-    /// Act on `router`'s LSA number `seq_no` being announced.
-    async fn on_announced(&self, sync: &SyncHandle, router: Name, lsa_type: LsaType, seq_no: u64) {
+    /// Act on `router`'s LSA number `seq_no` being announced. The highest of
+    /// this router's own goes to `own_seen`.
+    async fn on_announced(
+        &self,
+        sync: &SyncHandle,
+        own_seen: &mut HashMap<LsaType, u64>,
+        router: Name,
+        lsa_type: LsaType,
+        seq_no: u64,
+    ) {
         // Hyperbolic routing is not implemented; with it off the reference
         // ignores these too (`Lsdb::processUpdateFromSync`).
         if lsa_type == LsaType::Coordinate {
@@ -106,13 +120,9 @@ impl NlsrSync {
         }
         // A router does not fetch its own LSAs.
         if router == self.own_router {
-            if !self.lsdb.continue_own_seq(lsa_type, seq_no) {
-                debug!(
-                    target: t::ROUTING_NLSR,
-                    ?lsa_type, seq_no,
-                    "NlsrSync: a peer announces an LSA of this router numbered beyond any it can \
-                     have made; ignored"
-                );
+            if self.lsdb.own_seq_reaches(lsa_type, seq_no) {
+                let highest = own_seen.entry(lsa_type).or_default();
+                *highest = seq_no.max(*highest);
             }
             return;
         }
@@ -187,9 +197,18 @@ impl NlsrSync {
             self.publish(&sync_handle, lsa).await;
         }
 
+        let mut own_seen = HashMap::new();
+        let mut go_on = tokio::time::interval(OWN_SEQ_INTERVAL);
+        go_on.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
+
+                _ = go_on.tick(), if !own_seen.is_empty() => {
+                    for (lsa_type, seen) in own_seen.drain() {
+                        self.lsdb.continue_own_seq(lsa_type, seen);
+                    }
+                }
 
                 Ok(event) = events.recv() => {
                     if matches!(event.update, LsdbUpdate::Installed | LsdbUpdate::Updated) {
@@ -213,7 +232,8 @@ impl NlsrSync {
                             );
                         }
                         Some((router, lsa_type, seq_no)) => {
-                            self.on_announced(&sync_handle, router, lsa_type, seq_no).await;
+                            self.on_announced(&sync_handle, &mut own_seen, router, lsa_type, seq_no)
+                                .await;
                         }
                     }
                 }
@@ -320,6 +340,39 @@ mod tests {
         assert_eq!(lsa.seq_no, 58);
         assert_eq!(lsa.prefixes[0].name, name("/of/a"));
         cancel.cancel();
+    }
+
+    /// Numbers of its own anybody can invent do not have a router originate
+    /// an LSA for each: it goes on from the highest, once an interval.
+    #[tokio::test(start_paused = true)]
+    async fn own_numbers_seen_are_gone_on_from_once_an_interval() {
+        let sync = make_sync("/ndn/site/routerA", "/ndn");
+        let own = name("/ndn/site/routerA");
+        let lsdb = Arc::clone(&sync.lsdb);
+        lsdb.build_own_name_lsa(&[name("/of/a")], 300_000);
+        let mine = sync.user_prefix_for(&own, LsaType::Name);
+        let (update_tx, update_rx) = mpsc::channel(256);
+        let (publish_tx, mut published) = mpsc::channel(256);
+        let cancel = CancellationToken::new();
+        let handle = SyncHandle::new(update_rx, publish_tx, cancel.clone());
+        tokio::spawn(Arc::new(sync).run(handle, cancel.clone()));
+        for seq in (100..300u64).chain([u64::MAX]) {
+            let seq_comp = ndn_packet::NameComponent::generic(encode_nni_minimal(seq));
+            let update = ndn_sync::SyncUpdate {
+                publisher: mine.to_string(),
+                name: mine.clone().append_component(seq_comp),
+                low_seq: seq,
+                high_seq: seq,
+                mapping: None,
+                serving_party: None,
+            };
+            update_tx.send(update).await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let originated = std::iter::from_fn(|| published.try_recv().ok()).count();
+        assert!(originated <= 3, "{originated} LSAs, the first included");
+        let held = lsdb.lookup(&own, LsaType::Name).unwrap();
+        assert_eq!(held.seq_no(), 300);
     }
 
     /// Anybody can put a number into sync. One no router reaches is not gone
