@@ -714,7 +714,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await
         .map_err(|_| "no Data within 500ms")?
         .ok_or("app face closed")?;
-    let data = Data::decode(wire)?;
+    let data = served_data(wire)?;
     let content = data.content().cloned().ok_or("span Data had no content")?;
     // OTLP Span protobuf: field 1 (trace_id) = tag 0x0A, len 16.
     let is_otlp = content.first() == Some(&0x0A) && content.get(1) == Some(&16);
@@ -731,6 +731,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The Data the forwarder handed the app: a span under `/localhost` comes in an
+/// LpPacket (which says that it is not to be cached), any other Data bare.
+fn served_data(wire: Bytes) -> Result<Data, Box<dyn std::error::Error>> {
+    use ndn_packet::lp::{LpPacket, is_lp_packet};
+    let wire = if is_lp_packet(&wire) {
+        LpPacket::decode(wire)?
+            .fragment
+            .ok_or("the forwarder answered with no Data (a Nack)")?
+    } else {
+        wire
+    };
+    Ok(Data::decode(wire)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,6 +759,17 @@ mod tests {
             SpanPublisher::new(obs_prefix(), SpanRetention::default()),
             ratio_sampler(1.0),
         )
+    }
+
+    /// A span under `/localhost` is answered in an LpPacket, and read out of it.
+    #[test]
+    fn a_served_span_is_read_bare_or_out_of_its_lp_packet() {
+        let span = ndn_packet::encode::DataBuilder::new(obs_prefix(), b"span").build();
+        let lp = ndn_packet::lp::encode_lp_packet(&span);
+        for wire in [span, lp] {
+            let data = served_data(wire).expect("the span");
+            assert_eq!(data.content().map(|c| c.as_ref()), Some(&b"span"[..]));
+        }
     }
 
     /// A minimal well-formed LP wire (LP_PACKET wrapping an LP_FRAGMENT) to run the

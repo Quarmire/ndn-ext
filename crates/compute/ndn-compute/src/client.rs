@@ -125,8 +125,10 @@ impl ComputeClient {
         A: ComputeArgs,
         O: ComputeValue,
     {
-        let invocation = append_args(prefix.into(), &args);
-        self.run_job::<O>(invocation, poll_interval, max_wait).await
+        let prefix = prefix.into();
+        let invocation = append_args(prefix.clone(), &args);
+        self.run_job::<O>(prefix, invocation, poll_interval, max_wait)
+            .await
     }
 
     /// Like [`Self::call_job`], but for an
@@ -143,12 +145,17 @@ impl ComputeClient {
         A: ComputeArgs,
         O: ComputeValue,
     {
-        let invocation = append_args(prefix.into(), &args).append_component(nonce_component());
-        self.run_job::<O>(invocation, poll_interval, max_wait).await
+        let prefix = prefix.into();
+        let invocation = append_args(prefix.clone(), &args).append_component(nonce_component());
+        self.run_job::<O>(prefix, invocation, poll_interval, max_wait)
+            .await
     }
 
+    /// Run `invocation` of the job served at `prefix`: its thunk is named
+    /// under the job, not under the invocation.
     async fn run_job<O>(
         &mut self,
+        prefix: Name,
         invocation: Name,
         poll_interval: Duration,
         max_wait: Duration,
@@ -158,7 +165,7 @@ impl ComputeClient {
     {
         let data = self
             .consumer
-            .fetch(invocation.clone())
+            .fetch(invocation)
             .await
             .map_err(ComputeClientError::App)?;
         let content = data.content().ok_or(ComputeClientError::NoContent)?;
@@ -168,7 +175,7 @@ impl ComputeClient {
             ))
         })?;
         let thunk_name = thunk.thunk_name;
-        ndn_app::check_followable(&invocation, &thunk_name).map_err(ComputeClientError::App)?;
+        ndn_app::check_followable(&prefix, &thunk_name).map_err(ComputeClientError::App)?;
 
         let deadline = Instant::now() + max_wait;
         let mut wait = thunk.eta.min(poll_interval);

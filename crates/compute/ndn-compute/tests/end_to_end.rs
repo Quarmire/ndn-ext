@@ -366,6 +366,29 @@ async fn a_thunk_pointing_under_localhost_is_not_followed() {
     shutdown.shutdown().await;
 }
 
+/// A job of this host's own, called under `/localhost`, is followed: its thunk
+/// lies under the job's name.
+#[tokio::test]
+async fn a_job_under_localhost_is_followed_to_its_own_thunk() {
+    let (engine, shutdown, mut consumers) = engine_with_consumers(1).await;
+    let service = ComputeService::attach(&engine);
+    let job = name!("/localhost/jobs/double");
+    service.job(
+        job.clone(),
+        Duration::from_millis(10),
+        |n: i64| async move { Ok::<i64, ComputeError>(n * 2) },
+    );
+    let mut client = ComputeClient::new(consumers.remove(0));
+    let out = client
+        .call_job::<i64, i64>(job, 21, Duration::from_millis(10), Duration::from_secs(3))
+        .await;
+    assert_eq!(out.expect("the job's result"), 42);
+    service.shutdown();
+    drop(client);
+    drop(engine);
+    shutdown.shutdown().await;
+}
+
 // Opaque jobs: each call runs separately (per-call nonce), so results may
 // differ even with identical arguments.
 #[tokio::test]

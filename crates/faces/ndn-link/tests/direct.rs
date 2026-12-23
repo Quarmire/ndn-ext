@@ -3,7 +3,8 @@
 //! another address (`Links::network_changed`) the direct path is made again
 //! at once from the new address, whichever of the two dialled it. A QUIC
 //! server cannot migrate (RFC 9000 §9): without the punch again, the device
-//! that accepted the path would lose it until the other's idle timeout.
+//! that accepted the path would lose it until the other's idle timeout. And no
+//! punch goes to a name under `/localhost`, whoever wrote it as a device's.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -11,15 +12,16 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ndn_engine::{EngineBuilder, EngineConfig, ShutdownHandle};
+use ndn_face_local::{InProcFace, InProcHandle};
 use ndn_face_quic::{KeyFingerprint, LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
 use ndn_link::{
-    ConfiguredEndpoints, EngineFaces, HostCandidates, LinkSetup, LinkTrust, Links, PathKind,
-    PeerSpec, RelaySource, RelayUse,
+    ConfiguredEndpoints, DirectState, EngineFaces, HostCandidates, LinkSetup, LinkTrust, Links,
+    PathKind, PeerId, PeerSpec, RelaySource, RelayUse,
 };
 use ndn_packet::Name;
 use ndn_security::{
-    Certificate, Ed25519Signer, Keyring, SecurityManager, SecurityProfile, SignedTrustContext,
-    Signer,
+    AdvertisedRelay, Certificate, Ed25519Signer, Keyring, SecurityManager, SecurityProfile,
+    SignedTrustContext, Signer,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -39,6 +41,11 @@ struct Home {
 
 impl Home {
     fn new() -> Self {
+        Self::advertising(Vec::new())
+    }
+
+    /// The namespace, its context advertising `relays`.
+    fn advertising(relays: Vec<AdvertisedRelay>) -> Self {
         let root = SecurityManager::new();
         let root_key = n(&format!("{NS}/KEY/root"));
         root.generate_ed25519(root_key.clone()).unwrap();
@@ -46,7 +53,9 @@ impl Home {
         let anchor = root
             .issue_self_signed(&root_key, signer.public_key().unwrap(), u64::MAX)
             .unwrap();
-        let context = SignedTrustContext::hierarchical(n(NS)).with_version(1);
+        let context = SignedTrustContext::hierarchical(n(NS))
+            .with_version(1)
+            .with_relays(relays);
         context.add_anchor(anchor);
         Self {
             root,
@@ -95,6 +104,9 @@ struct Device {
     links: Arc<Links>,
     key: KeyFingerprint,
     addr: SocketAddr,
+    /// Where its forwarder sends what is asked under `/localhost/nfd`: a
+    /// stand-in for its management.
+    management: InProcHandle,
     cancel: CancellationToken,
     _shutdown: ShutdownHandle,
 }
@@ -106,16 +118,33 @@ impl Drop for Device {
 }
 
 async fn device(home: &Home, name: &str, seed: u8, listen: bool, peers: Vec<PeerSpec>) -> Device {
+    device_showing(home, name, seed, listen, peers, true).await
+}
+
+/// [`device`]; it shows its certificate to its links only when `certified`.
+async fn device_showing(
+    home: &Home,
+    name: &str,
+    seed: u8,
+    listen: bool,
+    peers: Vec<PeerSpec>,
+    certified: bool,
+) -> Device {
     let key_name = n(&format!("{NS}{name}/KEY/k{seed}"));
     let signer = Arc::new(Ed25519Signer::from_seed(&[seed; 32], key_name.clone()));
     let cert = home.certify(&key_name, signer.public_key().unwrap()).await;
     let key = LinkKey::from_signer(signer).unwrap();
     let fingerprint = key.fingerprint();
-    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+    let builder = EngineBuilder::new(EngineConfig::default());
+    let id = builder.alloc_face_id();
+    let (face, management) = InProcFace::new(id, 64);
+    let (engine, shutdown) = builder
         .security_profile(SecurityProfile::Disabled)
+        .face(face)
         .build()
         .await
         .unwrap();
+    engine.fib().add_nexthop(&n("/localhost/nfd"), id, 0);
     let keyring = Arc::new(Keyring::new());
     keyring.adopt(Arc::clone(&home.context)).unwrap();
     let transport = LinkTransportConfig::default();
@@ -137,7 +166,9 @@ async fn device(home: &Home, name: &str, seed: u8, listen: bool, peers: Vec<Peer
             key,
             trust: Arc::new(Trust {
                 keyring,
-                chain: vec![cert.data_wire().unwrap()],
+                chain: (certified.then(|| cert.data_wire().unwrap()))
+                    .into_iter()
+                    .collect(),
             }),
             faces: Arc::new(EngineFaces(engine)),
             paths: Arc::new(ConfiguredEndpoints),
@@ -159,14 +190,15 @@ async fn device(home: &Home, name: &str, seed: u8, listen: bool, peers: Vec<Peer
         links,
         key: fingerprint,
         addr,
+        management,
         cancel,
         _shutdown: shutdown,
     }
 }
 
-/// A member `/home/member/<name>` linked to `relay`, which it uses.
-async fn member(home: &Home, name: &str, seed: u8, relay: &Device) -> Device {
-    let to_relay = PeerSpec {
+/// The peer entry of `relay`, which a member uses.
+fn to_relay(relay: &Device) -> PeerSpec {
+    PeerSpec {
         label: "relay".into(),
         device: Some(n(&format!("{NS}/node/relay"))),
         endpoints: vec![relay.addr.to_string()],
@@ -176,15 +208,117 @@ async fn member(home: &Home, name: &str, seed: u8, relay: &Device) -> Device {
             preference: 0,
         }),
         ..Default::default()
-    };
+    }
+}
+
+/// A member `/home/member/<name>` linked to `relay`, which it uses.
+async fn member(home: &Home, name: &str, seed: u8, relay: &Device) -> Device {
     device(
         home,
         &format!("/member/{name}"),
         seed,
         false,
-        vec![to_relay],
+        vec![to_relay(relay)],
     )
     .await
+}
+
+/// A device's name may be another's word: a relay a namespace's trust context
+/// advertises by its key is held under whatever name the context gives it, and
+/// is admitted by that key showing no certificate. A punch is an Interest this
+/// host sends to that name; one under `/localhost` would command this host's
+/// own management. After a network change it is refused, in words, and never
+/// sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_named_under_localhost_is_never_punched() {
+    let stranger = Ed25519Signer::from_seed(&[9; 32], n(&format!("{NS}/member/s/KEY/k9")));
+    let stranger = LinkKey::from_signer(Arc::new(stranger))
+        .unwrap()
+        .fingerprint();
+    let home = Home::advertising(vec![AdvertisedRelay {
+        device: n("/localhost/nfd/status/shutdown"),
+        key: Some(stranger.0),
+        // Nothing answers there: the stranger's only path is the punched one.
+        endpoints: vec!["127.0.0.1:9".into()],
+        preference: 0,
+    }]);
+    let admits_stranger = PeerSpec {
+        label: "stranger".into(),
+        key: Some(stranger),
+        ..Default::default()
+    };
+    let relay = device(&home, "/node/relay", 1, true, vec![admits_stranger]).await;
+    let a = member(&home, "a", 2, &relay).await;
+    let to_a = PeerSpec {
+        label: "a".into(),
+        device: Some(n(&format!("{NS}/member/a"))),
+        relay: Some(PeerId(0)),
+        ..Default::default()
+    };
+    let peers = vec![to_relay(&relay), to_a];
+    let s = device_showing(&home, "/member/s", 9, false, peers, false).await;
+    assert_eq!(s.key, stranger);
+    within(
+        "the stranger's direct path",
+        Duration::from_secs(20),
+        || direct_to(&a, stranger).is_some(),
+    )
+    .await;
+
+    // The path goes with the move, and is made again only by the stranger's own
+    // punch: this device's, made at once, had nobody to go to.
+    let moved_from = direct_to(&s, a.key);
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    a.links.network_changed(Some(socket));
+    let again = within(
+        "the path made again by the stranger's punch",
+        Duration::from_secs(20),
+        || {
+            let now = direct_to(&s, a.key);
+            now.is_some() && now != moved_from && direct_to(&a, stranger).is_some()
+        },
+    );
+    tokio::select! {
+        asked = a.management.recv() => panic!("management was sent a punch: {asked:?}"),
+        _ = again => {}
+    }
+}
+
+/// The refusal says why, in the status of the peer named so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_punch_to_a_name_under_localhost_is_refused_in_words() {
+    let home = Home::new();
+    let relay = device(&home, "/node/relay", 1, true, Vec::new()).await;
+    let named = PeerSpec {
+        label: "named".into(),
+        device: Some(n("/localhost/nfd/status/shutdown")),
+        relay: Some(PeerId(0)),
+        ..Default::default()
+    };
+    let a = device(
+        &home,
+        "/member/a",
+        2,
+        false,
+        vec![to_relay(&relay), named.clone()],
+    )
+    .await;
+    let direct = || {
+        let report = a.links.report();
+        let named = report.links.into_iter().find(|l| l.device == named.device);
+        named.expect("the peer's status").direct
+    };
+    within("the punch refused", Duration::from_secs(20), || {
+        direct().state == DirectState::Refused
+    })
+    .await;
+    let detail = direct().detail.expect("why");
+    assert_eq!(detail.code, "punch-device-host-scoped");
+    assert!(
+        detail.text.contains("/localhost/nfd/status/shutdown"),
+        "{}",
+        detail.text
+    );
 }
 
 /// The remote address of `on`'s direct path to the device with key `to`.

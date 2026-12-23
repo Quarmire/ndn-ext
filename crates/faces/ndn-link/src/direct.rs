@@ -728,7 +728,9 @@ impl Links {
 
     /// Punch a direct path to `target` from `socket`: ask it through the
     /// routes that reach it (normally its relay's), then probe and dial (or
-    /// accept).
+    /// accept). The one place a punch is made, so where a name of this
+    /// host's own scope ([`Name::is_host_scoped`]) is refused, whoever wrote
+    /// it as the device's: the punch would command this host's management.
     async fn punch(
         self: &Arc<Self>,
         target: &Target,
@@ -736,6 +738,20 @@ impl Links {
     ) -> Result<LinkHandle, Failure> {
         if !self.is_online() {
             return Err(Failure::new(crate::online::offline_detail()));
+        }
+        if target.device.is_host_scoped() {
+            return Err(Failure::refused(
+                LinkDetail::new(
+                    code::PUNCH_DEVICE_HOST_SCOPED,
+                    format!(
+                        "{} is no other device's name: a name under /localhost or /localhop is each host's \
+                         own, so no punch is sent to it; correct the device name where it is listed (a peer \
+                         entry, or a relay the namespace's trust context advertises)",
+                        target.device
+                    ),
+                )
+                .with("device", &target.device),
+            ));
         }
         let label = target.label.clone();
         let device = target.device.clone();
