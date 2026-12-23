@@ -237,14 +237,14 @@ impl PipeProducer {
                         }
                         Some(MessageKind::Join) => {
                             // In push mode, stream the configured segments to the
-                            // consumer over the reverse route the JOIN installed,
-                            // then ack. Each push is a reverse Interest carrying
-                            // the coded segment in its app-params; the consumer
-                            // absorbs it and answers with an ACK.
+                            // consumer over the reverse route the JOIN installed
+                            // (only a `/rfx/<id>` name has one), then ack. Each
+                            // push is a reverse Interest carrying the coded
+                            // segment in its app-params; the consumer absorbs it
+                            // and answers with an ACK.
                             if let Some(push) = &push
-                                && let Some(r) = interest.reflexive_name()
+                                && let Ok(r) = ndn_app::reverse_prefix(&interest)
                             {
-                                let r = (**r).clone();
                                 let mut sc = push.0.lock().await;
                                 for (i, seg) in push.1.iter().enumerate() {
                                     let push_name = r.clone().append("push").append(i.to_string());

@@ -70,3 +70,53 @@ async fn producer_pushes_coded_bulk_over_the_reflexive_route() {
     shutdown.shutdown().await;
     let _ = serve.await;
 }
+
+/// The reflexive name of a JOIN is the consumer's word: the producer pushes
+/// under the reserved form `/rfx/<id>` only, never to a name its own
+/// management answers.
+#[tokio::test]
+async fn a_join_naming_management_is_pushed_nothing() {
+    let (consumer_face, consumer) = InProcFace::new(FaceId(1), 256);
+    let (serve_face, serve_handle) = InProcFace::new(FaceId(2), 256);
+    let (side_face, side_handle) = InProcFace::new(FaceId(3), 256);
+    let (management_face, management) = InProcFace::new(FaceId(4), 256);
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .face(consumer_face)
+        .face(serve_face)
+        .face(side_face)
+        .face(management_face)
+        .build()
+        .await
+        .expect("engine build");
+    engine.fib().add_nexthop(&name!("/NPD"), FaceId(2), 0);
+    engine
+        .fib()
+        .add_nexthop(&name!("/localhost/nfd"), FaceId(4), 0);
+    let policy = FecPolicy::systematic(2, 3).unwrap();
+    let producer = PipeProducer::new(Producer::from_handle(serve_handle, Name::root()))
+        .push_object(b"payload", &policy, 1, &Confidentiality::Aead([7; 32]));
+    let side = Consumer::from_handle(side_handle);
+    let serve = tokio::spawn(async move { producer.serve_pushing(side).await });
+
+    consumer
+        .send(
+            ndn_packet::encode::InterestBuilder::new(ndn_pipes::message::join_name(
+                &name!("/sensors/temp"),
+                b"pipe",
+            ))
+            .reflexive_name(name!("/localhost/nfd/status/shutdown"))
+            .lifetime(std::time::Duration::from_secs(1))
+            .build(),
+        )
+        .await
+        .expect("send the JOIN");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(500), management.recv())
+            .await
+            .is_err(),
+        "management was asked in the consumer's stead"
+    );
+    drop(engine);
+    shutdown.shutdown().await;
+    serve.abort();
+}

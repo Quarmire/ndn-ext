@@ -158,7 +158,7 @@ impl ComputeClient {
     {
         let data = self
             .consumer
-            .fetch(invocation)
+            .fetch(invocation.clone())
             .await
             .map_err(ComputeClientError::App)?;
         let content = data.content().ok_or(ComputeClientError::NoContent)?;
@@ -168,6 +168,7 @@ impl ComputeClient {
             ))
         })?;
         let thunk_name = thunk.thunk_name;
+        ndn_app::check_followable(&invocation, &thunk_name).map_err(ComputeClientError::App)?;
 
         let deadline = Instant::now() + max_wait;
         let mut wait = thunk.eta.min(poll_interval);

@@ -264,6 +264,108 @@ async fn job_thunk_handshake_and_sharing() {
     shutdown.shutdown().await;
 }
 
+/// An engine with one consumer face and a stand-in for management: a face
+/// `/localhost/nfd` is routed to, whose handle sees what reaches it.
+async fn engine_with_management() -> (
+    ForwarderEngine,
+    ShutdownHandle,
+    ndn_face_local::InProcHandle,
+    ndn_face_local::InProcHandle,
+) {
+    let builder = EngineBuilder::new(EngineConfig::default());
+    let (consumer, management) = (builder.alloc_face_id(), builder.alloc_face_id());
+    let (consumer_face, consumer_h) = InProcFace::new(consumer, 256);
+    let (management_face, management_h) = InProcFace::new(management, 256);
+    let (engine, shutdown) = builder
+        .face(consumer_face)
+        .face(management_face)
+        .build()
+        .await
+        .expect("engine build");
+    engine
+        .fib()
+        .add_nexthop(&name!("/localhost/nfd"), management, 0);
+    (engine, shutdown, consumer_h, management_h)
+}
+
+/// A reflexive name is the caller's word: the node pulls parameters only from
+/// the reserved form `/rfx/<nonce>`, never from a name its own management
+/// answers. And the face it fetches from may command nothing.
+#[tokio::test]
+async fn a_reflexive_name_under_localhost_is_never_pulled() {
+    use bytes::Bytes;
+    use ndn_packet::encode::InterestBuilder;
+
+    let (engine, shutdown, caller, management) = engine_with_management().await;
+    let service = ComputeService::attach(&engine);
+    service.function_reflexive(name!("/svc/sum"), |params: Bytes| async move {
+        Ok::<u64, ComputeError>(params.len() as u64)
+    });
+    caller
+        .send(
+            InterestBuilder::new(name!("/svc/sum/req-1"))
+                .reflexive_name(name!("/localhost/nfd/status/shutdown"))
+                .lifetime(Duration::from_secs(1))
+                .build(),
+        )
+        .await
+        .expect("send the call");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), management.recv())
+            .await
+            .is_err(),
+        "management was asked in the caller's stead"
+    );
+    assert!(
+        engine.faces().face_ids().into_iter().any(|id| engine
+            .faces()
+            .get(id)
+            .is_some_and(|f| f.rights().is_some_and(|r| !r.manage && !r.reads))),
+        "the parameter face holds no right over the forwarder"
+    );
+    drop(service);
+    drop(engine);
+    shutdown.shutdown().await;
+}
+
+/// A thunk names where the result will be, as the node that made it likes:
+/// the client does not ask its own host's management for it.
+#[tokio::test]
+async fn a_thunk_pointing_under_localhost_is_not_followed() {
+    use ndn_packet::encode::DataBuilder;
+
+    let (engine, shutdown, caller, management) = engine_with_management().await;
+    let id = engine.faces().alloc_id();
+    let (face, node) = InProcFace::new(id, 16);
+    engine.add_face(face, tokio_util::sync::CancellationToken::new());
+    engine.fib().add_nexthop(&name!("/job/evil"), id, 0);
+    tokio::spawn(async move {
+        let asked = ndn_packet::Interest::decode(node.recv().await.unwrap()).unwrap();
+        let thunk = ndn_compute::Thunk {
+            thunk_name: name!("/localhost/nfd/status/shutdown"),
+            eta: Duration::ZERO,
+        };
+        let data = DataBuilder::new((*asked.name).clone(), &thunk.to_content()).build();
+        node.send(data).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let mut client = ComputeClient::new(Consumer::from_handle(caller));
+    let call = client.call_job::<i64, i64>(
+        name!("/job/evil"),
+        1,
+        Duration::from_millis(10),
+        Duration::from_secs(1),
+    );
+    let told = tokio::select! {
+        told = call => told,
+        asked = management.recv() => panic!("management was asked: {asked:?}"),
+    };
+    let why = told.expect_err("refused").to_string();
+    assert!(why.contains("/localhost/nfd/status/shutdown"), "{why}");
+    drop(engine);
+    shutdown.shutdown().await;
+}
+
 // Opaque jobs: each call runs separately (per-call nonce), so results may
 // differ even with identical arguments.
 #[tokio::test]

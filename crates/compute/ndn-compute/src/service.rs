@@ -21,7 +21,7 @@ use ndn_mgmt::{ComputeDeterminism, ComputeFnKind, ComputeFunctionInfo, ComputeMg
 use ndn_packet::encode::DataBuilder;
 use ndn_packet::{Data, Interest, KeyLocator, Name, NameComponent};
 use ndn_security::{SafeData, Validator};
-use ndn_transport::{FaceId, FacePersistency};
+use ndn_transport::{Face, FaceId, FacePersistency, FaceRights};
 
 use bytes::Bytes;
 
@@ -229,15 +229,17 @@ impl ComputeService {
     }
 
     /// The shared parameter-fetch consumer, created on first use: an in-process
-    /// `Permanent` face wired to the engine.
+    /// `Permanent` face wired to the engine. What is fetched there is named by
+    /// the calls (a reflexive name, a function's arguments), so the face holds
+    /// no right over the forwarder's management.
     fn fetch_context(&self) -> ComputeContext {
         let fetcher = self
             .fetcher
             .get_or_init(|| {
                 let id = self.engine.faces().alloc_id();
                 let (face, handle) = InProcFace::new(id, 256);
-                self.engine.add_face_with_persistency(
-                    face,
+                self.engine.add_composed_face(
+                    Face::from_transport(face).restricted(FaceRights::none()),
                     self.cancel.clone(),
                     FacePersistency::Permanent,
                 );
@@ -682,6 +684,11 @@ where
     }
 }
 
+/// The reverse path of a reflexive call ([`ndn_app::reverse_prefix`]).
+fn reverse_prefix(call: &Interest) -> Result<Name, ComputeError> {
+    ndn_app::reverse_prefix(call).map_err(|e| ComputeError::BadRequest(e.to_string()))
+}
+
 /// Handler for [`ComputeService::function_reflexive`]: pulls the parameter set
 /// over the reflexive reverse path (`R/params`), then computes.
 struct ReflexiveHandler<O, F> {
@@ -697,12 +704,9 @@ where
     Fut: Future<Output = Result<O, ComputeError>> + Send,
 {
     async fn handle(&self, interest: &Interest) -> Result<Data, ComputeError> {
-        let reflexive = interest.reflexive_name().ok_or_else(|| {
-            ComputeError::BadRequest("reflexive call missing reflexive name".into())
-        })?;
         // Pull the parameters back along the reverse path the Interest arrived
         // on. The engine reverse-routes this to the consumer.
-        let param_name = (**reflexive).clone().append("params");
+        let param_name = reverse_prefix(interest)?.append("params");
         let params = self.ctx.fetch(param_name).await?;
         let out = (self.f)(params).await?;
         // Opaque per-consumer result; the invocation name is unique per call.
@@ -727,14 +731,11 @@ where
     Fut: Future<Output = Result<O, ComputeError>> + Send,
 {
     async fn handle(&self, interest: &Interest) -> Result<Data, ComputeError> {
-        let reflexive = interest.reflexive_name().ok_or_else(|| {
-            ComputeError::BadRequest("reflexive call missing reflexive name".into())
-        })?;
+        let reverse = reverse_prefix(interest)?;
         let node = crate::sealed::NodeKeypair::generate()
             .map_err(|e| ComputeError::HandlerFailed(e.to_string()))?;
         // Reverse Interest carries the node's ephemeral pubkey: R/params/<pubkey>.
-        let param_name = (**reflexive)
-            .clone()
+        let param_name = reverse
             .append("params")
             .append_component(NameComponent::generic(Bytes::copy_from_slice(&node.public)));
         let blob = self.ctx.fetch(param_name).await?;
@@ -764,13 +765,10 @@ where
     Fut: Future<Output = Result<O, ComputeError>> + Send,
 {
     async fn handle(&self, interest: &Interest) -> Result<Data, ComputeError> {
-        let reflexive = interest.reflexive_name().ok_or_else(|| {
-            ComputeError::BadRequest("reflexive call missing reflexive name".into())
-        })?;
+        let reverse = reverse_prefix(interest)?;
         let node = crate::sealed::NodeKeypair::generate()
             .map_err(|e| ComputeError::HandlerFailed(e.to_string()))?;
-        let param_name = (**reflexive)
-            .clone()
+        let param_name = reverse
             .append("params")
             .append_component(NameComponent::generic(Bytes::copy_from_slice(&node.public)));
         // Authorization gate: the signed D2 (whose content is the sealed blob)
@@ -810,10 +808,7 @@ where
     Fut: Future<Output = Result<O, ComputeError>> + Send,
 {
     async fn handle(&self, interest: &Interest) -> Result<Data, ComputeError> {
-        let reflexive = interest.reflexive_name().ok_or_else(|| {
-            ComputeError::BadRequest("reflexive call missing reflexive name".into())
-        })?;
-        let param_name = (**reflexive).clone().append("params");
+        let param_name = reverse_prefix(interest)?.append("params");
         // Validation gate: an unauthorized / unverifiable D2 fails here and the
         // computation never runs.
         let safe = self
