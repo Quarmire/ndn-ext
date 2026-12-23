@@ -386,7 +386,7 @@ impl Lsdb {
     /// re-originating the one held. C++: the own-router branch of
     /// `Lsdb::processUpdateFromSync` (`NLSR/src/lsdb.cpp`).
     ///
-    /// Sync is anybody's to write, so a number more than [`OWN_SEQ_REACH`]
+    /// Sync is anybody's to write, so a number more than `OWN_SEQ_REACH`
     /// ahead is not gone on from: after `u64::MAX` there is none for a newer
     /// LSA. Whether it was `seen` or passed already, or gone on from.
     pub fn continue_own_seq(&self, lsa_type: LsaType, seen: u64) -> bool {
