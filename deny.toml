@@ -50,6 +50,9 @@ allow = [
   "Zlib",
   "MPL-2.0",
   "CC0-1.0",
+  # permissive; pulled through ndn-storage's fjall (varint-rs, xxhash-rust).
+  "0BSD",
+  "BSL-1.0",
 ]
 confidence-threshold = 0.8
 
