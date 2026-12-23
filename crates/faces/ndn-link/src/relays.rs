@@ -360,6 +360,7 @@ impl Links {
         self.unroute_demand(id);
         self.ctl(id).poke();
         self.reselect_relays();
+        self.wanted_changed();
     }
 }
 

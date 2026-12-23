@@ -240,6 +240,9 @@ pub(crate) struct Admitted {
     /// one of this device's own namespaces) first. Empty for a peer
     /// admitted by its expected key alone, or on an enrollment link.
     pub(crate) identities: Vec<Identity>,
+    /// The devices the peer proved to be in namespaces held here, whether or not they admitted it: what the host's word
+    /// on a device ([`Links::turned_off`](crate::Links)) is looked up by.
+    pub(crate) proved: Vec<Name>,
     pub(crate) peer: Option<PeerId>,
     pub(crate) enrollment: Option<Enrollment>,
     /// The link's place among the serving quotas, when the identity that
@@ -1134,9 +1137,11 @@ impl Judge<'_> {
         let identities = if proven.identities.is_empty() {
             Err(proven.why)
         } else {
-            Ok(proven.identities)
+            Ok(proven.identities.clone())
         };
+        let proved = devices.into_iter().cloned().collect();
         decide_identified(self, fingerprint, identities, peer, dialed).map(|mut admitted| {
+            admitted.proved = proved;
             admitted.follows.clone_from(&hello.follows);
             // A CA endpoint is routed only over a full link a policy admitted
             // a held device of its namespace by (never an enrollment,
@@ -1645,6 +1650,7 @@ fn decide_identified(
     let admitted = |identities, enrollment, quota, quotas| Admitted {
         fingerprint,
         identities,
+        proved: Vec::new(),
         peer,
         enrollment,
         quota,
@@ -2059,6 +2065,7 @@ fn serve(
                     return Ok(Admitted {
                         fingerprint,
                         identities: Vec::new(),
+                        proved: Vec::new(),
                         peer,
                         enrollment: Some(Enrollment::Departure(marks)),
                         quota: None,
@@ -2112,6 +2119,7 @@ fn serve(
     let mut admitted = Admitted {
         fingerprint,
         identities: Vec::with_capacity(served.len()),
+        proved: Vec::new(),
         peer,
         enrollment: None,
         quota: None,
@@ -3446,6 +3454,7 @@ mod tests {
         let unidentified = Admitted {
             fingerprint: newcomer.fingerprint(),
             identities: Vec::new(),
+            proved: Vec::new(),
             peer: None,
             enrollment: None,
             quota: None,

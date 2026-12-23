@@ -89,6 +89,8 @@ pub(crate) struct Ended {
     /// The identities the link was admitted by (still), the deciding one
     /// first.
     pub(crate) identities: Vec<Identity>,
+    /// [`Registration::devices`].
+    pub(crate) devices: Vec<Name>,
     pub(crate) kind: PathKind,
     pub(crate) routes: Vec<Route>,
     /// It was an enrollment link.
@@ -138,6 +140,8 @@ struct LiveLink {
     peer: Option<PeerId>,
     /// The identities it was admitted by, the deciding one first.
     identities: Vec<Identity>,
+    /// [`Registration::devices`], of each of its paths.
+    devices: Vec<Name>,
     /// The CA endpoints it routes toward the peer, by the CA key the peer
     /// proved: a revocation of their certificates makes the link again.
     ca: Vec<CaHolding>,
@@ -175,6 +179,9 @@ pub(crate) struct Registration {
     pub(crate) fingerprint: KeyFingerprint,
     pub(crate) peer: Option<PeerId>,
     pub(crate) identities: Vec<Identity>,
+    /// The devices it proved to be in namespaces held here, whether or not they admitted the link: what the host's word
+    /// on a device is looked up by.
+    pub(crate) devices: Vec<Name>,
     /// The namespaces this device showed in its hello (sorted).
     pub(crate) shown: Vec<Name>,
     /// The space groups this device told the peer it follows (`None`: none
@@ -303,6 +310,7 @@ impl LinkTable {
                 link.fingerprint,
                 LiveLink {
                     peer: link.peer,
+                    devices: link.devices,
                     identities: link.identities,
                     ca: link.ca,
                     grant: link.grant,
@@ -335,6 +343,11 @@ impl LinkTable {
         if link.peer.is_some() {
             existing.peer = link.peer;
         }
+        for device in link.devices {
+            if !existing.devices.contains(&device) {
+                existing.devices.push(device);
+            }
+        }
         if !link.identities.is_empty() {
             existing.identities = link.identities;
             existing.grant = link.grant;
@@ -359,6 +372,7 @@ impl LinkTable {
         let ended = Ended {
             peer: link.peer,
             identities: link.identities.clone(),
+            devices: link.devices.clone(),
             kind: path.kind,
             routes: path.routes,
             enrolling: !link.enrolling.is_empty(),
@@ -493,6 +507,16 @@ impl LinkTable {
         self.path_to(|l, _| l.peer == Some(peer), PathKind::Link)
     }
 
+    /// [`link_to`](Self::link_to), with what is cancelled once that path has left the table and the forwarder: closed, it
+    /// is found here until then.
+    pub(crate) fn link_path(&self, peer: PeerId) -> Option<(LinkHandle, CancellationToken)> {
+        let live = self.live.lock();
+        let paths = live.values().filter(|l| l.peer == Some(peer));
+        let mut paths = paths.flat_map(|l| &l.paths);
+        let path = paths.find(|p| p.path.kind == PathKind::Link)?;
+        Some((path.path.handle.clone(), path.path.gone.clone()))
+    }
+
     /// The direct path up to the device with key `fingerprint`, or to
     /// `peer`, with that device's key. A path that ended, or that this side
     /// closed, is not up even before its end is handled.
@@ -624,6 +648,22 @@ impl LinkTable {
                 link.paths.iter().map(|p| p.path.handle.clone()).collect()
             }
             _ => Vec::new(),
+        }
+    }
+
+    /// Every device linked: its key, the names it proved ([`Registration::devices`]), and the peer its link is of.
+    pub(crate) fn linked_devices(&self) -> Vec<(KeyFingerprint, Vec<Name>, Option<PeerId>)> {
+        let live = self.live.lock();
+        let links = live.iter();
+        links
+            .map(|(fp, l)| (*fp, l.devices.clone(), l.peer))
+            .collect()
+    }
+
+    /// Close every path to the device with key `fingerprint`, saying `text`.
+    pub(crate) fn close(&self, fingerprint: &KeyFingerprint, reason: CloseReason, text: &str) {
+        if let Some(link) = self.live.lock().get(fingerprint) {
+            link.close(reason, text);
         }
     }
 
@@ -800,12 +840,20 @@ impl LinkTable {
     /// a stranger's link. Close its full link paths with `text`
     /// ([`CloseReason::Enrolled`]), marking `peer` to be dialled again, so
     /// the link is made again as that peer's whichever side dials it (an
-    /// accepted link of a key an entry names is that entry's). A link of a
-    /// peer, or with no full link path (an enrollment link), is left alone.
-    pub(crate) fn relink_unowned(&self, fingerprint: &KeyFingerprint, peer: PeerId, text: &str) {
+    /// accepted link of a key an entry names is that entry's). So is one the
+    /// link memory's entry made (`memorys`). A link of another peer, or with
+    /// no full link path (an enrollment link), is left alone.
+    pub(crate) fn relink_unowned(
+        &self,
+        fingerprint: &KeyFingerprint,
+        peer: PeerId,
+        memorys: impl Fn(PeerId) -> bool,
+        text: &str,
+    ) {
         let closing: Vec<(LinkHandle, FaceId)> = {
             let live = self.live.lock();
-            let Some(link) = live.get(fingerprint).filter(|l| l.peer.is_none()) else {
+            let unowned = |l: &&LiveLink| l.peer.is_none_or(&memorys);
+            let Some(link) = live.get(fingerprint).filter(unowned) else {
                 return;
             };
             link.paths

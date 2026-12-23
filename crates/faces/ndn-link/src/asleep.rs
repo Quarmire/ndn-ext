@@ -123,6 +123,8 @@ pub struct WakeRequest {
 /// A device asleep here.
 struct Sleeper {
     device: Option<Name>,
+    /// Every device it proved to be here: what the host may have turned off.
+    devices: Vec<Name>,
     since: Instant,
     until: Instant,
     hold: bool,
@@ -161,6 +163,11 @@ impl Links {
         ) {
             return;
         }
+        // Turned off here, it is refused until it is on: nothing is held for it, and it is not woken to be refused.
+        let proved: Vec<&Name> = ended.devices.iter().collect();
+        if self.turned_off(Some(&fingerprint), &proved).is_some() {
+            return;
+        }
         // A revoked device sleeps nowhere (a membership revoked while it
         // was linked is already gone from the link, with its routes).
         if ended.identities.iter().any(|id| {
@@ -183,6 +190,7 @@ impl Links {
             fingerprint,
             Sleeper {
                 device,
+                devices: ended.devices.clone(),
                 since: now,
                 until: now + self.service.asleep_max,
                 hold,
@@ -194,6 +202,11 @@ impl Links {
         let prefixes = ended.routes.iter().map(|r| r.prefix.clone()).collect();
         self.waiting()
             .route(self, WaitFor::Asleep(fingerprint), prefixes);
+        // Turned off since it was looked at above: this read finds the mode, or its change found the sleeper.
+        if self.turned_off(Some(&fingerprint), &proved).is_some() {
+            self.turn_away(fingerprint);
+            return;
+        }
         tracing::info!(
             target: "face.quic",
             peer = %label,
@@ -240,6 +253,30 @@ impl Links {
             sleeper.device.map_or_else(|| format!("key {fingerprint}"), |d| d.to_string()),
             self.service.asleep_max.as_secs()
         );
+    }
+
+    /// The host changed whom it links: a device asleep here that is off now is no longer held for or woken.
+    pub(crate) fn turn_away_sleepers(&self) {
+        let sleepers: Vec<(KeyFingerprint, Vec<Name>)> = {
+            let map = self.sleepers.map.lock();
+            let known = map.iter().map(|(fp, s)| (*fp, s.devices.clone()));
+            known.collect()
+        };
+        for (fingerprint, devices) in sleepers {
+            let devices: Vec<&Name> = devices.iter().collect();
+            if self.turned_off(Some(&fingerprint), &devices).is_some() {
+                self.turn_away(fingerprint);
+            }
+        }
+    }
+
+    /// The device with key `fingerprint`, off, is no longer held for or woken.
+    fn turn_away(&self, fingerprint: KeyFingerprint) {
+        self.sleepers.map.lock().remove(&fingerprint);
+        let target = WaitFor::Asleep(fingerprint);
+        let waiting = Arc::clone(self.waiting());
+        waiting.unroute(self, &target);
+        self.spawn(async move { waiting.drop_all(&target, NackReason::NoRoute).await });
     }
 
     /// The device with key `fingerprint` linked again: it is awake. Its

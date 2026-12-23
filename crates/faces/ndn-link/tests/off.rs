@@ -1,0 +1,834 @@
+//! The host's link mode for a device is the authority, whoever dials and whichever entry a dial is made as (ndn-rs
+//! `ndn-link.md` §16.1, §17C.2 rule 8), on real QUIC and real forwarders: a device turned `off` is not dialled from the
+//! link memory, a dial under way as it is turned off makes no link, a link up closes whoever made it, and what the
+//! device dials in is refused. What the host does want is linked as before. And a device has one link: neither a code's
+//! dial nor the memory's takes the place of the one the host's entry made, and the memory keeps no device the host lists.
+//!
+//! No case waits for a race to happen: a dial is held where it is to be overtaken, in its handshake ([`Slow`]) or
+//! between its admission and the link table ([`Gate`]).
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use bytes::Bytes;
+use ndn_engine::{EngineBuilder, EngineConfig, ShutdownHandle};
+use ndn_face_quic::{KeyFingerprint, LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
+use ndn_link::{
+    ConfiguredEndpoints, Direction, EngineFaces, FaceSink, HoldLimits, HostCandidates, LinkMemory,
+    LinkMode, LinkSetup, LinkTrust, Links, MemoryFuture, MemoryOptions, PathKind, PeerId,
+    PeerRecord, PeerSpec, RelayService, RelaySource, RelayUse, RememberedState, Route,
+};
+use ndn_packet::Name;
+use ndn_security::{Certificate, Keyring, SecurityManager, SecurityProfile, SignedTrustContext};
+use ndn_transport::{Face, FaceId};
+use parking_lot::Mutex;
+use tokio::net::UdpSocket;
+use tokio_util::sync::CancellationToken;
+
+const NS: &str = "/home";
+const ANN: &str = "/home/member/ann";
+const LONG: Duration = Duration::from_secs(20);
+/// Longer than the memory's first redials (0.5 s, 1 s) and an entry's: a link that comes back by itself is back by then.
+const STAYS: Duration = Duration::from_secs(3);
+
+fn n(s: &str) -> Name {
+    s.parse().unwrap()
+}
+
+// ---- the rig ------------------------------------------------------------------------------------
+
+struct Home {
+    root: SecurityManager,
+    root_key: Name,
+    context: Arc<SignedTrustContext>,
+}
+
+impl Home {
+    fn new() -> Self {
+        let root = SecurityManager::new();
+        let root_key = n(&format!("{NS}/KEY/root"));
+        root.generate_ed25519(root_key.clone()).unwrap();
+        let signer = root.get_signer_sync(&root_key).unwrap();
+        let anchor = root
+            .issue_self_signed(&root_key, signer.public_key().unwrap(), u64::MAX)
+            .unwrap();
+        let context = SignedTrustContext::hierarchical(n(NS)).with_version(1);
+        context.add_anchor(anchor);
+        Self {
+            root,
+            root_key,
+            context: Arc::new(context),
+        }
+    }
+}
+
+struct Trust {
+    keyring: Arc<Keyring>,
+    chain: Vec<Bytes>,
+}
+
+impl LinkTrust for Trust {
+    fn keyring(&self) -> &Arc<Keyring> {
+        &self.keyring
+    }
+    fn own_chain(&self) -> Vec<Bytes> {
+        self.chain.clone()
+    }
+    fn known_certificate(&self, _: &Name) -> Option<Certificate> {
+        None
+    }
+    fn known_certificate_of_key(&self, _: &KeyFingerprint) -> Option<Certificate> {
+        None
+    }
+}
+
+/// The forwarder's faces; once [`shut`](Self::shut), the next link waits where it gets its face: admitted, and not yet in
+/// the link table.
+struct Gate {
+    faces: EngineFaces,
+    shut: AtomicBool,
+    held: AtomicBool,
+    open: AtomicBool,
+}
+
+impl Gate {
+    fn shut(&self) {
+        self.shut.store(true, Ordering::SeqCst);
+    }
+    fn holds(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
+    }
+    fn open(&self) {
+        self.open.store(true, Ordering::SeqCst);
+    }
+}
+
+impl FaceSink for Gate {
+    fn alloc_face_id(&self) -> FaceId {
+        if self.shut.swap(false, Ordering::SeqCst) {
+            self.held.store(true, Ordering::SeqCst);
+            while !self.open.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        self.faces.alloc_face_id()
+    }
+    fn add_face(&self, face: Face, cancel: CancellationToken) {
+        self.faces.add_face(face, cancel);
+    }
+    fn remove_face(&self, face: FaceId) {
+        self.faces.remove_face(face);
+    }
+    fn add_routes(&self, face: FaceId, routes: &[Route]) {
+        self.faces.add_routes(face, routes);
+    }
+    fn remove_routes(&self, face: FaceId, prefixes: &[Name]) {
+        self.faces.remove_routes(face, prefixes);
+    }
+    fn routes_to(&self, face: FaceId) -> bool {
+        self.faces.routes_to(face)
+    }
+    fn transit(&self, namespace: &Name, served: bool) {
+        self.faces.transit(namespace, served);
+    }
+}
+
+struct Device {
+    name: Name,
+    links: Arc<Links>,
+    key: KeyFingerprint,
+    addr: SocketAddr,
+    gate: Arc<Gate>,
+    cancel: CancellationToken,
+    _shutdown: ShutdownHandle,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        self.gate.open();
+        self.cancel.cancel();
+    }
+}
+
+async fn device(home: &Home, name: &str, listen: bool, peers: Vec<PeerSpec>) -> Device {
+    let name = n(&format!("{NS}{name}"));
+    let keys = SecurityManager::new();
+    let key_name = keys
+        .generate_ed25519(name.clone().append("KEY").append("1"))
+        .unwrap();
+    let signer = keys.get_signer_sync(&key_name).unwrap();
+    let cert = home
+        .root
+        .certify_as(
+            &key_name,
+            signer.public_key().unwrap(),
+            &home.root_key,
+            3_600_000,
+            ndn_security::cert_name::NDNCERT_ISSUER,
+            None,
+        )
+        .await
+        .unwrap();
+    let key = LinkKey::from_signer(signer).unwrap();
+    let fingerprint = key.fingerprint();
+    let (engine, shutdown) = EngineBuilder::new(EngineConfig::default())
+        .security_profile(SecurityProfile::Disabled)
+        .build()
+        .await
+        .unwrap();
+    let keyring = Arc::new(Keyring::new());
+    keyring.adopt(Arc::clone(&home.context)).unwrap();
+    let transport = LinkTransportConfig::default();
+    let key: Arc<dyn LinkKeySource> = Arc::new(key);
+    let socket = Arc::new(
+        LinkEndpoint::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&key),
+            &transport,
+            listen,
+        )
+        .unwrap(),
+    );
+    let addr = socket.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    let gate = Arc::new(Gate {
+        faces: EngineFaces(engine),
+        shut: AtomicBool::new(false),
+        held: AtomicBool::new(false),
+        open: AtomicBool::new(false),
+    });
+    let links = Links::start(
+        LinkSetup {
+            peers,
+            key,
+            trust: Arc::new(Trust {
+                keyring,
+                chain: vec![cert.data_wire().unwrap()],
+            }),
+            faces: Arc::clone(&gate) as Arc<dyn FaceSink>,
+            paths: Arc::new(ConfiguredEndpoints),
+            candidates: vec![Arc::new(HostCandidates {
+                include_local: true,
+            })],
+            socket: Some(socket),
+            transport,
+            relays: Default::default(),
+            service: RelayService {
+                hold: Some(HoldLimits::default()),
+                ..RelayService::default()
+            },
+            direct: Default::default(),
+            reliability: Default::default(),
+        },
+        cancel.clone(),
+        &tokio_util::task::TaskTracker::new(),
+    );
+    Device {
+        name,
+        links,
+        key: fingerprint,
+        addr,
+        gate,
+        cancel,
+        _shutdown: shutdown,
+    }
+}
+
+/// Ann, who listens, and Bob, who dials: two devices of one namespace, neither listing the other.
+async fn two() -> (Device, Device) {
+    let home = Home::new();
+    (
+        device(&home, "/member/ann", true, Vec::new()).await,
+        device(&home, "/member/bob", false, Vec::new()).await,
+    )
+}
+
+/// The host's entry for `device`, dialled at `endpoint`. It names the device and not its key, as a namespace's relay may.
+fn entry(device: &Device, endpoint: Option<SocketAddr>, mode: LinkMode) -> PeerSpec {
+    PeerSpec {
+        label: "the host's".into(),
+        device: Some(device.name.clone()),
+        endpoints: endpoint.iter().map(SocketAddr::to_string).collect(),
+        mode,
+        ..PeerSpec::default()
+    }
+}
+
+/// A memory in a map.
+#[derive(Default)]
+struct Shelf(Mutex<HashMap<KeyFingerprint, PeerRecord>>);
+
+impl LinkMemory for Shelf {
+    fn load(&self) -> Result<Vec<PeerRecord>, String> {
+        Ok(self.0.lock().values().cloned().collect())
+    }
+    fn save<'a>(&'a self, record: &'a PeerRecord) -> MemoryFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.0.lock().insert(record.key, record.clone());
+            Ok(())
+        })
+    }
+    fn remove<'a>(&'a self, key: &'a KeyFingerprint) -> MemoryFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.0.lock().remove(key);
+            Ok(())
+        })
+    }
+    fn load_listen_port(&self) -> Result<Option<u16>, String> {
+        Ok(None)
+    }
+    fn save_listen_port<'a>(&'a self, _: Option<u16>) -> MemoryFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// `on` remembers `whom`, reached at `at` yesterday, and nobody else.
+fn remembers(on: &Device, whom: &Device, at: SocketAddr) {
+    let shelf = Shelf::default();
+    shelf.0.lock().insert(
+        whom.key,
+        PeerRecord {
+            key: whom.key,
+            device: whom.name.clone(),
+            addresses: vec![at],
+            last_contact: SystemTime::now() - Duration::from_secs(24 * 3600),
+            origin: Direction::Dialed,
+            port: None,
+        },
+    );
+    remember(on, shelf);
+}
+
+fn remember(on: &Device, shelf: Shelf) {
+    on.links.remember(
+        Arc::new(shelf),
+        MemoryOptions {
+            include_local: true,
+            ..MemoryOptions::default()
+        },
+    );
+}
+
+/// What `on`'s memory does about `whom`; `None`: it does not remember it.
+fn memory_of(on: &Device, whom: &Device) -> Option<RememberedState> {
+    let peers = on.links.report().memory.expect("a memory").peers;
+    peers
+        .into_iter()
+        .find(|p| p.record.key == whom.key)
+        .map(|p| p.state)
+}
+
+/// The faces of `on`'s paths to `whom` (each once: a device may have a row for each entry).
+fn faces(on: &Device, whom: &Device) -> Vec<FaceId> {
+    let report = on.links.report();
+    let rows = report.links.iter().filter(|l| l.key == Some(whom.key));
+    let paths = rows.flat_map(|l| &l.paths);
+    let mut faces: Vec<FaceId> = paths
+        .filter(|p| p.kind != PathKind::Relay)
+        .map(|p| p.face)
+        .collect();
+    faces.dedup();
+    faces
+}
+
+fn linked(on: &Device, whom: &Device) -> bool {
+    !faces(on, whom).is_empty()
+}
+
+/// The link of `on`'s own entry `id` is up.
+fn is_the_hosts(on: &Device, id: PeerId) -> bool {
+    let report = on.links.report();
+    let mut rows = report.links.iter().filter(|l| l.peer == Some(id));
+    rows.any(|l| l.paths.iter().any(|p| p.kind == PathKind::Link))
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < LONG, "not within {LONG:?}: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn stays_unlinked(on: &Device, whom: &Device) {
+    let start = Instant::now();
+    while start.elapsed() < STAYS {
+        assert!(
+            !linked(on, whom),
+            "linked again {:?} later, by itself: {:#?}",
+            start.elapsed(),
+            on.links.report()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A slow way to a device: what one dialler sends there waits here until it is let through.
+struct Slow {
+    addr: SocketAddr,
+    knocked: Arc<AtomicBool>,
+    through: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Slow {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Slow {
+    async fn to(target: SocketAddr) -> Slow {
+        let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = front.local_addr().unwrap();
+        let (knocked, through) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let (seen, open) = (Arc::clone(&knocked), Arc::clone(&through));
+        let task = tokio::spawn(async move {
+            let mut waiting: Option<Vec<Vec<u8>>> = Some(Vec::new());
+            let mut from = None;
+            let (mut a, mut b) = ([0u8; 2048], [0u8; 2048]);
+            loop {
+                tokio::select! {
+                    () = open.notified() => {
+                        for packet in waiting.take().unwrap_or_default() {
+                            back.send_to(&packet, target).await.unwrap();
+                        }
+                    }
+                    Ok((len, who)) = front.recv_from(&mut a) => {
+                        from = Some(who);
+                        seen.store(true, Ordering::SeqCst);
+                        match &mut waiting {
+                            Some(waiting) => waiting.push(a[..len].to_vec()),
+                            None => { let _ = back.send_to(&a[..len], target).await; }
+                        }
+                    }
+                    Ok((len, _)) = back.recv_from(&mut b) => {
+                        if let Some(from) = from {
+                            let _ = front.send_to(&b[..len], from).await;
+                        }
+                    }
+                }
+            }
+        });
+        Slow {
+            addr,
+            knocked,
+            through,
+            task,
+        }
+    }
+
+    async fn dialled(&self) {
+        until("the dial is on its way", || {
+            self.knocked.load(Ordering::SeqCst)
+        })
+        .await;
+    }
+
+    fn let_through(&self) {
+        self.through.notify_one();
+    }
+}
+
+// ---- the memory ---------------------------------------------------------------------------------
+
+/// Off from the start: never dialled from memory, which says why. Asked for, the host's entry links; no longer asked for,
+/// it closes and the memory, woken by that, leaves it closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remembered_device_that_is_off_is_never_dialled() {
+    let (ann, bob) = two().await;
+    let id = bob
+        .links
+        .add_peer(entry(&ann, Some(ann.addr), LinkMode::Off));
+    remembers(&bob, &ann, ann.addr);
+    stays_unlinked(&bob, &ann).await;
+    let state = memory_of(&bob, &ann);
+    assert!(
+        matches!(&state, Some(RememberedState::NotDialled { why }) if why.contains("off")),
+        "{state:?}"
+    );
+
+    bob.links.connect(id);
+    until("asked for, it links", || is_the_hosts(&bob, id)).await;
+    bob.links.disconnect(id);
+    until("no longer asked for, it closes", || !linked(&bob, &ann)).await;
+    stays_unlinked(&bob, &ann).await;
+}
+
+/// The failing run's order: the memory linked the device before the host's entry was there and before it was turned off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_memorys_own_link_closes_when_the_device_is_turned_off() {
+    let (ann, bob) = two().await;
+    remembers(&bob, &ann, ann.addr);
+    until("the memory links", || linked(&bob, &ann)).await;
+    // Reached by nothing but the memory's link: the entry's own endpoint answers nobody.
+    let id = bob.links.add_peer(entry(&ann, None, LinkMode::Always));
+    assert!(linked(&bob, &ann));
+    bob.links.set_mode(id, LinkMode::Off);
+    until("it closes", || !linked(&bob, &ann)).await;
+    stays_unlinked(&bob, &ann).await;
+
+    bob.links.set_mode(id, LinkMode::Always);
+    until("wanted again, the memory links it", || linked(&bob, &ann)).await;
+}
+
+/// Turned off again and again as soon as it links: whichever step the memory's redial is at, waking, waiting or
+/// dialling, the device stays unlinked once off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn off_holds_at_whatever_step_the_redial_is() {
+    let (ann, bob) = two().await;
+    let id = bob
+        .links
+        .add_peer(entry(&ann, Some(ann.addr), LinkMode::Off));
+    remembers(&bob, &ann, ann.addr);
+    for round in 0..12u64 {
+        bob.links.set_mode(id, LinkMode::Always);
+        until("on, it links", || linked(&bob, &ann)).await;
+        bob.links.set_mode(id, LinkMode::Off);
+        tokio::time::sleep(Duration::from_millis(round * 15)).await;
+        bob.links.set_mode(id, LinkMode::Always);
+        tokio::time::sleep(Duration::from_millis(round * 3)).await;
+        bob.links.set_mode(id, LinkMode::Off);
+        until("off, it closes", || !linked(&bob, &ann)).await;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(900) {
+            assert!(!linked(&bob, &ann), "round {round}: linked while off");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// Turned off while the memory's handshake is on its way: the dial that completes makes no link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_memory_dial_in_its_handshake_when_the_device_is_turned_off_makes_no_link() {
+    let (ann, bob) = two().await;
+    let slow = Slow::to(ann.addr).await;
+    let id = bob.links.add_peer(entry(&ann, None, LinkMode::Always));
+    remembers(&bob, &ann, slow.addr);
+    slow.dialled().await;
+    bob.links.set_mode(id, LinkMode::Off);
+    slow.let_through();
+    stays_unlinked(&bob, &ann).await;
+}
+
+/// Turned off once the memory's dial is admitted, before its link is in the table: the closing found no link yet, and
+/// the link finds the mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_memory_dial_admitted_when_the_device_is_turned_off_is_closed() {
+    let (ann, bob) = two().await;
+    let id = bob.links.add_peer(entry(&ann, None, LinkMode::Always));
+    bob.gate.shut();
+    remembers(&bob, &ann, ann.addr);
+    until("the dial is admitted", || bob.gate.holds()).await;
+    bob.links.set_mode(id, LinkMode::Off);
+    bob.gate.open();
+    until("ann sees no link either", || {
+        !linked(&bob, &ann) && !linked(&ann, &bob)
+    })
+    .await;
+    stays_unlinked(&bob, &ann).await;
+}
+
+/// An on-demand device is not dialled from memory while nothing needs it; its link is the host's entry's, which closes
+/// it once idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_memory_keeps_no_on_demand_link_up() {
+    let (ann, bob) = two().await;
+    let mode = LinkMode::OnDemand {
+        idle: Duration::from_secs(1),
+    };
+    let id = bob.links.add_peer(entry(&ann, Some(ann.addr), mode));
+    remembers(&bob, &ann, ann.addr);
+    stays_unlinked(&bob, &ann).await;
+    bob.links.set_active(true);
+    until("active, it links", || is_the_hosts(&bob, id)).await;
+    bob.links.set_active(false);
+    until("idle, it closes", || !linked(&bob, &ann)).await;
+    stays_unlinked(&bob, &ann).await;
+}
+
+/// A standby relay is not dialled from memory while a more preferred one is linked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_memory_dials_no_standby_relay() {
+    let home = Home::new();
+    let first = device(&home, "/node/first", true, Vec::new()).await;
+    let second = device(&home, "/node/second", true, Vec::new()).await;
+    let relay = |d: &Device, preference| PeerSpec {
+        relay_use: Some(RelayUse {
+            source: RelaySource::User,
+            preference,
+        }),
+        ..entry(d, Some(d.addr), LinkMode::Always)
+    };
+    let peers = vec![relay(&first, 0), relay(&second, 1)];
+    let bob = device(&home, "/member/bob", false, peers).await;
+    until("the preferred relay links", || linked(&bob, &first)).await;
+    remembers(&bob, &second, second.addr);
+    stays_unlinked(&bob, &second).await;
+    first.links.shutdown().await.unwrap();
+    until("the second stands in", || linked(&bob, &second)).await;
+}
+
+/// What the host wants and cannot dial itself is still linked from memory, as the host's own link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wanted_device_with_no_endpoint_is_linked_from_memory() {
+    let (ann, bob) = two().await;
+    let id = bob.links.add_peer(entry(&ann, None, LinkMode::Always));
+    remembers(&bob, &ann, ann.addr);
+    until("linked, as the host's entry", || is_the_hosts(&bob, id)).await;
+}
+
+// ---- one link a device --------------------------------------------------------------------------
+
+/// What made the second link of the failing run: a code's dial to a device whose own entry links it meanwhile. The host's
+/// link stays, the code's dial has what it asked for, and the memory keeps no device the host lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_codes_dial_does_not_take_the_place_of_the_hosts_link() {
+    let (ann, bob) = two().await;
+    remember(&bob, Shelf::default());
+    let slow = Slow::to(ann.addr).await;
+    let dial = tokio::spawn({
+        let (links, key, at) = (Arc::clone(&bob.links), ann.key, slow.addr);
+        async move {
+            links
+                .dial_by_key(key, Some(n(ANN)), vec![at], LONG, Vec::new())
+                .await
+        }
+    });
+    slow.dialled().await;
+    let id = bob
+        .links
+        .add_peer(entry(&ann, Some(ann.addr), LinkMode::Always));
+    until("the host's entry links", || is_the_hosts(&bob, id)).await;
+    let link = faces(&bob, &ann);
+    slow.let_through();
+    dial.await.unwrap().expect("linked is what it asked for");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(faces(&bob, &ann), link, "the host's link was replaced");
+    assert!(is_the_hosts(&bob, id));
+    assert_eq!(memory_of(&bob, &ann), None, "the host lists it");
+
+    bob.links.set_mode(id, LinkMode::Off);
+    until("off, it closes", || !linked(&bob, &ann)).await;
+    stays_unlinked(&bob, &ann).await;
+}
+
+/// The same the other way round: the code's dial linked first. The link is the host's entry's, and off closes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_codes_dial_to_a_device_the_host_lists_makes_the_hosts_link() {
+    let (ann, bob) = two().await;
+    remember(&bob, Shelf::default());
+    let id = bob.links.add_peer(entry(&ann, None, LinkMode::Always));
+    bob.links
+        .dial_by_key(ann.key, Some(n(ANN)), vec![ann.addr], LONG, Vec::new())
+        .await
+        .unwrap();
+    assert!(is_the_hosts(&bob, id), "{:#?}", bob.links.report());
+    let link = faces(&bob, &ann);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(faces(&bob, &ann), link, "it was dialled a second time");
+    assert_eq!(memory_of(&bob, &ann), None, "the host lists it");
+    bob.links.set_mode(id, LinkMode::Off);
+    until("off, it closes", || !linked(&bob, &ann)).await;
+    stays_unlinked(&bob, &ann).await;
+}
+
+/// A code's dial to a device the host turned off is refused in words that say so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_codes_dial_to_a_device_that_is_off_is_refused_saying_so() {
+    let (ann, bob) = two().await;
+    bob.links
+        .add_peer(entry(&ann, Some(ann.addr), LinkMode::Off));
+    let refused = bob
+        .links
+        .dial_by_key(ann.key, Some(n(ANN)), vec![ann.addr], LONG, Vec::new())
+        .await
+        .expect_err("it is off");
+    assert!(refused.text.contains("off"), "{refused:?}");
+    stays_unlinked(&bob, &ann).await;
+}
+
+/// The review's M1: a first contact names a device by a code's word and may reach another. Neither the one named nor the
+/// one reached is linked when it is off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_contact_links_no_device_that_is_off() {
+    let home = Home::new();
+    let ann = device(&home, "/member/ann", true, Vec::new()).await;
+    let hub = device(&home, "/node/hub", true, Vec::new()).await;
+    let bob = device(&home, "/member/bob", false, Vec::new()).await;
+    // The hub links Bob by his key, so what refuses is Bob.
+    hub.links.add_peer(PeerSpec {
+        key: Some(bob.key),
+        ..PeerSpec::default()
+    });
+    let first = async || {
+        let routes = vec![n("/home/member/ann/32=intro")];
+        bob.links.dial_first(n(ANN), hub.addr, LONG, routes).await
+    };
+    let off = bob.links.add_peer(entry(&ann, None, LinkMode::Off));
+    let refused = first().await.expect_err("the device named is off");
+    assert!(refused.text.contains("off"), "{refused:?}");
+    bob.links.remove_peer(off);
+
+    let off = bob.links.add_peer(entry(&hub, None, LinkMode::Off));
+    let refused = first().await.expect_err("the device reached is off");
+    assert!(refused.text.contains("off"), "{refused:?}");
+    stays_unlinked(&bob, &hub).await;
+    bob.links.set_mode(off, LinkMode::Always);
+    first().await.expect("on, it links");
+    bob.links.set_mode(off, LinkMode::Off);
+    until("off, it closes", || !linked(&bob, &hub)).await;
+}
+
+/// The review's H2: a first contact shows its party nothing of this device, so its link is not the host's entry's, which
+/// is one that knows this device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_contacts_link_is_not_the_hosts() {
+    let (ann, bob) = two().await;
+    let id = bob.links.add_peer(entry(&ann, None, LinkMode::Always));
+    // Ann takes Bob for a stranger, whom she links while an offer of hers is open: here she expects his key.
+    ann.links.add_peer(PeerSpec {
+        key: Some(bob.key),
+        ..PeerSpec::default()
+    });
+    let first = bob
+        .links
+        .dial_first(n(ANN), ann.addr, LONG, vec![n("/home/member/ann/32=intro")])
+        .await
+        .unwrap();
+    assert!(first.added.is_some(), "the dial's own link");
+    assert!(!is_the_hosts(&bob, id), "{:#?}", bob.links.report());
+}
+
+/// The review's H1: a link is the host's entry's only when it passes as that entry's: here the entry uses the device as a
+/// relay, and the namespace lets no member be one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_memorys_link_is_not_a_relays_when_the_device_may_not_relay() {
+    let (ann, bob) = two().await;
+    let id = bob.links.add_peer(PeerSpec {
+        relay_use: Some(RelayUse {
+            source: RelaySource::User,
+            preference: 0,
+        }),
+        ..entry(&ann, None, LinkMode::Always)
+    });
+    remembers(&bob, &ann, ann.addr);
+    until("the memory links", || linked(&bob, &ann)).await;
+    assert!(!is_the_hosts(&bob, id), "{:#?}", bob.links.report());
+}
+
+/// The review's M4: of two entries for one device, the link is one's that wants it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_entries_the_one_that_wants_the_link_has_it() {
+    let (ann, bob) = two().await;
+    bob.links
+        .add_peer(entry(&ann, Some(ann.addr), LinkMode::Off));
+    let wants = bob.links.add_peer(entry(&ann, None, LinkMode::Always));
+    remembers(&bob, &ann, ann.addr);
+    until("linked", || linked(&bob, &ann)).await;
+    assert!(is_the_hosts(&bob, wants), "{:#?}", bob.links.report());
+}
+
+/// The review's M3: an entry dialled once is not over because it was turned off: turned on, it links again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_dialled_once_links_again_when_it_is_turned_on() {
+    let (ann, bob) = two().await;
+    let id = bob.links.add_peer(PeerSpec {
+        persistent: false,
+        ..entry(&ann, Some(ann.addr), LinkMode::Always)
+    });
+    for _ in 0..5 {
+        until("on, it links", || is_the_hosts(&bob, id)).await;
+        bob.links.set_mode(id, LinkMode::Off);
+        until("off, it closes", || !linked(&bob, &ann)).await;
+        bob.links.set_mode(id, LinkMode::Always);
+    }
+    until("on, it links", || is_the_hosts(&bob, id)).await;
+}
+
+/// The review's M2: a relay holds nothing for a device it turned off, nor wakes it: asleep already, or linked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_turned_off_is_not_held_for() {
+    let home = Home::new();
+    let relay = device(&home, "/node/relay", true, Vec::new()).await;
+    let peers = vec![PeerSpec {
+        hold: true,
+        ..entry(&relay, Some(relay.addr), LinkMode::Off)
+    }];
+    let bob = device(&home, "/member/bob", false, peers).await;
+    let to_relay = bob.links.report().links[0].peer.unwrap();
+    let asleep = || {
+        let links = relay.links.report().links;
+        links.iter().any(|l| l.asleep.is_some())
+    };
+    bob.links.connect(to_relay);
+    until("bob links", || linked(&relay, &bob)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    bob.links.disconnect(to_relay);
+    until("bob sleeps", asleep).await;
+    let id = relay.links.add_peer(entry(&bob, None, LinkMode::Off));
+    until("turned off, he is held for no more", || !asleep()).await;
+
+    relay.links.set_mode(id, LinkMode::Always);
+    bob.links.connect(to_relay);
+    until("on, he links", || linked(&relay, &bob)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    relay.links.set_mode(id, LinkMode::Off);
+    until("off, his link closes", || !linked(&relay, &bob)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!asleep(), "{:#?}", relay.links.report());
+}
+
+// ---- what the device does -----------------------------------------------------------------------
+
+/// A device turned off is refused when it dials in, dials again and comes from another address; turned on, it links.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_is_off_is_refused_when_it_dials_in() {
+    let home = Home::new();
+    let ann = device(&home, "/member/ann", true, Vec::new()).await;
+    let peers = vec![entry(&ann, Some(ann.addr), LinkMode::Always)];
+    let bob = device(&home, "/member/bob", false, peers).await;
+    until("bob dials in", || linked(&ann, &bob)).await;
+    let id = ann.links.add_peer(entry(&bob, None, LinkMode::Off));
+    until("off, his link closes", || !linked(&ann, &bob)).await;
+    stays_unlinked(&ann, &bob).await;
+    bob.links.network_changed(None);
+    stays_unlinked(&ann, &bob).await;
+    ann.links.set_mode(id, LinkMode::Always);
+    bob.links.network_changed(None);
+    until("on, he links", || linked(&ann, &bob)).await;
+}
+
+/// A direct path is a link too: it closes when the device is turned off, and none is punched while it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_direct_path_closes_and_is_not_made_again_while_the_device_is_off() {
+    let home = Home::new();
+    let relay = device(&home, "/node/relay", true, Vec::new()).await;
+    let to_relay = || {
+        vec![PeerSpec {
+            relay_use: Some(RelayUse {
+                source: RelaySource::User,
+                preference: 0,
+            }),
+            ..entry(&relay, Some(relay.addr), LinkMode::Always)
+        }]
+    };
+    let ann = device(&home, "/member/ann", false, to_relay()).await;
+    let bob = device(&home, "/member/bob", false, to_relay()).await;
+    until("a direct path by membership", || {
+        linked(&ann, &bob) && linked(&bob, &ann)
+    })
+    .await;
+    bob.links.add_peer(entry(&ann, None, LinkMode::Off));
+    until("off, it closes", || !linked(&bob, &ann)).await;
+    stays_unlinked(&bob, &ann).await;
+    ann.links.network_changed(None);
+    stays_unlinked(&bob, &ann).await;
+}

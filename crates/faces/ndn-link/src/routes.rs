@@ -360,6 +360,7 @@ mod tests {
         Admitted {
             fingerprint: KeyFingerprint([0; 32]),
             identities: identity.into_iter().collect(),
+            proved: Vec::new(),
             peer: peer.map(PeerId),
             enrollment,
             quota: None,

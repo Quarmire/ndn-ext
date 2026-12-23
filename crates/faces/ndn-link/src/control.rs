@@ -11,7 +11,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
-use ndn_face_quic::{CloseReason, Reachability};
+use ndn_face_quic::{CloseReason, KeyFingerprint, Reachability};
 use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::Name;
 use ndn_packet::nack::NackReason;
@@ -129,6 +129,7 @@ impl Links {
             self.run_peer(id, &peer);
         }
         self.reselect_relays();
+        self.wanted_changed();
         id
     }
 
@@ -149,7 +150,8 @@ impl Links {
         );
     }
 
-    /// Change when peer `id`'s link is up.
+    /// Change when peer `id`'s link is up. Turned [`Off`](LinkMode::Off), the device has no link, whoever made or makes
+    /// it: this entry, the link memory, a code's dial or the device itself.
     pub fn set_mode(&self, id: PeerId, mode: LinkMode) {
         if !self.peers.update(id, |p| p.mode = mode) {
             return;
@@ -157,6 +159,8 @@ impl Links {
         self.route_demand(id);
         self.ctl(id).kick();
         self.reselect_relays();
+        self.wanted_changed();
+        self.direct.kick();
     }
 
     /// The host asks for peer `id`'s link now (whatever its mode): it is
@@ -167,6 +171,8 @@ impl Links {
         ctl.failing.store(false, Ordering::SeqCst);
         ctl.kick();
         self.reselect_relays();
+        self.wanted_changed();
+        self.direct.kick();
     }
 
     /// The host no longer asks for peer `id`'s link: an `off` link closes
@@ -177,6 +183,7 @@ impl Links {
         ctl.asked.store(false, Ordering::SeqCst);
         ctl.poke();
         self.reselect_relays();
+        self.wanted_changed();
     }
 
     /// Whether the host is active (an app in the foreground): while it is,
@@ -196,6 +203,115 @@ impl Links {
                 }
             }
         }
+        self.wanted_changed();
+    }
+
+    /// The host changed which links it wants: a device it turned off keeps none, whoever made it, and the link memory
+    /// looks again at whom it dials.
+    pub(crate) fn wanted_changed(&self) {
+        for (key, devices, peer) in self.table.linked_devices() {
+            if let Some(off) = self.link_off(&key, &devices, peer) {
+                self.table.close(&key, CloseReason::Asleep, &off.text);
+            }
+        }
+        self.turn_away_sleepers();
+        if let Some(memory) = self.memory.get() {
+            memory.wake_all();
+        }
+    }
+
+    /// Whether peer `id` is an entry of the host's: one it listed, or a relay a namespace of its advertises. The others
+    /// are what this library dials as: a code's ([`dial_by_key`](Self::dial_by_key), [`dial_first`](Self::dial_first);
+    /// they alone have `unidentified_routes`) and the link memory's.
+    pub(crate) fn is_hosts(&self, id: PeerId) -> bool {
+        self.peers
+            .get(id)
+            .is_some_and(|p| !p.remembered && p.unidentified_routes.is_none())
+    }
+
+    /// The host's entries for the device with key `key` (`None`: not known), or with one of the names `devices`.
+    fn hosts_entries(
+        &self,
+        key: Option<&KeyFingerprint>,
+        devices: &[&Name],
+    ) -> Vec<(PeerId, Arc<PeerSpec>)> {
+        let mut entries = self.peers.iter();
+        entries.retain(|(id, p)| {
+            let named = p.device.as_ref().is_some_and(|d| devices.contains(&d));
+            let keyed = key.is_some() && p.key.as_ref() == key;
+            (named || keyed) && self.is_hosts(*id)
+        });
+        entries
+    }
+
+    /// Whether the host has an entry for the device with key `key` or named `device`.
+    pub(crate) fn hosts_list(&self, key: &KeyFingerprint, device: &Name) -> bool {
+        !self.hosts_entries(Some(key), &[device]).is_empty()
+    }
+
+    /// The host's entry a link to the device with key `key`, which proved the names `devices`, may be a link of: it
+    /// expects that key, or one of those names and no key; one that wants the link before one that does not.
+    pub(crate) fn hosts_entry(&self, key: &KeyFingerprint, devices: &[&Name]) -> Option<PeerId> {
+        let mut entries = self.hosts_entries(Some(key), devices);
+        entries.retain(|(_, p)| p.key.is_none_or(|expected| expected == *key));
+        let wants = |(id, p): &&(PeerId, Arc<PeerSpec>)| self.wants_link(*id, p, &self.ctl(*id));
+        entries
+            .iter()
+            .find(wants)
+            .or(entries.first())
+            .map(|(id, _)| *id)
+    }
+
+    /// That the host turned the device with key `key`, or named one of `devices`, off (each entry it has for it is, and
+    /// none is asked for), in words for either side: it has no link then, whichever side dials it and whichever entry
+    /// the dial is made as (ndn-link §16.1).
+    pub(crate) fn turned_off(
+        &self,
+        key: Option<&KeyFingerprint>,
+        devices: &[&Name],
+    ) -> Option<LinkDetail> {
+        let entries = self.hosts_entries(key, devices);
+        let (_, first) = entries.first()?;
+        let off =
+            |(id, p): &(PeerId, Arc<PeerSpec>)| p.mode == LinkMode::Off && !self.ctl(*id).asked();
+        entries
+            .iter()
+            .all(off)
+            .then(|| LinkDetail::new(code::DOWN_OFF, TURNED_OFF).with("peer", &first.label))
+    }
+
+    /// [`turned_off`](Self::turned_off), for the link of peer `made_as` to the device with key `key` that proved
+    /// `proved`: that device is, or the one a code named, whom the party at its address need not be.
+    pub(crate) fn link_off(
+        &self,
+        key: &KeyFingerprint,
+        proved: &[Name],
+        made_as: Option<PeerId>,
+    ) -> Option<LinkDetail> {
+        let proved: Vec<&Name> = proved.iter().collect();
+        self.turned_off(Some(key), &proved).or_else(|| {
+            let made_as = self.peers.get(made_as?)?;
+            made_as.unidentified_routes.as_ref()?;
+            self.turned_off(None, &[made_as.device.as_ref()?])
+        })
+    }
+
+    /// Why the link memory leaves the device with key `key`, named `device`, alone now: the host has entries for it, and
+    /// none wants its link (its mode, or a relay not chosen). `None`: one does, or the host has none.
+    pub(crate) fn unwanted(&self, key: &KeyFingerprint, device: &Name) -> Option<String> {
+        if let Some(off) = self.turned_off(Some(key), &[device]) {
+            return Some(off.text);
+        }
+        let entries = self.hosts_entries(Some(key), &[device]);
+        let (_, first) = entries.first()?;
+        let wanted = |(id, p): &(PeerId, Arc<PeerSpec>)| self.wants_link(*id, p, &self.ctl(*id));
+        (!entries.iter().any(wanted)).then(|| {
+            format!(
+                "{} is not to be linked now (it links on demand, or is a relay not needed now): it is dialled when it \
+                 is",
+                first.label
+            )
+        })
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -441,6 +557,9 @@ pub(crate) fn activity(handle: &ndn_face_quic::LinkHandle, side_routed: bool) ->
     let side = handle.side_stats();
     datagrams + side.stream_tx_bytes + side.stream_rx_bytes
 }
+
+/// What both devices are told of a link that is off on this one.
+pub(crate) const TURNED_OFF: &str = "this device turned its link off; it links again when asked";
 
 /// The close of a link this device no longer wants: to sleep, or released.
 pub(crate) fn release(handle: &ndn_face_quic::LinkHandle, asleep: bool, text: &str) {

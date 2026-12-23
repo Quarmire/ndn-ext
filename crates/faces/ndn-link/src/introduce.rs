@@ -432,6 +432,7 @@ impl Links {
         Some(Admitted {
             fingerprint,
             identities: Vec::new(),
+            proved: Vec::new(),
             peer: None,
             enrollment: Some(Enrollment::Introduction(Surface(surface))),
             quota: None,
@@ -679,6 +680,9 @@ impl Links {
         if self.table.is_linked(&key) {
             return Ok(());
         }
+        if let Some(off) = self.turned_off(Some(&key), device.as_ref().as_slice()) {
+            return Err(off);
+        }
         let id = self.peers.add(PeerSpec {
             label,
             key: Some(key),
@@ -754,6 +758,9 @@ impl Links {
         if !self.is_online() {
             return Err(crate::online::offline_detail());
         }
+        if let Some(off) = self.turned_off(None, &[&device]) {
+            return Err(off);
+        }
         let socket = self.endpoint_for(addr).map_err(|e| {
             LinkDetail::new(
                 code::DIAL_FAILED,
@@ -811,11 +818,8 @@ impl Links {
             .insert(id, FirstContactState::default());
         match self.establish(hs, Origin::Dialed(id)).await {
             Ok(_handle) => {
-                self.keep_dialled(id);
-                Ok(FirstContact {
-                    key,
-                    added: Some(id),
-                })
+                let added = self.keep_dialled(id).then_some(id);
+                Ok(FirstContact { key, added })
             }
             // Another dial of this device to the same key came up first (the same as above).
             Err(e) if link_exists(&e.detail) && self.table.is_linked(&key) => {
@@ -832,8 +836,16 @@ impl Links {
 
     /// Peer `id`, added by a dial by key, has its link: keep it as a peer
     /// that is not persistent, dialled again by its key at the address it
-    /// was dialled at while the link drops, until that ends.
-    fn keep_dialled(self: &Arc<Self>, id: PeerId) {
+    /// was dialled at while the link drops, until that ends. `false` when the
+    /// link is not its own: the host has an entry for the device, whose link it
+    /// is, and the peer is forgotten.
+    fn keep_dialled(self: &Arc<Self>, id: PeerId) -> bool {
+        let key = self.peers.get(id).and_then(|p| p.key);
+        let linked = key.is_some_and(|key| self.table.is_linked(&key));
+        if linked && self.table.link_to(id).is_none() {
+            self.forget_dialled(id);
+            return false;
+        }
         let ctl = self.ctl(id);
         let weak = Arc::downgrade(self);
         self.spawn(async move {
@@ -842,6 +854,7 @@ impl Links {
                 links.forget_dialled(id);
             }
         });
+        true
     }
 
     /// Peer `id`, added by [`dial_by_key`](Self::dial_by_key), is over.

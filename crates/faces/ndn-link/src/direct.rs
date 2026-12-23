@@ -387,11 +387,16 @@ impl Links {
         best_first(out, &ours)
     }
 
-    /// Why direct paths with an admitted device are off, if they are: its
-    /// peer entry says `direct = false`, or the link policy of each
+    /// Why direct paths with an admitted device are off, if they are: the
+    /// host turned the device off, its peer entry says `direct = false`, or
+    /// the link policy of each
     /// namespace it was admitted in turns them off or does not pair its role
     /// with this device's (one namespace that pairs them is enough).
     pub(crate) fn direct_off(&self, admitted: &Admitted) -> Option<LinkDetail> {
+        let proved: Vec<&Name> = admitted.proved.iter().collect();
+        if let Some(off) = self.turned_off(Some(&admitted.fingerprint), &proved) {
+            return Some(off);
+        }
         let peer = admitted.peer.and_then(|i| self.peers.get(i));
         if let Some(p) = &peer
             && !p.direct
@@ -646,7 +651,10 @@ impl Links {
             );
             return Duration::MAX;
         }
-        if let Some(why) = self.pair_off(&target.device) {
+        let off = self
+            .turned_off(target.key.as_ref(), &[&target.device])
+            .or_else(|| self.pair_off(&target.device));
+        if let Some(why) = off {
             self.direct.state(whom, DirectState::Off, why, None);
             return Duration::from_secs(60);
         }

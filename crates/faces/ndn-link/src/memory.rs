@@ -1377,12 +1377,15 @@ impl Memory {
                     return;
                 };
                 // A peer the host lists, and a relay a namespace advertises,
-                // have their entries: the host keeps them. The peers this
-                // device dialled by a code's hint, and its own redials, are
-                // in `introduced`.
+                // have their entries: the host keeps them, whichever entry this
+                // link was dialled as. The peers this device dialled by a code's
+                // hint, and its own redials, are in `introduced`.
                 if let Some(id) = peer
                     && !links.introduced.lock().contains_key(id)
                 {
+                    return;
+                }
+                if links.hosts_list(key, device) {
                     return;
                 }
                 let known = self.record(key);
@@ -1502,6 +1505,16 @@ async fn redial_loop(
             }
             continue;
         }
+        // The host's entry for the device says when it is linked, not this record.
+        if let Some(why) = links.unwanted(&key, &record.device) {
+            *state.lock() = RememberedState::NotDialled { why };
+            links.end_remembered_peer(&key);
+            drop(links);
+            if !pause(Some(RECHECK)).await {
+                break;
+            }
+            continue;
+        }
         if memory.dial_list(&record).is_empty() {
             *state.lock() = RememberedState::WaitingForAddress;
             links.watch_next_remembered(&key, Next::WaitingForAddress);
@@ -1532,6 +1545,7 @@ async fn redial_loop(
             || !links.is_online()
             || links.table.is_linked(&key)
             || not_redialled(links.as_ref(), &key, &record.device, record.origin).is_some()
+            || links.unwanted(&key, &record.device).is_some()
         {
             continue;
         }
@@ -1542,10 +1556,17 @@ async fn redial_loop(
         let outcome = links.dial_race(id, key, &addresses, DIAL_WITHIN).await;
         drop(turn);
         match outcome {
-            Ok(_) if memory.is_linked(&key) => {
+            // The dial's link, or one that came up during it and stays.
+            Ok(_) | Err(_) if memory.is_linked(&key) => {
+                // The host has an entry for the device: the link is its.
+                if links.table.link_to(id).is_none() {
+                    links.end_remembered_peer(&key);
+                }
                 backoff.reset();
                 continue;
             }
+            // No longer wanted by when it was done: the top of the loop says why.
+            Err(_) if links.unwanted(&key, &record.device).is_some() => continue,
             Ok(_) => {
                 // Up and gone again at once: not a link to hammer.
                 let wait = backoff.after_failure(false);
