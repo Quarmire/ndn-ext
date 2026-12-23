@@ -1,5 +1,7 @@
 //! The ring carrier: a one-writer, many-reader broadcast ring as a [`Transport`], for channel
 //! frames between processes of one host (docs/specs/channel.md, the carrier a face must provide).
+//! Linux only: the ring's wake is an eventfd that no reader ever reads (SHAPES-RING §3.1), and its
+//! seals are memfd seals (`channel.md` §13.12 item 19a).
 //!
 //! A [`RingFace`] is one end of a [`BroadcastWriter`]/[`BroadcastReader`] ring
 //! ([`spsc`](crate::spsc)): the sender's process **offers** the ring ([`RingFace::offer`]) and a
@@ -1314,8 +1316,9 @@ impl Transport for RingFace {
         }
     }
 
-    /// A reader takes the ring's stream lane's frames through [`recv_side_stream`]
-    /// (Transport::recv_side_stream) and not through `recv_bytes`, which is the datagram lane's.
+    /// A reader takes the ring's stream lane's frames through
+    /// [`recv_side_stream`](Transport::recv_side_stream) and not through `recv_bytes`, which is the
+    /// datagram lane's.
     fn side_stream_lane(&self) -> bool {
         matches!(self.end, End::Reader { .. })
     }

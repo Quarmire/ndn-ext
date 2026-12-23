@@ -578,7 +578,7 @@ pub struct LinkScope {
     /// dropped, with a Congestion Nack as for any rate. `None`: only `rate`.
     pub interests: Option<RateLimit>,
     /// A bound on the bytes of answers (Data, Nacks and their fragments) this
-    /// side sends the peer, counted in [`ScopeState::sending`] (`burst` must be
+    /// side sends the peer, counted in `ScopeState::sending` (`burst` must be
     /// at least the largest frame). An answer over it is dropped, so what a
     /// peer can make this side send is bounded by more than what it asks in
     /// Interests. `None`: no bound.

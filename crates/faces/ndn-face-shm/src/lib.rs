@@ -25,15 +25,9 @@
 #[cfg(unix)]
 pub mod spsc;
 
-/// The ring carrier: the broadcast ring as a face, and what it is found, gated and served by.
-/// Linux only: the ring's wake is an eventfd that no reader ever reads (SHAPES-RING §3.1), and its
-/// seals are memfd seals (`channel.md` §13.12 item 19a).
 #[cfg(target_os = "linux")]
 pub mod ring_carrier;
 
-/// The directory a ring's control socket lives in, `$XDG_RUNTIME_DIR/ndn/ring/`: validated (owned
-/// by this user, mode `0700`, no symlinks) and created when absent; refused, not defaulted, when it
-/// cannot be made safe.
 #[cfg(target_os = "linux")]
 pub mod ring_dir;
 

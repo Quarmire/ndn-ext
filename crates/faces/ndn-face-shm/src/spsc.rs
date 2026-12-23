@@ -33,7 +33,7 @@
 //! check. The total order prevents the producer from missing a sleeping
 //! consumer.
 //!
-//! **Room protocol** (R14): a producer that finds its ring full spins [`ROOM_SPIN_ITERS`] looks, then
+//! **Room protocol** (R14): a producer that finds its ring full spins `ROOM_SPIN_ITERS` looks, then
 //! stores `room_wait` (`SeqCst`), looks again, and awaits its **room pipe**, whose write end only
 //! the consumer holds. After each pop that finds a record the consumer loads `room_wait`
 //! (`Relaxed`, no fence on the success path) and, if it is set, clears it and writes one octet; a
@@ -43,7 +43,7 @@
 //! can leave the producer parked while slots are free until that next pop (liveness only: the
 //! producer is waiting for a reader that is not reading).
 //! Several producers of one end may wait at once, and one octet answers them all: the waiter that
-//! reads it wakes the others in the process ([`RoomPipe`]), since the pipe itself reports no edge
+//! reads it wakes the others in the process (`RoomPipe`), since the pipe itself reports no edge
 //! once the octet is gone.
 //! The pipe also reports the consumer's death the moment its process ends (EOF), which ends the
 //! wait with a named error. There is **no timing rule**: a stall is back pressure, and a caller
@@ -1451,7 +1451,7 @@ fn nonce() -> std::io::Result<[u8; 32]> {
 /// The whole of one handshake on a control socket — connect, mutual authentication, and
 /// the hand-over of the fds — may take this long, **on either end**. A peer that is
 /// silent, or answers a byte at a time, is dropped when it passes; the listener serves
-/// the others meanwhile (see [`Handoff`]), and a client whose owner is silent gets an
+/// the others meanwhile (see `Handoff`), and a client whose owner is silent gets an
 /// error that says so instead of waiting for ever.
 pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -2173,7 +2173,7 @@ fn note_unauthorized(gate: &mut UnauthGate, peer: Peer, what: &str) {
 /// connector can't consume the one-shot handoff (the accept-until-authorized
 /// hardening), and neither can an authorized one that leaves before taking the fds:
 /// the handoff is spent only by a hand-over that succeeded. Unauthorized attempts are
-/// bounded **per peer credential** ([`UnauthGate`]) and every handshake by
+/// bounded **per peer credential** (`UnauthGate`) and every handshake by
 /// [`HANDSHAKE_TIMEOUT`], run apart from the accept loop: a peer that connects and
 /// says nothing delays no one.
 pub async fn serve_fd_handoff(
@@ -3332,7 +3332,7 @@ impl Transport for SpscFace {
     /// The next packet of the a2e ring. A peer that corrupts the ring's cursors, or writes a
     /// record with user flags, closes the face (`Err(Closed)`, the reason in
     /// [`closed_reason`](SpscFace::closed_reason)); a peer that keeps the ring full does not hold
-    /// the thread: every [`POPS_PER_YIELD`]-th packet yields to the runtime.
+    /// the thread: every `POPS_PER_YIELD`-th packet yields to the runtime.
     async fn recv_bytes(&self) -> Result<Bytes, FaceError> {
         let rec = self.recv_flagged().await?;
         self.ndn_record(rec)
@@ -4046,7 +4046,7 @@ impl SpscHandle {
     }
 
     /// Completes when [`datagram_room`](Self::datagram_room) holds: waits on the room pipe
-    /// ([`await_room`]), no timing rule. `Closed` when the handle is cancelled or the engine's
+    /// (`await_room`), no timing rule. `Closed` when the handle is cancelled or the engine's
     /// process ended.
     pub async fn datagram_ready(&self) -> Result<(), SideRefused> {
         if self.datagram_room() {
@@ -4081,7 +4081,7 @@ impl SpscHandle {
     /// before it reads on (at most `STREAM_HOLD_MAX` per sink, channel.md §14.4), so a stream
     /// frame is never dropped for want of room and the sender is held instead. Ends `Closed`
     /// when the handle is cancelled (the connection to the forwarder ended) or the engine's
-    /// process ended. The wait is on the lane's room pipe and costs no core ([`await_room`]).
+    /// process ended. The wait is on the lane's room pipe and costs no core (`await_room`).
     pub async fn send_stream(&self, frame: &[u8]) -> Result<(), SideRefused> {
         loop {
             match self.try_send_stream(frame) {

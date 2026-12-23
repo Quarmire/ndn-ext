@@ -95,7 +95,7 @@ pub(crate) fn smoothed_rate(rate: f64, inst: f64, dt: Duration) -> f64 {
 /// stated. The link's transport configuration sets it (`endpoint::transport_config`, so a
 /// connection's buffer is this size whichever way it was made), and what the headroom is
 /// measured against is derived from it, as `queued` is this less
-/// `datagram_send_buffer_space()` less [`DATAGRAM_RECORD`]. (It is quinn's own default too; a
+/// `datagram_send_buffer_space()` less `DATAGRAM_RECORD`. (It is quinn's own default too; a
 /// test pins that.)
 pub const DATAGRAM_SEND_BUFFER: usize = 1024 * 1024;
 
@@ -241,7 +241,7 @@ pub struct SideStats {
     /// in again.
     pub record_buffers: u64,
     pub record_buffers_reused: u64,
-    /// Octets of idle record buffers the link holds now (at most [`RECORD_POOL_BYTES`]; empty
+    /// Octets of idle record buffers the link holds now (at most `RECORD_POOL_BYTES`; empty
     /// within two seconds of no record being read).
     pub record_idle_bytes: u64,
 }

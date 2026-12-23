@@ -113,7 +113,7 @@ struct Counters {
     passes: AtomicU64,
 }
 
-/// A ring's carrier. See the [module](self).
+/// A ring's carrier: one ring's face as the carrier of a channel's frames.
 pub struct RingCarrier {
     name: Name,
     /// The channel's id: the route the ring is bound under, or, for a ring an attached app made,

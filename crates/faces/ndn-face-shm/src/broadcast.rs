@@ -1155,14 +1155,14 @@ impl BroadcastReader {
     }
 
     /// Fix the reader's spin at `looks` looks before it parks, in place of the adaptive rule
-    /// ([`SpinRule`]). A reader that spins for as long as frames arrive apart never parks and is
+    /// (`SpinRule`). A reader that spins for as long as frames arrive apart never parks and is
     /// woken in under a microsecond, at a core's cost; one that parks costs the writer a wake per
     /// frame. The bench's `RG_SPIN` sets this to measure the table of SHAPES-RING §3.7.
     pub fn set_spin(&self, looks: u32) {
         self.spin.fix(looks);
     }
 
-    /// Return the reader to the adaptive spin rule ([`SpinRule`]), the default.
+    /// Return the reader to the adaptive spin rule (`SpinRule`), the default.
     pub fn set_adaptive_spin(&self) {
         self.spin.adapt();
     }
@@ -1632,12 +1632,12 @@ fn hand_over(
 /// processes, and at most one live reader holds the slot. Each consumer gets a fresh registry page
 /// and liveness socket via [`BroadcastWriter::register_consumer_as`] and the ring's wake and room
 /// eventfds; the six fds ride one `SCM_RIGHTS` message and the registry index and role follow as five
-/// bytes. Unauthorized connectors are bounded per process ([`UnauthGate`](super::UnauthGate), never a
+/// bytes. Unauthorized connectors are bounded per process (`UnauthGate`, never a
 /// uid as a whole: the uid is the ring's only legitimate population): one process over its bound is
 /// refused while the others are still served.
 ///
 /// Each connection's handshake and hand-over run apart from this loop (at most
-/// [`HANDOVERS_MAX`] hand-overs at once) and are bounded by
+/// `HANDOVERS_MAX` hand-overs at once) and are bounded by
 /// [`HANDSHAKE_TIMEOUT`](super::HANDSHAKE_TIMEOUT), so a peer that connects and says nothing, or
 /// that authenticates and then says nothing, delays no one but itself. **A failure with one
 /// connection never ends the loop**: a reader that leaves after authenticating, a socket that fails

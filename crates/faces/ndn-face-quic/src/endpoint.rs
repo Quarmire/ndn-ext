@@ -34,7 +34,7 @@ const SERVER_NAME: &str = "ndn-link";
 /// the kernel's default of 208 KiB holds about 90, and each datagram it drops there costs the
 /// asker a re-expression timer. 4 MiB holds a window of 128 pieces several times over. It is
 /// asked of the one socket of an endpoint, not of each connection (whose datagram queues keep
-/// quinn's default: [`transport_config`]).
+/// quinn's default: `transport_config`).
 pub const LINK_SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 
 /// Transport settings of every link of an endpoint.
