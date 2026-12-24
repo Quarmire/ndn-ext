@@ -24,8 +24,9 @@ pub(crate) struct LinkSocket {
     /// empties them.
     pollers: Mutex<Vec<Weak<Mutex<Writable>>>>,
     /// The most segments one GSO transmit may hold (see
-    /// `LinkEndpoint::from_socket`), at most what the system takes.
-    max_transmit_segments: usize,
+    /// `LinkEndpoint::from_socket`). The system's own limit is asked each
+    /// time: quinn's socket lowers it to one when a batch is refused.
+    max_segments: usize,
     max_receive_segments: usize,
     may_fragment: bool,
 }
@@ -45,7 +46,7 @@ fn released() -> io::Error {
 impl LinkSocket {
     pub(crate) fn new(inner: Arc<dyn AsyncUdpSocket>, max_segments: usize) -> Self {
         Self {
-            max_transmit_segments: inner.max_transmit_segments().min(max_segments),
+            max_segments,
             max_receive_segments: inner.max_receive_segments(),
             may_fragment: inner.may_fragment(),
             inner: RwLock::new(Some(inner)),
@@ -136,7 +137,10 @@ impl AsyncUdpSocket for LinkSocket {
     }
 
     fn max_transmit_segments(&self) -> usize {
-        self.max_transmit_segments
+        self.open()
+            .as_ref()
+            .map_or(1, |socket| socket.max_transmit_segments())
+            .min(self.max_segments)
     }
 
     fn max_receive_segments(&self) -> usize {
@@ -173,11 +177,24 @@ impl UdpPoller for LinkPoller {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     /// A socket that never has room to send; its pollers hold it, as quinn's do.
     #[derive(Debug)]
-    struct Full;
+    struct Full {
+        /// The segments the system takes in one GSO transmit now.
+        segments: AtomicUsize,
+    }
+
+    impl Full {
+        fn taking(segments: usize) -> Arc<Full> {
+            Arc::new(Full {
+                segments: AtomicUsize::new(segments),
+            })
+        }
+    }
 
     #[derive(Debug)]
     struct NeverWritable(#[allow(dead_code)] Arc<Full>);
@@ -206,13 +223,32 @@ mod tests {
         fn local_addr(&self) -> io::Result<SocketAddr> {
             Ok(SocketAddr::from(([127, 0, 0, 1], 1)))
         }
+        fn max_transmit_segments(&self) -> usize {
+            self.segments.load(Ordering::Relaxed)
+        }
+    }
+
+    /// quinn's socket stops batching (one segment a transmit) when the kernel
+    /// or the network card refuses a batch, and QUIC must see that at its next
+    /// transmit: a batch sent after it is lost whole.
+    #[test]
+    fn the_batch_limit_is_the_systems_now_and_at_most_the_links() {
+        let system = Full::taking(64);
+        let socket = LinkSocket::new(Arc::clone(&system) as Arc<dyn AsyncUdpSocket>, 10);
+        assert_eq!(socket.max_transmit_segments(), 10, "the link's own bound");
+        system.segments.store(1, Ordering::Relaxed);
+        assert_eq!(
+            socket.max_transmit_segments(),
+            1,
+            "the system refused a batch"
+        );
     }
 
     /// A sender waiting for room neither keeps the socket open nor waits for
     /// ever: the release takes the socket from it and wakes it.
     #[tokio::test]
     async fn a_release_takes_the_socket_from_a_waiting_sender_and_wakes_it() {
-        let full = Arc::new(Full);
+        let full = Full::taking(1);
         let gone = Arc::downgrade(&full);
         let socket = Arc::new(LinkSocket::new(full, 1));
         let mut poller = Arc::clone(&socket).create_io_poller();

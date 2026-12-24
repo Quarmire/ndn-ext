@@ -245,6 +245,32 @@ async fn after_shutdown_the_links_address_can_be_bound_at_once_while_the_links_a
     );
 }
 
+/// Links that are shutting down dial nothing more, from the moment they tell
+/// their peers: a socket opened after that would link a device that is never
+/// told of the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn links_that_are_shutting_down_open_no_dial_socket() {
+    let cancel = CancellationToken::new();
+    let (_dialer, listener) = pair((49, 50), false, &cancel).await;
+    until("the link is up", || {
+        !listener.sink.link_faces.lock().is_empty()
+    })
+    .await;
+    let mut shutdown = std::pin::pin!(listener.links.shutdown());
+    assert!(
+        futures::poll!(shutdown.as_mut()).is_pending(),
+        "it waits for the peer to be told"
+    );
+    // The host's socket is IPv4: this family needs a dial-only one.
+    let refused = listener
+        .links
+        .endpoint_for("[::1]:6367".parse().unwrap())
+        .err()
+        .expect("a dial socket was opened during the shutdown");
+    assert!(refused.to_string().contains("shut"), "{refused}");
+    shutdown.await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_shutdown_no_face_or_route_of_an_up_link_is_left_in_the_running_engine() {
     let cancel = CancellationToken::new();
