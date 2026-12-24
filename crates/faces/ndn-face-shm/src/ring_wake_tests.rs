@@ -709,23 +709,36 @@ fn p50(v: &[u64]) -> u64 {
 /// another (the writer no longer serialises four wakes), and the reader did not park for them (the
 /// mechanism: a reader that parks pays the kernel's wake). Best of three attempts: the machine is
 /// shared and a descheduled thread costs one attempt, not the property.
+///
+/// The writer and every reader are busy for the whole run, so each needs a core: with fewer than
+/// five cores only the one reader is held to its gates, and on a single core there is nothing to
+/// measure.
 #[test]
 fn under_steady_paced_traffic_one_reader_waits_about_a_microsecond_and_four_agree_within_two() {
     const N: u32 = 5_000;
     const WARM: u32 = 500;
     let gap = Duration::from_micros(20);
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if cores < 2 {
+        eprintln!("skipped: the writer and a reader each need a core, and there is one");
+        return;
+    }
+    let readers = if cores < 5 { 0 } else { 4 };
+    if readers == 0 {
+        eprintln!("four readers at once skipped: they and the writer need five cores, not {cores}");
+    }
     let mut last = String::new();
     for attempt in 0..3 {
         let one = paced_run(1, N, WARM, gap);
-        let four = paced_run(4, N, WARM, gap);
+        let four = paced_run(readers, N, WARM, gap);
         let p_one = p50(&one[0].latencies);
         let p_four: Vec<u64> = four.iter().map(|s| p50(&s.latencies)).collect();
-        let spread = p_four.iter().max().unwrap() - p_four.iter().min().unwrap();
+        let spread = p_four.iter().max().unwrap_or(&0) - p_four.iter().min().unwrap_or(&0);
         let parks = one[0].parks + four.iter().map(|s| s.parks).sum::<u64>();
         last = format!(
-            "attempt {attempt}: one reader p50 {p_one} ns, four readers p50 {p_four:?} ns (spread \
-             {spread} ns), {parks} parks in {} frames",
-            5 * N
+            "attempt {attempt}: one reader p50 {p_one} ns, {readers} readers p50 {p_four:?} ns \
+             (spread {spread} ns), {parks} parks in {} frames",
+            (1 + readers) * N as usize
         );
         // A spin catches the frame in about a microsecond or under (the bench's gate, 0.2 µs pinned);
         // this test runs unpinned beside others, so it bounds the p50 at 4 µs, half of what a parked

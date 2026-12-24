@@ -21,5 +21,10 @@ retries = 1
 period = "120s"
 terminate-after = 2
 
+# It times threads that spin for the whole run, so no other test may run beside it.
+[[profile.ci.overrides]]
+filter = "package(ndn-face-shm) and test(under_steady_paced_traffic)"
+threads-required = "num-test-threads"
+
 [profile.ci.junit]
 path = "junit.xml"
