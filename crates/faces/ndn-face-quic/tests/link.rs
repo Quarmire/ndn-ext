@@ -812,6 +812,55 @@ async fn a_closed_link_tells_why() {
     );
 }
 
+/// A closed endpoint has let go of its socket when `close` returns, its links' handles and faces
+/// still held; the peer was told why before that; and the endpoint refuses what is asked of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_endpoint_has_told_its_peer_let_go_of_its_address_and_refuses_what_is_asked() {
+    let dialer = endpoint(ed_key(1), false);
+    let listener = endpoint(ed_key(2), true);
+    let (a, b) = link(&dialer, &listener).await;
+    let (at, peer) = (addr(&listener), addr(&dialer));
+    listener
+        .close(CloseReason::Shutdown, "the device is going", T)
+        .await;
+    std::net::UdpSocket::bind(at).expect("the address is free as soon as `close` returned");
+    match tokio::time::timeout(T, a.handle.closed()).await.unwrap() {
+        LinkError::Refused { reason, text } => {
+            assert_eq!(reason, Some(CloseReason::Shutdown));
+            assert_eq!(text, "the device is going");
+        }
+        other => panic!("expected the close reason, got {other}"),
+    }
+
+    assert!(b.face.recv_bytes().await.is_err());
+    assert!(listener.accept().await.is_none());
+    assert!(listener.connect(peer, None).await.is_err());
+    assert!(listener.send_probe(peer, &[7; 8]).await.is_err());
+    assert!(listener.local_addr().is_err());
+    let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let other_at = other.local_addr().unwrap();
+    assert!(listener.rebind(other).is_err());
+    std::net::UdpSocket::bind(other_at).expect("a refused socket is not kept");
+    // Closing again is no more than that.
+    listener.close(CloseReason::Shutdown, "again", T).await;
+}
+
+/// The socket an endpoint moved off, which quinn reads until a packet comes on the new one, goes
+/// with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_endpoint_lets_go_of_the_socket_it_moved_off_too() {
+    let dialer = endpoint(ed_key(1), false);
+    let first = addr(&dialer);
+    dialer
+        .rebind(std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+        .unwrap();
+    let second = addr(&dialer);
+    dialer.close(CloseReason::Shutdown, "done", T).await;
+    for at in [first, second] {
+        std::net::UdpSocket::bind(at).expect("free as soon as `close` returned");
+    }
+}
+
 /// What a hostile peer puts in a close reason: a forged log line, a terminal
 /// escape, a bidi override, a zero-width character, and a page of words.
 fn hostile_text() -> String {

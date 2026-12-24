@@ -88,6 +88,7 @@ mod message;
 mod probe;
 mod scope;
 mod side;
+mod socket;
 mod text;
 mod verify;
 

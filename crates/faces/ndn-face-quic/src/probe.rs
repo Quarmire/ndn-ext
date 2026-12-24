@@ -25,6 +25,7 @@ use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::sync::mpsc;
 
 use crate::message::PathSession;
+use crate::socket::LinkSocket;
 
 /// Length of a probe datagram.
 pub const PROBE_LEN: usize = 24;
@@ -105,7 +106,7 @@ impl Drop for ProbeWatch {
 
 /// The link socket as QUIC sees it: every datagram but probes.
 pub(crate) struct ProbeSocket {
-    inner: Arc<dyn AsyncUdpSocket>,
+    inner: Arc<LinkSocket>,
     tap: Arc<ProbeTap>,
 }
 
@@ -118,11 +119,17 @@ impl fmt::Debug for ProbeSocket {
 }
 
 impl ProbeSocket {
-    pub(crate) fn new(inner: Arc<dyn AsyncUdpSocket>, tap: Arc<ProbeTap>) -> Self {
+    pub(crate) fn new(inner: Arc<LinkSocket>, tap: Arc<ProbeTap>) -> Self {
         Self { inner, tap }
     }
 
-    /// Send the probe of `session` to `to`, once the socket is writable.
+    /// Close the socket ([`LinkSocket::release`]).
+    pub(crate) fn release(&self) {
+        self.inner.release();
+    }
+
+    /// Send the probe of `session` to `to`, once the socket is writable. An
+    /// error once the socket is released.
     pub(crate) async fn send_probe(&self, to: SocketAddr, session: &PathSession) -> io::Result<()> {
         let probe = encode_probe(session);
         let destination = match (self.inner.local_addr()?.ip(), to.ip()) {
@@ -140,7 +147,7 @@ impl ProbeSocket {
         };
         let mut poller = Arc::clone(&self.inner).create_io_poller();
         loop {
-            match self.inner.try_send(&transmit) {
+            match self.inner.send(&transmit) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)).await?;
                 }

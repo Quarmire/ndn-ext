@@ -289,8 +289,11 @@ impl Links {
 
     /// Tell every linked device that this one is shutting down.
     /// The link memory ([`Links::remember`]) is written to its store first.
-    /// Then everything stops: on return no task of these links runs, and no
-    /// face or route of a link is left with the host's [`FaceSink`]. The
+    /// Then everything stops: on return no task of these links runs, no
+    /// face or route of a link is left with the host's [`FaceSink`], and
+    /// every socket of the links is closed, whoever still holds these links:
+    /// the address of the host's link socket can be bound again
+    /// ([`LinkEndpoint::close`]). The links dial nothing after it. The
     /// host's token given to [`Links::start`] is not cancelled.
     ///
     /// [`ShutdownRefused`] when called from a task of these links (a
@@ -308,6 +311,13 @@ impl Links {
             endpoint.close(CloseReason::Shutdown, text, grace).await;
         }
         self.tasks.stop().await;
+        // A task may have made a dial-only socket meanwhile; none is made now.
+        let late: Vec<_> = self.dialers.lock().drain().map(|(_, e)| e).collect();
+        for endpoint in late {
+            endpoint
+                .close(CloseReason::Shutdown, text, Duration::ZERO)
+                .await;
+        }
         Ok(())
     }
 
@@ -789,7 +799,7 @@ impl Links {
     /// that address family (so the other device sees one address for this
     /// one, the one the host bound), else a dial-only socket per family on
     /// an address the system picks (which accepts only the direct paths of
-    /// its punches).
+    /// its punches). None once the links stopped.
     pub(crate) fn endpoint_for(
         self: &Arc<Self>,
         addr: SocketAddr,
@@ -805,6 +815,10 @@ impl Links {
         let mut dialers = self.dialers.lock();
         if let Some(endpoint) = dialers.get(&v4) {
             return Ok(Arc::clone(endpoint));
+        }
+        // Under the lock: `shutdown` cancels, then takes the sockets made.
+        if self.tasks.cancel_token().is_cancelled() {
+            return Err(LinkError::Connect("the links were shut down".into()));
         }
         let bind: SocketAddr = if v4 {
             SocketAddr::from(([0, 0, 0, 0], 0))

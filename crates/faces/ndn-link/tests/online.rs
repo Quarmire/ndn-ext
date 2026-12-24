@@ -959,12 +959,12 @@ async fn no_port_is_kept_when_the_addresses_are_not() {
             ..on_this_machine()
         },
     );
-    ann.links.shutdown().await.unwrap();
     assert_eq!(
         ann.endpoint.local_addr().unwrap().port(),
         first,
         "not moved"
     );
+    ann.links.shutdown().await.unwrap();
     assert_eq!(
         *shelf.port.lock(),
         None,

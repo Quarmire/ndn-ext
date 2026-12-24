@@ -339,25 +339,17 @@ impl Durable {
 
     /// The listening socket: on a port the system picks the first time, on the
     /// same one at every restart, at the address the device is at now.
-    async fn bind(&self) -> Arc<LinkEndpoint> {
-        let port = *self.port.lock();
-        let at = *self.at.lock();
-        for _ in 0..100 {
-            match LinkEndpoint::bind(
-                SocketAddr::new(at, port),
-                Arc::clone(&self.parts.link_key),
-                &self.parts.transport,
-                true,
-            ) {
-                Ok(socket) => {
-                    *self.port.lock() = socket.local_addr().unwrap().port();
-                    return Arc::new(socket);
-                }
-                Err(_) if port != 0 => tokio::time::sleep(Duration::from_millis(100)).await,
-                Err(e) => panic!("cannot bind a link socket: {e}"),
-            }
-        }
-        panic!("the listening port {port} is not free ten seconds after the device stopped");
+    fn bind(&self) -> Arc<LinkEndpoint> {
+        let addr = SocketAddr::new(*self.at.lock(), *self.port.lock());
+        let socket = LinkEndpoint::bind(
+            addr,
+            Arc::clone(&self.parts.link_key),
+            &self.parts.transport,
+            true,
+        )
+        .unwrap_or_else(|e| panic!("cannot bind the link socket at {addr}: {e}"));
+        *self.port.lock() = socket.local_addr().unwrap().port();
+        Arc::new(socket)
     }
 }
 
@@ -390,16 +382,7 @@ impl Embedded {
         self.links.shutdown().await.unwrap();
         self.node.shutdown();
         self.cancel.cancel();
-        let durable = Arc::clone(&self.durable);
-        drop(self);
-        let (at, port) = (*durable.at.lock(), *durable.port.lock());
-        for _ in 0..100 {
-            if std::net::UdpSocket::bind((at, port)).is_ok() {
-                return durable;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        panic!("port {port} is not free ten seconds after the device stopped");
+        Arc::clone(&self.durable)
     }
 
     /// Stop and start again over what the device kept, where it is now.
@@ -503,7 +486,7 @@ async fn boot(durable: &Arc<Durable>, faulty: bool) -> Embedded {
     for ctx in durable.validator.keyring().contexts() {
         ndn_namespace::sync_group::carry(&engine, ctx.namespace());
     }
-    let socket = durable.bind().await;
+    let socket = durable.bind();
     let addr = socket.local_addr().unwrap();
     let cancel = CancellationToken::new();
     let skew = Arc::new(AtomicU64::new(0));

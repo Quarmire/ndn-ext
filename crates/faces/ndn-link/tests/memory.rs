@@ -333,33 +333,23 @@ impl Durable {
     }
 
     /// The listening socket: on a port the system picks the first time, on
-    /// the same one at a restart (the old socket may take a moment to go).
-    async fn bind(&self) -> Arc<LinkEndpoint> {
+    /// the same one at a restart.
+    fn bind(&self) -> Arc<LinkEndpoint> {
         let port = if self.fresh_port.load(Ordering::SeqCst) {
             0
         } else {
             *self.port.lock()
         };
-        for _ in 0..100 {
-            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-            match LinkEndpoint::bind(
-                addr,
-                Arc::clone(&self.parts.link_key),
-                &self.parts.transport,
-                true,
-            ) {
-                Ok(socket) => {
-                    *self.port.lock() = socket.local_addr().unwrap().port();
-                    return Arc::new(socket);
-                }
-                Err(e) if port != 0 => {
-                    let _ = e;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(e) => panic!("cannot bind a link socket: {e}"),
-            }
-        }
-        panic!("the listening port {port} is not free ten seconds after the device stopped");
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let socket = LinkEndpoint::bind(
+            addr,
+            Arc::clone(&self.parts.link_key),
+            &self.parts.transport,
+            true,
+        )
+        .unwrap_or_else(|e| panic!("cannot bind the link socket at {addr}: {e}"));
+        *self.port.lock() = socket.local_addr().unwrap().port();
+        Arc::new(socket)
     }
 }
 
@@ -460,7 +450,7 @@ async fn boot(durable: &Arc<Durable>, setup: Setup) -> Embedded {
         ndn_namespace::sync_group::carry(&engine, ctx.namespace());
     }
     let socket = if setup.listen {
-        Some(durable.bind().await)
+        Some(durable.bind())
     } else {
         None
     };
@@ -1509,20 +1499,13 @@ async fn a_store_cannot_make_this_device_dial_loopback_or_link_local_addresses()
     );
 }
 
-/// The device stops and its port is free again (the old socket may take a
-/// moment to go).
+/// The device stops, and its port is free as soon as its links are down.
 async fn stopped(ann: Embedded, port: u16) {
     ann.links.shutdown().await.unwrap();
+    std::net::UdpSocket::bind(("127.0.0.1", port))
+        .unwrap_or_else(|e| panic!("port {port} is not free though the links are down: {e}"));
     ann.node.shutdown();
     ann.cancel.cancel();
-    drop(ann);
-    for _ in 0..100 {
-        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("port {port} is not free ten seconds after the device stopped");
 }
 
 /// The link memory's note `key` in a node's store (ndn-link `DeviceMemory`).
@@ -1596,12 +1579,12 @@ async fn the_listening_port_survives_a_restart_in_the_devices_notes_and_goes_whe
         persist_addresses: false,
         ..on_this_machine()
     });
-    ann.links.shutdown().await.unwrap();
     assert_eq!(
         ann.endpoint.as_ref().unwrap().local_addr().unwrap().port(),
         picked,
         "the kept port is not used when addresses are not kept"
     );
+    ann.links.shutdown().await.unwrap();
     assert_eq!(kept_port(&ann), None, "the note is removed");
 }
 

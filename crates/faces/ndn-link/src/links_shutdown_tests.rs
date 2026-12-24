@@ -1,7 +1,8 @@
 //! [`Links::shutdown`] on real forwarder engines (ndn-link.md §6.4): once it
 //! returns, no face or route of a link is left in the engine that keeps
 //! running, a link that was coming up included; it leaves the host's token
-//! alone; and it is refused, saying why, from a task of the links.
+//! alone; it leaves no socket of the links bound; and it is refused, saying
+//! why, from a task of the links.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -217,6 +218,31 @@ async fn pair(seeds: (u8, u8), hold: bool, cancel: &CancellationToken) -> (Devic
     )
     .await;
     (dialer, listener)
+}
+
+/// A host that stops its links and starts them again listens where it did:
+/// the address is free when `shutdown` returns, with the links still held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_shutdown_the_links_address_can_be_bound_at_once_while_the_links_are_held() {
+    let cancel = CancellationToken::new();
+    let (dialer, listener) = pair((47, 48), false, &cancel).await;
+    until("the link is up", || {
+        !dialer.sink.link_faces.lock().is_empty() && !listener.sink.link_faces.lock().is_empty()
+    })
+    .await;
+    let dial_only: Vec<_> = dialer.links.dialers.lock().values().cloned().collect();
+    let dialled_from = dial_only[0].local_addr().unwrap();
+
+    listener.links.shutdown().await.unwrap();
+    let addr = listener.addr.as_ref().unwrap();
+    std::net::UdpSocket::bind(addr).expect("the listener's address is free");
+
+    dialer.links.shutdown().await.unwrap();
+    std::net::UdpSocket::bind(dialled_from).expect("the dial-only socket is closed too");
+    assert!(
+        dialer.links.endpoint_for(addr.parse().unwrap()).is_err(),
+        "links that were shut down open no socket"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

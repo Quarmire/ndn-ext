@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use rustls::crypto::CryptoProvider;
@@ -18,6 +18,7 @@ use crate::key::{KeyFingerprint, LinkKey, LinkKeySource};
 use crate::link::{Direction, Handshaken, LinkError};
 use crate::message::{CloseReason, PathSession};
 use crate::probe::{ProbeSocket, ProbeTap, ProbeWatch};
+use crate::socket::LinkSocket;
 use crate::verify::{DialerKeyVerifier, KeyResolver, ListenerKeyVerifier, Presented};
 
 /// ALPN of the link protocol. A listener speaking anything else (an older
@@ -385,11 +386,21 @@ struct Expected {
     windows: usize,
 }
 
+/// The sockets of an endpoint: the one it uses, and those it moved off that
+/// quinn may still read (it keeps the last one until a packet arrives on the
+/// new one).
+struct Sockets {
+    current: Arc<ProbeSocket>,
+    left: Vec<Weak<ProbeSocket>>,
+    /// Closed ([`LinkEndpoint::close`]): it takes no socket again.
+    closed: bool,
+}
+
 /// A link endpoint: one UDP socket that dials links and, when bound as a
 /// listener, accepts them.
 pub struct LinkEndpoint {
     endpoint: quinn::Endpoint,
-    socket: Mutex<Arc<ProbeSocket>>,
+    sockets: Mutex<Sockets>,
     probes: Arc<ProbeTap>,
     key: Arc<dyn LinkKeySource>,
     transport: Arc<quinn::TransportConfig>,
@@ -403,7 +414,7 @@ pub struct LinkEndpoint {
     expected: Arc<Mutex<Expected>>,
     /// Whether inbound attempts are taken at all ([`set_accepting`](Self::set_accepting)).
     accepting: AtomicBool,
-    /// Segments one GSO batch may hold ([`SegmentCap`]), fixed by `path_mtu_max`.
+    /// Segments one GSO batch may hold ([`LinkSocket`]), fixed by `path_mtu_max`.
     gso_segments: usize,
 }
 
@@ -469,7 +480,11 @@ impl LinkEndpoint {
         )?;
         Ok(Self {
             endpoint,
-            socket: Mutex::new(socket),
+            sockets: Mutex::new(Sockets {
+                current: socket,
+                left: Vec::new(),
+                closed: false,
+            }),
             probes,
             key,
             transport,
@@ -484,8 +499,13 @@ impl LinkEndpoint {
         })
     }
 
+    /// The address of the socket; an error once the endpoint is closed.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.endpoint.local_addr()
+    }
+
+    fn sockets(&self) -> MutexGuard<'_, Sockets> {
+        self.sockets.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn is_listening(&self) -> bool {
@@ -573,9 +593,10 @@ impl LinkEndpoint {
     }
 
     /// Send the probe of a punch's `session` to `to` from this socket.
-    /// Delivery is best effort, like any UDP datagram's.
+    /// Delivery is best effort, like any UDP datagram's. An error once the
+    /// endpoint is closed.
     pub async fn send_probe(&self, to: SocketAddr, session: &PathSession) -> std::io::Result<()> {
-        let socket = Arc::clone(&self.socket.lock().unwrap_or_else(PoisonError::into_inner));
+        let socket = Arc::clone(&self.sockets().current);
         socket.send_probe(to, session).await
     }
 
@@ -694,22 +715,54 @@ impl LinkEndpoint {
     }
 
     /// Move the endpoint to another socket (an address change of this
-    /// device): its links migrate with it.
+    /// device): its links migrate with it. An error, and `socket` closed,
+    /// once the endpoint is closed.
     pub fn rebind(&self, socket: std::net::UdpSocket) -> std::io::Result<()> {
+        let mut sockets = self.sockets();
+        if sockets.closed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "the link endpoint is closed",
+            ));
+        }
         size_buffers(&socket);
         let wrapped = wrap_socket(socket, Arc::clone(&self.probes), self.gso_segments)?;
         self.endpoint
             .rebind_abstract(Arc::clone(&wrapped) as Arc<dyn quinn::AsyncUdpSocket>)?;
-        *self.socket.lock().unwrap_or_else(PoisonError::into_inner) = wrapped;
+        let left = std::mem::replace(&mut sockets.current, wrapped);
+        sockets.left.retain(|s| s.strong_count() > 0);
+        sockets.left.push(Arc::downgrade(&left));
         Ok(())
     }
 
-    /// Close every link with `reason` and wait (up to `grace`) until the
-    /// peers were told.
+    /// Close the endpoint for good: close every link with `reason`, wait (up
+    /// to `grace`) until the peers were told, then close the socket. On
+    /// return the address can be bound again, whoever still holds this
+    /// endpoint or a handle of one of its links (a socket the host gave and
+    /// kept a duplicate of stays bound by that duplicate). Closing the socket
+    /// waits for nothing, so `grace` bounds the call.
+    ///
+    /// A closed endpoint dials nothing, accepts nothing
+    /// ([`accept`](Self::accept) ends), sends no probe and takes no other
+    /// socket ([`rebind`](Self::rebind)): each is refused.
     pub async fn close(&self, reason: CloseReason, text: &str, grace: Duration) {
         self.endpoint
             .close(quinn::VarInt::from_u32(reason.code()), text.as_bytes());
-        let _ = tokio::time::timeout(grace, self.endpoint.wait_idle()).await;
+        if tokio::time::timeout(grace, self.endpoint.wait_idle())
+            .await
+            .is_err()
+        {
+            tracing::debug!(
+                target: "face.quic",
+                "a link was still closing after {grace:?}: its peer may not have been told"
+            );
+        }
+        let mut sockets = self.sockets();
+        sockets.closed = true;
+        sockets.current.release();
+        for left in sockets.left.drain(..).filter_map(|s| s.upgrade()) {
+            left.release();
+        }
     }
 
     fn client_config(
@@ -844,61 +897,18 @@ fn size_buffers(socket: &std::net::UdpSocket) {
     }
 }
 
-/// quinn's socket for `socket`, under the probe tap and with GSO batches of at most
-/// `gso_segments` segments.
+/// quinn's socket for `socket`, under the probe tap, with GSO batches of at most
+/// `gso_segments` segments, and ours to close.
 fn wrap_socket(
     socket: std::net::UdpSocket,
     probes: Arc<ProbeTap>,
     gso_segments: usize,
 ) -> std::io::Result<Arc<ProbeSocket>> {
     let udp = quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket)?;
-    let capped = Arc::new(SegmentCap {
-        inner: udp,
-        max_segments: gso_segments,
-    });
-    Ok(Arc::new(ProbeSocket::new(capped, probes)))
-}
-
-/// The socket with the segments of one GSO transmit bounded (see `from_socket`).
-#[derive(Debug)]
-struct SegmentCap {
-    inner: Arc<dyn quinn::AsyncUdpSocket>,
-    max_segments: usize,
-}
-
-impl quinn::AsyncUdpSocket for SegmentCap {
-    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
-        Arc::clone(&self.inner).create_io_poller()
-    }
-
-    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
-        self.inner.try_send(transmit)
-    }
-
-    fn poll_recv(
-        &self,
-        cx: &mut std::task::Context,
-        bufs: &mut [std::io::IoSliceMut<'_>],
-        meta: &mut [quinn::udp::RecvMeta],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        self.inner.poll_recv(cx, bufs, meta)
-    }
-
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.inner.local_addr()
-    }
-
-    fn max_transmit_segments(&self) -> usize {
-        self.inner.max_transmit_segments().min(self.max_segments)
-    }
-
-    fn max_receive_segments(&self) -> usize {
-        self.inner.max_receive_segments()
-    }
-
-    fn may_fragment(&self) -> bool {
-        self.inner.may_fragment()
-    }
+    Ok(Arc::new(ProbeSocket::new(
+        Arc::new(LinkSocket::new(udp, gso_segments)),
+        probes,
+    )))
 }
 
 fn transport_config(
