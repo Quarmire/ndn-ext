@@ -21,7 +21,7 @@ use ndn_sync::{NeighborAdvance, SvsLocal, SvsLocalError, decode_svs_data};
 use ndn_transport::FaceId;
 use parking_lot::Mutex;
 
-use crate::protocols::dv::fetches::{FetchTracker, known};
+use crate::protocols::dv::fetches::{FetchTracker, known, refuse_far_ahead};
 use crate::protocols::dv::signing::DvTrustHandle;
 use crate::protocols::dv::tlv::Advertisement;
 
@@ -114,6 +114,10 @@ pub struct SyncReceipt {
 struct FaceBinding {
     face_id: FaceId,
     is_active: bool,
+    /// The newest `(boot, seq)` that came by this face.
+    number: (u64, u64),
+    /// The face went down: whichever the neighbour comes back on takes over.
+    gone: bool,
     /// Updated by [`DvSync::update_face`] on every receipt; drives
     /// dead-neighbour detection.
     last_seen: Instant,
@@ -269,6 +273,11 @@ impl DvSync {
         self.fetches.start(&self.svs, neighbor)
     }
 
+    /// A neighbour whose queued fetch to start now.
+    pub fn next_fetch(&self) -> Option<Name> {
+        self.fetches.next()
+    }
+
     /// Record that `adv`'s advertisement was fetched and applied.
     pub fn mark_fetched(&self, adv: &NeighborAdvance) {
         self.fetches.applied(adv);
@@ -345,6 +354,7 @@ impl DvSync {
         self.trust
             .check(&data, &entry.name)
             .map_err(DvSyncError::Refused)?;
+        refuse_far_ahead([&entry]).map_err(DvSyncError::Refused)?;
         // It carries no time: one of before a restart verifies for good, and
         // whoever kept it could draw the neighbour's routes to its own face.
         if known(&self.svs, &entry.name) > Some((entry.boot, entry.seq)) {
@@ -355,7 +365,8 @@ impl DvSync {
         }
 
         let is_active = kind == SyncKind::Active;
-        let face_change = self.update_face(&entry.name, incoming_face, is_active);
+        let number = (entry.boot, entry.seq);
+        let face_change = self.update_face(&entry.name, incoming_face, is_active, number);
         // A newer state, or one whose fetch failed: fetch it, unless queued.
         self.svs.apply_entry(&entry);
         Ok(SyncReceipt {
@@ -368,55 +379,65 @@ impl DvSync {
         })
     }
 
-    /// Mirrors `ndnd/dv/table/neighbor_table.go::RecvPing`. Returns a
-    /// [`FaceChange`] if the binding moved or `None` if unchanged (or
-    /// skipped because an active binding shadows a passive sync).
-    fn update_face(&self, neighbor: &Name, face_id: FaceId, is_active: bool) -> Option<FaceChange> {
+    /// Bind `neighbor` to the face its Sync Interest came by. Returns a
+    /// [`FaceChange`] if that is another face than before.
+    ///
+    /// As in `ndnd/dv/table/neighbor_table.go::RecvPing` an active binding
+    /// shadows passive syncs from elsewhere. Unlike there, a live binding
+    /// moves only with a newer number: a Sync Interest can be recorded and
+    /// sent again, as active if it was passive, which nothing signed says.
+    fn update_face(
+        &self,
+        neighbor: &Name,
+        face_id: FaceId,
+        is_active: bool,
+        number: (u64, u64),
+    ) -> Option<FaceChange> {
         let mut faces = self.faces.write().expect("DvSync::faces poisoned");
-        match faces.get_mut(neighbor) {
-            Some(binding) => {
-                // Active binding shadows passive pings entirely
-                // (no face update, no freshness bump).
-                if binding.is_active && !is_active {
-                    return None;
-                }
-                let now = Instant::now();
-                binding.last_seen = now;
-                if binding.face_id != face_id || binding.is_active != is_active {
-                    let old_face = Some(binding.face_id);
-                    binding.face_id = face_id;
-                    binding.is_active = is_active;
-                    Some(FaceChange {
-                        neighbor: neighbor.clone(),
-                        old_face,
-                        new_face: face_id,
-                        now_active: is_active,
-                    })
-                } else {
-                    None
-                }
+        let mut old_face = None;
+        if let Some(binding) = faces.get_mut(neighbor) {
+            let newer = number > binding.number;
+            if binding.face_id == face_id && !binding.gone {
+                binding.last_seen = Instant::now();
+                binding.number = number;
+                binding.is_active |= is_active && newer;
+                return None;
             }
-            None => {
-                faces.insert(
-                    neighbor.clone(),
-                    FaceBinding {
-                        face_id,
-                        is_active,
-                        last_seen: Instant::now(),
-                    },
-                );
-                Some(FaceChange {
-                    neighbor: neighbor.clone(),
-                    old_face: None,
-                    new_face: face_id,
-                    now_active: is_active,
-                })
+            let shadowed = binding.is_active && !is_active;
+            if !binding.gone && (shadowed || !newer) {
+                return None;
             }
+            old_face = Some(binding.face_id);
+        }
+        faces.insert(
+            neighbor.clone(),
+            FaceBinding {
+                face_id,
+                is_active,
+                number,
+                gone: false,
+                last_seen: Instant::now(),
+            },
+        );
+        Some(FaceChange {
+            neighbor: neighbor.clone(),
+            old_face,
+            new_face: face_id,
+            now_active: is_active,
+        })
+    }
+
+    /// `face` went down: the neighbours bound to it are bound to the next
+    /// they are heard on, or time out.
+    pub fn face_down(&self, face: FaceId) {
+        let mut faces = self.faces.write().expect("DvSync::faces poisoned");
+        for binding in faces.values_mut().filter(|b| b.face_id == face) {
+            binding.gone = true;
         }
     }
 
     /// Names of neighbours whose `last_seen` is older than
-    /// `now - dead_interval`. Caller drops the face binding via
+    /// `now - dead_interval`. Caller drops the binding via
     /// [`Self::forget_neighbor`] and clears RIB routes through them.
     pub fn dead_neighbors(&self, now: Instant, dead_interval: Duration) -> Vec<Name> {
         let faces = self.faces.read().expect("DvSync::faces poisoned");
@@ -429,12 +450,14 @@ impl DvSync {
 
     /// Drop all that is known of `neighbor`, whose routes the caller drops,
     /// as the reference does: its next Sync Interest makes it a neighbour
-    /// anew at any `(boot, seq)`, its clock having perhaps gone back.
-    pub fn forget_neighbor(&self, neighbor: &Name) {
+    /// anew at any `(boot, seq)`, its clock having perhaps gone back. Returns
+    /// the face it was bound to.
+    pub fn forget_neighbor(&self, neighbor: &Name) -> Option<FaceId> {
         let mut faces = self.faces.write().expect("DvSync::faces poisoned");
-        faces.remove(neighbor);
+        let binding = faces.remove(neighbor);
         self.svs.forget(neighbor);
         self.fetches.forget(neighbor);
+        binding.map(|b| b.face_id)
     }
 }
 
@@ -712,6 +735,7 @@ mod tests {
         let r1 = fresh("/r1", 100);
         r1.publish_next();
         let passive_wire = r1.build_sync_interest(SyncKind::Passive).unwrap();
+        r1.publish_next();
         let active_wire = r1.build_sync_interest(SyncKind::Active).unwrap();
 
         // First, passive bind on face 9.
@@ -720,7 +744,7 @@ mod tests {
             .unwrap();
         assert_eq!(r2.neighbor_face(&name("/r1")), Some((FaceId(9), false)));
 
-        // Now an active sync on face 7 — should win.
+        // Now a newer active sync on face 7 — should win.
         let receipt = r2
             .process_sync_interest(&active_wire, FaceId(7), SyncKind::Active)
             .unwrap();
@@ -741,7 +765,9 @@ mod tests {
         let _ = r2
             .process_sync_interest(&passive_wire, FaceId(9), SyncKind::Passive)
             .unwrap();
-        // Same neighbour, different passive face — face_change emitted.
+        // A newer one on a different passive face — face_change emitted.
+        r1.publish_next();
+        let passive_wire = r1.build_sync_interest(SyncKind::Passive).unwrap();
         let receipt = r2
             .process_sync_interest(&passive_wire, FaceId(10), SyncKind::Passive)
             .unwrap();

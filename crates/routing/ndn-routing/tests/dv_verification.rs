@@ -128,6 +128,93 @@ fn a_neighbour_announces_no_advertisement_but_its_own() {
     assert_unknown(&sync, "/net/c", "b's word for c");
 }
 
+/// Whether a Sync Interest is active is said outside what is signed, and the
+/// same one may be sent again: neither draws a live neighbour's routes to
+/// another face. A newer number does, the neighbour having moved.
+#[test]
+fn a_replay_moves_no_live_neighbour() {
+    let sync = adv_sync();
+    let says = |seq| adv_interest("b", Some(&key("b")), &[entry("b", 5, seq)]);
+    let _ = sync.process_sync_interest(&says(1), FaceId(7), SyncKind::Passive);
+    hear(&sync, &says(1), 9);
+    assert_eq!(sync.neighbor_face(&name(B)), Some((FaceId(7), false)));
+
+    hear(&sync, &says(2), 9);
+    assert_eq!(sync.neighbor_face(&name(B)), Some((FaceId(9), true)));
+}
+
+/// A number of a start far ahead would outrank all the router's own for as
+/// long; ndnd refuses it in Prefix Sync (`std/sync/svs.go`).
+#[test]
+fn a_start_time_more_than_a_day_ahead_is_refused() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for (boot, taken) in [(now + 2 * 86_400, false), (now + 3600, true)] {
+        let says = [entry("b", boot, 1)];
+        let sync = adv_sync();
+        hear(&sync, &adv_interest("b", Some(&key("b")), &says), 7);
+        assert_eq!(sync.neighbor_face(&name(B)).is_some(), taken);
+        let sync = pfx_sync();
+        let _ = sync.process_sync_app_param(&pfx_data("b", Some(&key("b")), &says));
+        assert_eq!(!sync.queue_unfetched().is_empty(), taken);
+    }
+}
+
+/// b, trusted, makes up routers: nobody could verify theirs, so nothing is
+/// kept of them.
+#[test]
+fn made_up_routers_are_not_heard_of() {
+    let sync = pfx_sync();
+    let says = [entry("x", 5, 1), entry("y", 5, 1), entry("c", 5, 1)];
+    let _ = sync.process_sync_app_param(&pfx_data("b", Some(&key("b")), &says));
+    assert_eq!(sync.queue_unfetched(), [name("/net/c")]);
+}
+
+/// Of those with a fetch due: first a router whose prefixes are known, then
+/// the one tried least recently; never one no route leads to, nor one that
+/// nobody speaks of any more.
+#[test]
+fn prefixes_are_fetched_in_turn() {
+    let sync = pfx_sync();
+    let hear = |says: &[StateEntry]| {
+        let _ = sync.process_sync_app_param(&pfx_data("b", Some(&key("b")), says));
+        sync.queue_unfetched();
+    };
+    let (b, c) = (name(B), name("/net/c"));
+    hear(&[entry("b", 5, 1), entry("c", 5, 1)]);
+    assert_eq!(sync.next_fetch(|router| *router == c), Some(c.clone()));
+    sync.start_fetch(&c).unwrap();
+    hear(&[entry("b", 5, 1), entry("c", 5, 1)]);
+    assert_eq!(sync.next_fetch(|_| true), Some(b.clone()), "c had its turn");
+    let fetch = sync.start_fetch(&b).unwrap();
+    sync.mark_fetched(&fetch);
+    hear(&[entry("b", 5, 2), entry("c", 5, 1)]);
+    assert_eq!(sync.next_fetch(|_| true), Some(b), "known before");
+    hear(&[]);
+    assert_eq!(sync.next_fetch(|_| true), None, "taken back");
+}
+
+/// b names a number of c's, and none, by turns: its word is not the first to
+/// be tried each time.
+#[test]
+fn a_word_taken_back_and_given_anew_waits_its_turn() {
+    let sync = pfx_sync();
+    let c = name("/net/c");
+    let hear = |from: &str, says: &[StateEntry]| {
+        let _ = sync.process_sync_app_param(&pfx_data(from, Some(&key(from)), says));
+        sync.queue_unfetched();
+    };
+    hear("c", &[entry("c", 5, 3)]);
+    let tried_c = (0..4).any(|round| {
+        hear("b", &[]);
+        hear("b", &[entry("c", 5, 1000 + round)]);
+        sync.start_fetch(&c).unwrap().seq == 3
+    });
+    assert!(tried_c, "c's own number was never tried");
+}
+
 /// Forged Sync Interests in a trusted neighbour's name leave its binding,
 /// its number and its liveness as they are.
 #[test]
@@ -202,7 +289,7 @@ fn a_trusted_router_cannot_freeze_anothers_prefixes() {
     let c = name("/net/c");
     let mut taken = None;
     for round in 0..4 {
-        let lie = [entry("c", u64::MAX, u64::MAX - round)];
+        let lie = [entry("c", 5, u64::MAX - round)];
         let _ = sync.process_sync_app_param(&pfx_data("b", Some(&key("b")), &lie));
         let truth = [entry("c", 5, 3)];
         let _ = sync.process_sync_app_param(&pfx_data("c", Some(&key("c")), &truth));

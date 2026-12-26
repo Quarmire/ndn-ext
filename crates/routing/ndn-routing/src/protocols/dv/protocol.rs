@@ -31,7 +31,6 @@ use ndn_mgmt_wire::control_parameters::route_flags;
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_packet::{Data, Interest, Name};
 use ndn_transport::FaceId;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 
@@ -60,9 +59,10 @@ pub struct DvConfig {
     /// `/localhop/<network>/32=DV/32=ADS/{ACT,PSV}`.
     pub network: Name,
     pub router: Name,
-    /// Router startup time in milliseconds since the Unix epoch, per
-    /// SPEC.md §2. Carried in Advertisement Data names as the `t=<boot>`
-    /// component and inside the SVS v3 state vector.
+    /// Router startup time in seconds since the Unix epoch, as ndnd's.
+    /// Carried in Advertisement Data names as the `t=<boot>` component and
+    /// inside the SVS v3 state vector. Other routers refuse one more than a
+    /// day ahead of their clocks.
     pub boot: u64,
     /// ndnd's `AdvertSyncInterval`. Default 30 s.
     pub adv_sync_interval: Duration,
@@ -103,9 +103,7 @@ pub struct DvProtocol {
     /// operators can edit cadence without restarting the forwarder.
     adv_sync_interval_ms: AtomicU64,
     pfx_sync_interval_ms: AtomicU64,
-    /// `Arc<_>` so the dead-neighbour loop spawned in `start()` reads
-    /// live values across the cancellation token.
-    router_dead_interval_ms: Arc<AtomicU64>,
+    router_dead_interval_ms: AtomicU64,
     sync: Arc<DvSync>,
     /// Shares the router boot timestamp with [`sync`] but tracks an
     /// independent sequence number (per SPEC.md §4: separate group).
@@ -130,11 +128,9 @@ pub struct DvProtocol {
     /// `PASSIVE_FACE_TTL` are pruned at emit time. Mirrors ndnd's
     /// `passive` neighbour-binding behaviour.
     passive_faces: RwLock<HashMap<FaceId, Instant>>,
-    /// Unbounded because back-pressure on sync ingress would drop
-    /// packets and break the protocol; [`DvSync`] queues at most one
-    /// fetch per neighbour.
-    advance_tx: mpsc::UnboundedSender<NeighborAdvance>,
-    advance_rx: Mutex<Option<mpsc::UnboundedReceiver<NeighborAdvance>>>,
+    /// Notified when [`DvSync`] or [`DvPfxSync`] queued a fetch: the fetcher
+    /// asks them for the next one, so what is no longer said is not fetched.
+    fetch_queued: Arc<tokio::sync::Notify>,
     /// Caller supplies via [`with_io`](Self::with_io); consumed by
     /// `start()`. `None` disables the fetch task (test-only `new()`
     /// constructor).
@@ -149,10 +145,6 @@ pub struct DvProtocol {
     /// `notified()`. Its single permit keeps a change made while the
     /// task is busy from being lost.
     notify_recompute: Arc<tokio::sync::Notify>,
-    /// Routers whose Prefix Data to fetch. Independent from `advance_tx` so
-    /// the two protocol legs don't share queue state.
-    pfx_advance_tx: mpsc::UnboundedSender<Name>,
-    pfx_advance_rx: Mutex<Option<mpsc::UnboundedReceiver<Name>>>,
 }
 
 impl DvProtocol {
@@ -234,8 +226,6 @@ impl DvProtocol {
         sync.publish(&rib.produce_advertisement());
         let prefix_table = Arc::new(PrefixTable::new(config.router.clone()));
         let claimed = vec![sync.active_sync_prefix(), sync.passive_sync_prefix()];
-        let (advance_tx, advance_rx) = mpsc::unbounded_channel();
-        let (pfx_advance_tx, pfx_advance_rx) = mpsc::unbounded_channel();
         let adv_ms = config.adv_sync_interval.as_millis() as u64;
         let pfx_ms = config.pfx_sync_interval.as_millis() as u64;
         let dead_ms = config.router_dead_interval.as_millis() as u64;
@@ -243,7 +233,7 @@ impl DvProtocol {
             config,
             adv_sync_interval_ms: AtomicU64::new(adv_ms),
             pfx_sync_interval_ms: AtomicU64::new(pfx_ms),
-            router_dead_interval_ms: Arc::new(AtomicU64::new(dead_ms)),
+            router_dead_interval_ms: AtomicU64::new(dead_ms),
             sync,
             pfx_sync,
             rib,
@@ -255,13 +245,10 @@ impl DvProtocol {
             adv_changed: Arc::new(AtomicBool::new(false)),
             pfx_changed: Arc::new(AtomicBool::new(false)),
             passive_faces: RwLock::new(HashMap::new()),
-            advance_tx,
-            advance_rx: Mutex::new(Some(advance_rx)),
+            fetch_queued: Arc::new(tokio::sync::Notify::new()),
             fetch_handle: Mutex::new(fetch_handle),
             produce_handle: Mutex::new(produce_handle),
             produce_face_id,
-            pfx_advance_tx,
-            pfx_advance_rx: Mutex::new(Some(pfx_advance_rx)),
             notify_recompute: Arc::new(tokio::sync::Notify::new()),
         })
     }
@@ -320,6 +307,26 @@ impl DvProtocol {
                     "active sync sent",
                 );
             }
+        }
+    }
+
+    /// Drop the neighbours silent for `router_dead_interval`: their bindings,
+    /// the routes through them, and the FIB entries their advertisements
+    /// were fetched by.
+    fn drop_dead_neighbors(&self, now: Instant, ctx: &dyn DiscoveryContext) {
+        let interval = Duration::from_millis(self.router_dead_interval_ms.load(Ordering::Relaxed));
+        for neighbor in self.sync.dead_neighbors(now, interval) {
+            debug!(
+                target: t::ROUTING_DV,
+                neighbor = %neighbor,
+                "neighbour timed out; dropping it and the routes through it",
+            );
+            if let Some(face) = self.sync.forget_neighbor(&neighbor) {
+                let adv_prefix = DvSync::peer_advertisement_data_prefix(&neighbor);
+                ctx.remove_fib_entry(&adv_prefix, face, DV_PROTOCOL_ID);
+            }
+            self.rib.remove_neighbor(&neighbor);
+            self.notify_recompute.notify_one();
         }
     }
 
@@ -393,6 +400,7 @@ impl DiscoveryProtocol for DvProtocol {
     }
 
     fn on_face_down(&self, face_id: FaceId, _ctx: &dyn DiscoveryContext) {
+        self.sync.face_down(face_id);
         let mut passive = self
             .passive_faces
             .write()
@@ -431,11 +439,9 @@ impl DiscoveryProtocol for DvProtocol {
                 neighbor = %fetch.name,
                 boot = fetch.boot,
                 seq = fetch.seq,
-                "neighbour advertisement not applied — enqueuing Adv Data fetch",
+                "neighbour advertisement not applied — Adv Data fetch queued",
             );
-            // Best-effort: at shutdown the fetcher is gone and the
-            // fetch is dropped, which is correct.
-            let _ = self.advance_tx.send(fetch.clone());
+            self.fetch_queued.notify_one();
         }
         for change in &receipt.face_changes {
             debug!(
@@ -479,6 +485,7 @@ impl DiscoveryProtocol for DvProtocol {
     }
 
     fn on_tick(&self, now: Instant, ctx: &dyn DiscoveryContext) {
+        self.drop_dead_neighbors(now, ctx);
         let interval = Duration::from_millis(self.adv_sync_interval_ms.load(Ordering::Relaxed));
         let neighbors = ctx.neighbors();
         // A new advertisement is announced at once, actively and passively.
@@ -558,6 +565,8 @@ impl RoutingProtocol for DvProtocol {
             "pfx_seq".to_owned(),
             self.pfx_sync.current_seq().to_string(),
         );
+        s.fields
+            .insert("trust".to_owned(), self.sync.trust().mode().to_owned());
         s.fields.insert(
             "adv_sync_secs".to_owned(),
             (self.adv_sync_interval_ms.load(Ordering::Relaxed) / 1000).to_string(),
@@ -610,7 +619,7 @@ impl RoutingProtocol for DvProtocol {
             let atomic = match *k {
                 "adv_sync_secs" => &self.adv_sync_interval_ms,
                 "pfx_sync_secs" => &self.pfx_sync_interval_ms,
-                "router_dead_secs" => self.router_dead_interval_ms.as_ref(),
+                "router_dead_secs" => &self.router_dead_interval_ms,
                 _ => unreachable!(),
             };
             atomic.store(ms, Ordering::Relaxed);
@@ -645,26 +654,12 @@ impl RoutingProtocol for DvProtocol {
 
         let fetch_handle = self.fetch_handle.lock().unwrap().take();
         let produce_handle = self.produce_handle.lock().unwrap().take();
-        let advance_rx = self
-            .advance_rx
-            .lock()
-            .unwrap()
-            .take()
-            .expect("DvProtocol::start() called twice — advance_rx already taken");
-        let pfx_advance_rx = self
-            .pfx_advance_rx
-            .lock()
-            .unwrap()
-            .take()
-            .expect("DvProtocol::start() called twice — pfx_advance_rx already taken");
 
         let sync = Arc::clone(&self.sync);
         let pfx_sync = Arc::clone(&self.pfx_sync);
         let rib = Arc::clone(&self.rib);
         let prefix_table = Arc::clone(&self.prefix_table);
-        let pfx_advance_tx_for_producer = self.pfx_advance_tx.clone();
-        let pfx_advance_tx_for_recompute = self.pfx_advance_tx.clone();
-        let pfx_advance_tx_for_fetcher = self.pfx_advance_tx.clone();
+        let fetch_queued = Arc::clone(&self.fetch_queued);
         let pfx_changed = Arc::clone(&self.pfx_changed);
         let notify_recompute = Arc::clone(&self.notify_recompute);
         let adv_changed = Arc::clone(&self.adv_changed);
@@ -672,7 +667,6 @@ impl RoutingProtocol for DvProtocol {
 
         let engine_rib = Arc::clone(&handle.rib);
         let engine_fib = Arc::clone(&handle.fib);
-        let dead_interval_ms = Arc::clone(&self.router_dead_interval_ms);
 
         // Readvertise: prefixes registered locally (rib/register, per the
         // RIB's readvertise policy) are announced in our prefix table, and
@@ -693,7 +687,7 @@ impl RoutingProtocol for DvProtocol {
         tokio::spawn(async move {
             info!(target: t::ROUTING_DV, router = %router, "ndn-dv starting");
 
-            // One fetcher task drains both adv and pfx advance queues
+            // One fetcher task fetches both adverts and prefixes
             // on a single Consumer. Fetches are serialised — one
             // NdnConnection can't correlate concurrent fetches without
             // PIT tokens (ndn-app limitation).
@@ -708,12 +702,7 @@ impl RoutingProtocol for DvProtocol {
                     notify_recompute: Arc::clone(&notify_recompute),
                     pfx_changed,
                 };
-                tokio::spawn(fetcher.run(
-                    advance_rx,
-                    pfx_advance_rx,
-                    pfx_advance_tx_for_fetcher,
-                    cancel,
-                ))
+                tokio::spawn(fetcher.run(Arc::clone(&fetch_queued), cancel))
             });
 
             // One producer task serves Adv Data, Pfx Data, and
@@ -728,7 +717,7 @@ impl RoutingProtocol for DvProtocol {
                     sync,
                     pfx_sync,
                     prefix_table,
-                    pfx_advance_tx_for_producer,
+                    Arc::clone(&fetch_queued),
                     cancel,
                 ))
             });
@@ -754,28 +743,9 @@ impl RoutingProtocol for DvProtocol {
                     network,
                     notify_recompute,
                     adv_changed,
-                    pfx_advance_tx_for_recompute,
+                    fetch_queued,
                     cancel,
                 ))
-            };
-
-            // Dead-neighbour ticker is only meaningful when I/O is
-            // wired — without sync updates `last_seen` never bumps
-            // and everything looks "dead".
-            let dead_neighbor_task = if fetcher_task.is_some() {
-                let cancel = cancel.child_token();
-                let sync = Arc::clone(&sync);
-                let rib = Arc::clone(&rib);
-                let notify = Arc::clone(&notify_recompute);
-                Some(tokio::spawn(dead_neighbor_loop(
-                    sync,
-                    rib,
-                    dead_interval_ms,
-                    notify,
-                    cancel,
-                )))
-            } else {
-                None
             };
 
             cancel.cancelled().await;
@@ -786,9 +756,6 @@ impl RoutingProtocol for DvProtocol {
                 let _ = t.await;
             }
             let _ = recompute_task.await;
-            if let Some(t) = dead_neighbor_task {
-                let _ = t.await;
-            }
             let _ = readvertise_task.await;
             info!(target: t::ROUTING_DV, router = %router, "ndn-dv stopped");
         })
@@ -851,6 +818,11 @@ fn build_pfx_data_response(
     pfx_sync.trust().sign(only_segment(expected, &content))
 }
 
+/// How often a refused answer is asked for again at once: the genuine one
+/// was lost to it, but answers forged one after the other must not have this
+/// router flood its neighbour (as in [`crate::protocols::nlsr`]).
+const PROMPT_RETRIES: u32 = 3;
+
 /// Fetches what the routers announce, and applies what is theirs.
 struct Fetcher {
     consumer: Consumer,
@@ -863,50 +835,56 @@ struct Fetcher {
 }
 
 impl Fetcher {
-    /// Drains both advance-signal queues (adv + pfx) on a single
-    /// Consumer. Fetches are serialised because one `NdnConnection`
+    /// Fetches what is queued, whenever `queued` says there may be more, on a
+    /// single Consumer. Fetches are serialised because one `NdnConnection`
     /// can't correlate concurrent Interests without PIT tokens
     /// (`consumer.rs:188`); ndn-dv's throughput is modest enough.
-    async fn run(
-        mut self,
-        mut advance_rx: mpsc::UnboundedReceiver<NeighborAdvance>,
-        mut pfx_advance_rx: mpsc::UnboundedReceiver<Name>,
-        pfx_advance_tx: mpsc::UnboundedSender<Name>,
-        cancel: CancellationToken,
-    ) {
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => break,
-                queued = advance_rx.recv() => {
-                    let Some(queued) = queued else { break };
-                    // The neighbour's newest advertisement, unless already applied.
-                    let Some(adv) = self.sync.start_fetch(&queued.name) else { continue };
-                    if let Err(why) = self.advertisement(&adv).await {
-                        warn!(
-                            target: t::ROUTING_DV,
-                            peer = %adv.name, boot = adv.boot, seq = adv.seq, %why,
-                            "no advertisement of the neighbour's to be had (retried on its next Sync Interest)",
-                        );
-                    }
-                }
-                router = pfx_advance_rx.recv() => {
-                    let Some(router) = router else { break };
-                    // A state it is said to be at, unless already applied.
-                    let Some(adv) = self.pfx_sync.start_fetch(&router) else { continue };
-                    if let Err(why) = self.prefix_data(&adv).await {
-                        debug!(
-                            target: t::ROUTING_DV,
-                            peer = %adv.name, boot = adv.boot, seq = adv.seq, %why,
-                            "no such Prefix Data of the router's to be had (retried on the next Pfx Sync Interest or new route)",
-                        );
-                        if self.pfx_sync.queue_untried(&router) {
-                            let _ = pfx_advance_tx.send(router);
-                        }
-                    }
-                }
+    async fn run(mut self, queued: Arc<tokio::sync::Notify>, cancel: CancellationToken) {
+        let fetching = async {
+            loop {
+                while self.fetch_next().await {}
+                queued.notified().await;
             }
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {}
+            () = fetching => {}
         }
+    }
+
+    /// Do the fetch whose turn it is; `false`: there is none. A router no
+    /// route leads to waits for one.
+    async fn fetch_next(&mut self) -> bool {
+        if let Some(neighbor) = self.sync.next_fetch() {
+            // Its newest advertisement, unless already applied.
+            if let Some(adv) = self.sync.start_fetch(&neighbor)
+                && let Err(why) = self.advertisement(&adv).await
+            {
+                warn!(
+                    target: t::ROUTING_DV,
+                    peer = %adv.name, boot = adv.boot, seq = adv.seq, %why,
+                    "no advertisement of the neighbour's to be had (retried on its next Sync Interest)",
+                );
+            }
+            return true;
+        }
+        let reachable = |router: &Name| self.rib.best_route(router).is_some();
+        let Some(router) = self.pfx_sync.next_fetch(reachable) else {
+            return false;
+        };
+        // A state it is said to be at, unless already applied.
+        if let Some(adv) = self.pfx_sync.start_fetch(&router)
+            && let Err(why) = self.prefix_data(&adv).await
+        {
+            debug!(
+                target: t::ROUTING_DV,
+                peer = %adv.name, boot = adv.boot, seq = adv.seq, %why,
+                "no such Prefix Data of the router's to be had (retried on the next Pfx Sync Interest or new route)",
+            );
+            self.pfx_sync.queue_untried(&router);
+        }
+        true
     }
 
     /// `name`'s only segment, if `router` signed it. What a cache holds may
@@ -917,16 +895,23 @@ impl Fetcher {
         router: &Name,
         trust: DvTrustHandle,
     ) -> Result<Data, String> {
-        let interest = InterestBuilder::new(name.append_segment(0))
-            .lifetime(DEFAULT_INTEREST_LIFETIME)
-            .must_be_fresh();
-        let data = self
-            .consumer
-            .fetch_with(interest)
-            .await
-            .map_err(|e| e.to_string())?;
-        trust.check(&data, router)?;
-        Ok(data)
+        let name = name.append_segment(0);
+        let mut retries = PROMPT_RETRIES;
+        loop {
+            let interest = InterestBuilder::new(name.clone())
+                .lifetime(DEFAULT_INTEREST_LIFETIME)
+                .must_be_fresh();
+            let data = self
+                .consumer
+                .fetch_with(interest)
+                .await
+                .map_err(|e| e.to_string())?;
+            match trust.check(&data, router) {
+                Ok(()) => return Ok(data),
+                Err(why) if retries == 0 => return Err(why),
+                Err(_) => retries -= 1,
+            }
+        }
     }
 
     async fn advertisement(&mut self, adv: &NeighborAdvance) -> Result<(), String> {
@@ -938,6 +923,12 @@ impl Fetcher {
             .map_err(|e| format!("its content is no advertisement: {e}"))?;
         let changes = self.rib.apply_advertisement(&adv.name, &advertisement);
         self.sync.mark_fetched(adv);
+        // Given up meanwhile: nothing would take its routes away again.
+        if self.sync.neighbor_face(&adv.name).is_none() {
+            self.sync.forget_neighbor(&adv.name);
+            self.rib.remove_neighbor(&adv.name);
+            return Err("it is a neighbour no longer".to_owned());
+        }
         // Any cost may have moved, not only a best route: our
         // advertisement carries second-best costs and the FIB
         // every path.
@@ -1064,53 +1055,6 @@ fn apply_plan(plan: &FibPlan, rib: &ndn_engine::Rib, fib: &ndn_engine::Fib) {
     }
 }
 
-/// Bounds of [`dead_neighbor_tick`].
-const MAX_DEAD_NEIGHBOR_TICK: Duration = Duration::from_secs(10);
-const MIN_DEAD_NEIGHBOR_TICK: Duration = Duration::from_millis(100);
-
-/// Neighbour liveness is checked every quarter of `router_dead_interval`,
-/// so a silent neighbour is dropped within 1.25 × that interval; clamped
-/// to [`MIN_DEAD_NEIGHBOR_TICK`]..=[`MAX_DEAD_NEIGHBOR_TICK`] (no spin on
-/// a near-zero interval).
-fn dead_neighbor_tick(dead_interval: Duration) -> Duration {
-    (dead_interval / 4).clamp(MIN_DEAD_NEIGHBOR_TICK, MAX_DEAD_NEIGHBOR_TICK)
-}
-
-/// Pfx Sync peers are not tracked for liveness here — their peer
-/// set is SVS-group membership with no per-neighbour face state.
-async fn dead_neighbor_loop(
-    sync: Arc<DvSync>,
-    rib: Arc<DvRib>,
-    dead_interval_ms: Arc<AtomicU64>,
-    notify_recompute: Arc<tokio::sync::Notify>,
-    cancel: CancellationToken,
-) {
-    // The interval is runtime-settable (`router_dead_secs`): read it each round.
-    let dead_interval = || Duration::from_millis(dead_interval_ms.load(Ordering::Relaxed));
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break,
-            _ = tokio::time::sleep(dead_neighbor_tick(dead_interval())) => {
-                let dead = sync.dead_neighbors(Instant::now(), dead_interval());
-                if dead.is_empty() {
-                    continue;
-                }
-                for neighbor in &dead {
-                    debug!(
-                        target: t::ROUTING_DV,
-                        neighbor = %neighbor,
-                        "neighbour timed out; clearing face binding and RIB routes",
-                    );
-                    sync.forget_neighbor(neighbor);
-                    rib.remove_neighbor(neighbor);
-                }
-                notify_recompute.notify_one();
-            }
-        }
-    }
-}
-
 /// Debounces change notifications, then brings what derives from the DV
 /// RIB up to date: publishes our advertisement if it changed
 /// ([`DvSync::publish`] advances the seq; `adv_changed` has the next tick
@@ -1130,7 +1074,7 @@ async fn recompute_loop(
     network: Name,
     notify_recompute: Arc<tokio::sync::Notify>,
     adv_changed: Arc<AtomicBool>,
-    pfx_advance_tx: mpsc::UnboundedSender<Name>,
+    fetch_queued: Arc<tokio::sync::Notify>,
     cancel: CancellationToken,
 ) {
     let mut installed: HashMap<Name, Vec<NextHop>> = HashMap::new();
@@ -1170,9 +1114,8 @@ async fn recompute_loop(
                 apply_plan(&plan, &engine_rib, &engine_fib);
                 installed = new_installed;
                 if !plan.adds.is_empty() {
-                    for router in pfx_sync.queue_unfetched() {
-                        let _ = pfx_advance_tx.send(router);
-                    }
+                    pfx_sync.queue_unfetched();
+                    fetch_queued.notify_one();
                 }
             }
         }
@@ -1197,7 +1140,7 @@ async fn producer_loop(
     sync: Arc<DvSync>,
     pfx_sync: Arc<DvPfxSync>,
     prefix_table: Arc<PrefixTable>,
-    pfx_advance_tx: mpsc::UnboundedSender<Name>,
+    fetch_queued: Arc<tokio::sync::Notify>,
     cancel: CancellationToken,
 ) {
     // Producer's prefix is metadata only — the producer answers
@@ -1210,7 +1153,7 @@ async fn producer_loop(
         let sync = Arc::clone(&sync);
         let pfx_sync = Arc::clone(&pfx_sync);
         let prefix_table = Arc::clone(&prefix_table);
-        let pfx_advance_tx = pfx_advance_tx.clone();
+        let fetch_queued = Arc::clone(&fetch_queued);
         let pfx_sync_group = pfx_sync_group.clone();
         async move {
             if let Some(data) = build_adv_data_response(&sync, &interest.name) {
@@ -1232,9 +1175,8 @@ async fn producer_loop(
                         // Fetch every router said to be ahead of what is
                         // applied: news, and earlier failed fetches.
                         Ok(()) => {
-                            for router in pfx_sync.queue_unfetched() {
-                                let _ = pfx_advance_tx.send(router);
-                            }
+                            pfx_sync.queue_unfetched();
+                            fetch_queued.notify_one();
                         }
                         Err(e) => debug!(
                             target: t::ROUTING_DV,
@@ -1546,6 +1488,7 @@ mod tests {
             Some("/r1")
         );
         assert_eq!(s.fields.get("boot").map(String::as_str), Some("1234"));
+        assert_eq!(s.fields.get("trust").map(String::as_str), Some("insecure"));
         for k in &["nRibEntries", "nNeighbors", "nPrefixEntries"] {
             assert!(s.counters.contains_key(*k), "missing counter `{k}`");
         }
@@ -1681,6 +1624,8 @@ mod tests {
         assert!(recompute_due(), "first binding");
         proto_r1.on_inbound(&wire, FaceId(7), &InboundMeta::none(), &ctx);
         assert!(!recompute_due(), "same face");
+        peer_r2.publish_next();
+        let wire = peer_r2.build_sync_interest(SyncKind::Active).unwrap();
         proto_r1.on_inbound(&wire, FaceId(9), &InboundMeta::none(), &ctx);
         assert!(recompute_due(), "moved to face 9");
     }
@@ -1729,8 +1674,130 @@ mod tests {
         proto.on_tick(ctx.now, &ctx);
         assert_eq!(ctx.sent(), []);
         assert_eq!(ctx.fib_adds(), []);
-        let mut rx = proto.advance_rx.lock().unwrap().take().unwrap();
-        assert!(rx.try_recv().is_err());
+        assert_eq!(proto.sync().next_fetch(), None);
+    }
+
+    /// What r1 fetches of `/ndn/r2`, over the face returned.
+    fn fetcher() -> (ndn_face::local::InProcFace, Fetcher) {
+        use ndn_security::Signer as _;
+        let own = ndn_security::Ed25519Signer::from_seed(&[1; 32], name("/ndn/r1/32=DV/KEY/k"));
+        let trusted = crate::protocols::dv::signing::TrustedKey {
+            name: r2_key().key_name().clone(),
+            public_key: r2_key().public_key().unwrap(),
+        };
+        let trust: DvTrustHandle = DvTrust::verified(Arc::new(own), [trusted], None).into();
+        let config = DvConfig::new(name("/ndn"), name("/ndn/r1"), 100);
+        let proto = DvProtocol::build(config, None, None, None, trust);
+        let (face, handle) = ndn_face::local::InProcFace::new(FaceId(1), 64);
+        let fetcher = Fetcher {
+            consumer: Consumer::from_handle(handle),
+            sync: Arc::clone(&proto.sync),
+            pfx_sync: Arc::clone(&proto.pfx_sync),
+            rib: Arc::clone(&proto.rib),
+            prefix_table: Arc::clone(&proto.prefix_table),
+            notify_recompute: Arc::clone(&proto.notify_recompute),
+            pfx_changed: Arc::clone(&proto.pfx_changed),
+        };
+        (face, fetcher)
+    }
+
+    fn r2_key() -> ndn_security::Ed25519Signer {
+        ndn_security::Ed25519Signer::from_seed(&[2; 32], name("/ndn/r2/32=DV/KEY/k"))
+    }
+
+    fn r2_advance() -> NeighborAdvance {
+        NeighborAdvance {
+            name: name("/ndn/r2"),
+            boot: 5,
+            seq: 1,
+        }
+    }
+
+    /// Answer the next Interest on `face` with r2's advertisement, or with a
+    /// forgery of it.
+    async fn answer(face: &ndn_face::local::InProcFace, genuine: bool) {
+        use ndn_security::SignWith as _;
+        use ndn_transport::Transport as _;
+        let asked = Interest::decode(face.recv_bytes().await.unwrap()).unwrap();
+        let data = only_segment((*asked.name).clone(), b"");
+        let data = match genuine {
+            true => data.sign_with_sync(&r2_key()).unwrap(),
+            false => data.sign_digest_sha256(),
+        };
+        face.send_bytes(data).await.unwrap();
+    }
+
+    /// A forgery uses up the Interest the genuine answer was to meet: it is
+    /// asked for again at once, but not for as long as forgeries come.
+    #[tokio::test(start_paused = true)]
+    async fn a_forged_answer_is_asked_about_again_at_once() {
+        for (forgeries, had) in [(3, true), (4, false)] {
+            let (face, mut fetcher) = fetcher();
+            let started = tokio::time::Instant::now();
+            let answers = async {
+                for _ in 0..forgeries {
+                    answer(&face, false).await;
+                }
+                answer(&face, true).await;
+                std::future::pending::<()>().await
+            };
+            let adv = r2_advance();
+            let fetched = tokio::select! {
+                fetched = fetcher.fetch(
+                    DvSync::peer_advertisement_data_name(&adv.name, adv.boot, adv.seq),
+                    &adv.name,
+                    Arc::clone(fetcher.sync.trust()),
+                ) => fetched,
+                _ = answers => unreachable!(),
+            };
+            assert_eq!(fetched.is_ok(), had, "{forgeries} forgeries: {fetched:?}");
+            assert_eq!(started.elapsed(), Duration::ZERO);
+        }
+    }
+
+    /// The neighbour was given up while its advertisement was on its way:
+    /// this router then has no routes through it.
+    #[tokio::test(start_paused = true)]
+    async fn an_advertisement_that_outlives_its_neighbour_is_not_kept() {
+        let (face, mut fetcher) = fetcher();
+        let adv = r2_advance();
+        let (fetched, ()) = tokio::join!(fetcher.advertisement(&adv), answer(&face, true));
+        assert!(fetched.is_err());
+        assert!(fetcher.rib.best_route(&name("/ndn/r2")).is_none());
+    }
+
+    /// A silent neighbour's FIB entry goes with it: it may lead to whoever
+    /// replayed it last.
+    #[test]
+    fn a_dead_neighbour_leaves_no_fib_entry() {
+        let proto = DvProtocol::new(DvConfig::new(name("/ndn"), name("/r1"), 100));
+        let peer = DvSync::new(name("/ndn"), name("/r2"), 200);
+        let wire = peer.build_sync_interest(SyncKind::Active).unwrap();
+        let ctx = TrackCtx::new();
+        proto.on_inbound(&wire, FaceId(7), &InboundMeta::none(), &ctx);
+        proto.on_tick(ctx.now + Duration::from_secs(30), &ctx);
+        assert_eq!(ctx.fib_removes(), []);
+        proto.on_tick(ctx.now + Duration::from_secs(61), &ctx);
+        let prefix = DvSync::peer_advertisement_data_prefix(&name("/r2"));
+        assert_eq!(ctx.fib_removes(), [(prefix, FaceId(7), DV_PROTOCOL_ID)]);
+        assert_eq!(proto.sync().neighbor_face(&name("/r2")), None);
+    }
+
+    /// A neighbour whose face is gone is live on none: its same number binds
+    /// it to the face it comes back on.
+    #[test]
+    fn a_neighbour_comes_back_on_another_face_when_its_own_is_gone() {
+        let proto = DvProtocol::new(DvConfig::new(name("/ndn"), name("/r1"), 100));
+        let peer = DvSync::new(name("/ndn"), name("/r2"), 200);
+        let wire = peer.build_sync_interest(SyncKind::Active).unwrap();
+        let ctx = TrackCtx::new();
+        proto.on_inbound(&wire, FaceId(7), &InboundMeta::none(), &ctx);
+        proto.on_inbound(&wire, FaceId(9), &InboundMeta::none(), &ctx);
+        let bound = |face| Some((FaceId(face), true));
+        assert_eq!(proto.sync().neighbor_face(&name("/r2")), bound(7));
+        proto.on_face_down(FaceId(7), &ctx);
+        proto.on_inbound(&wire, FaceId(9), &InboundMeta::none(), &ctx);
+        assert_eq!(proto.sync().neighbor_face(&name("/r2")), bound(9));
     }
 
     /// A router's Prefix Data changes its own prefixes only.
@@ -1837,46 +1904,25 @@ mod tests {
         );
     }
 
+    /// A sync with news wakes the fetcher, which finds one fetch however
+    /// often the news came.
     #[test]
-    fn on_inbound_advance_is_enqueued_for_fetcher() {
-        // After receiving an Active sync from /r2 with seq=1, the
-        // advance should be available on the receiver half of the
-        // mpsc so the fetcher task (spawned in start()) can pick it
-        // up. Use try_recv() to confirm without an actual fetcher.
+    fn on_inbound_queues_one_fetch_and_wakes_the_fetcher() {
+        use futures::FutureExt;
         let proto_r1 = DvProtocol::new(DvConfig::new(name("/ndn"), name("/r1"), 100));
         let peer = crate::protocols::dv::sync::DvSync::new(name("/ndn"), name("/r2"), 200);
         peer.publish_next();
         let wire = peer.build_sync_interest(SyncKind::Active).unwrap();
         let ctx = TrackCtx::new();
         proto_r1.on_inbound(&wire, FaceId(7), &InboundMeta::none(), &ctx);
+        proto_r1.on_inbound(&wire, FaceId(7), &InboundMeta::none(), &ctx);
 
-        let mut rx = proto_r1.advance_rx.lock().unwrap().take().unwrap();
-        let advance = rx.try_recv().expect("advance should be enqueued");
-        assert_eq!(advance.name, name("/r2"));
-        assert_eq!(advance.boot, 200);
-        assert_eq!(advance.seq, 1);
-        // No further advances queued.
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn duplicate_sync_does_not_double_enqueue() {
-        // Same (boot, seq) arriving twice on the sync layer should
-        // only queue ONE fetch — DvSync queues at most one per
-        // neighbour; we just verify the wiring.
-        let proto = DvProtocol::new(DvConfig::new(name("/ndn"), name("/r1"), 100));
-        let peer = crate::protocols::dv::sync::DvSync::new(name("/ndn"), name("/r2"), 200);
-        peer.publish_next();
-        let wire = peer.build_sync_interest(SyncKind::Active).unwrap();
-        let ctx = TrackCtx::new();
-        proto.on_inbound(&wire, FaceId(7), &InboundMeta::none(), &ctx);
-        proto.on_inbound(&wire, FaceId(7), &InboundMeta::none(), &ctx);
-        let mut rx = proto.advance_rx.lock().unwrap().take().unwrap();
-        assert!(rx.try_recv().is_ok());
-        assert!(
-            rx.try_recv().is_err(),
-            "duplicate sync must not double-enqueue"
-        );
+        assert!(proto_r1.fetch_queued.notified().now_or_never().is_some());
+        let sync = proto_r1.sync();
+        assert_eq!(sync.next_fetch(), Some(name("/r2")));
+        let advance = sync.start_fetch(&name("/r2")).unwrap();
+        assert_eq!((advance.boot, advance.seq), (200, 1));
+        assert_eq!(sync.next_fetch(), None);
     }
 
     #[test]
@@ -2150,21 +2196,6 @@ mod tests {
         assert_eq!(plan.removes.len(), 1);
         assert_eq!(plan.removes[0].1, FaceId(9));
         assert!(plan.adds.is_empty());
-    }
-
-    /// Liveness is checked every quarter of the dead interval, so a silent
-    /// neighbour is dropped within 1.25 × it, however short it is set.
-    #[test]
-    fn dead_neighbor_tick_is_a_quarter_of_the_dead_interval() {
-        assert_eq!(
-            dead_neighbor_tick(Duration::from_secs(3)),
-            Duration::from_millis(750)
-        );
-        assert_eq!(
-            dead_neighbor_tick(Duration::from_secs(60)),
-            MAX_DEAD_NEIGHBOR_TICK
-        );
-        assert_eq!(dead_neighbor_tick(Duration::ZERO), MIN_DEAD_NEIGHBOR_TICK);
     }
 
     #[test]

@@ -12,7 +12,7 @@
 //! does [`DvTrust::insecure`].
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -20,7 +20,7 @@ use ndn_engine::observability::targets as t;
 use ndn_packet::encode::DataBuilder;
 use ndn_packet::{Data, Interest, Name, NameComponent, SignatureType};
 use ndn_security::cert_name::{is_key_name, key_candidates, key_name_of};
-use ndn_security::verifier::verify_public_key_signature;
+use ndn_security::verifier::{Ed25519PublicKey, verify_public_key_signature};
 use ndn_security::{Certificate, LvsModel, SignWith, Signer, TrustError, VerifyOutcome};
 use tracing::warn;
 
@@ -45,8 +45,14 @@ pub fn router_of_key(name: &Name) -> Option<Name> {
 }
 
 /// Whether `bytes` are a public key DV can verify with: Ed25519 (raw or
-/// SubjectPublicKeyInfo), ECDSA P-256 or RSA.
+/// SubjectPublicKeyInfo), ECDSA P-256 or RSA. An Ed25519 key under which
+/// anyone can sign is none.
 pub fn is_public_key(bytes: &[u8]) -> bool {
+    let spki = ndn_security::spki::unwrap_ed25519(bytes);
+    let ed25519 = spki.as_ref().map_or(bytes, |key| &key[..]);
+    if Ed25519PublicKey::from_bytes(ed25519).is_some_and(|key| key.is_weak()) {
+        return false;
+    }
     [
         SignatureType::SignatureEd25519,
         SignatureType::SignatureSha256WithEcdsa,
@@ -66,27 +72,28 @@ pub fn is_public_key(bytes: &[u8]) -> bool {
 #[derive(Clone, Debug)]
 pub struct TrustedKey {
     /// The key's name, or that of its certificate: what an LVS schema is
-    /// asked about (the reference's schema names certificates).
+    /// asked about (the reference's schema names certificates). It says
+    /// which router the key is of: see [`router_of_key`].
     pub name: Name,
     /// See [`is_public_key`].
     pub public_key: Bytes,
+}
+
+/// A verified packet's signer, by its key's name.
+struct Signers {
+    keys: HashMap<Name, TrustedKey>,
+    /// The routers the keys are of.
+    routers: HashSet<Name>,
+    /// What each key may sign, else [`router_of_key`] says it.
+    schema: Option<LvsModel>,
 }
 
 /// Decides what DV signs with and what it accepts.
 pub struct DvTrust {
     signer: Option<Arc<dyn Signer>>,
     certificates: Vec<Data>,
-    accepts: Accepts,
-}
-
-enum Accepts {
-    Anything,
-    Signed {
-        /// By key name.
-        by: HashMap<Name, TrustedKey>,
-        /// What each key may sign, else [`router_of_key`] says it.
-        schema: Option<LvsModel>,
-    },
+    /// Who is believed; `None`: anybody.
+    signers: Option<Signers>,
 }
 
 /// Shared by Advertisement Sync and Prefix Sync.
@@ -100,7 +107,7 @@ impl DvTrust {
         Self {
             signer,
             certificates: Vec::new(),
-            accepts: Accepts::Anything,
+            signers: None,
         }
     }
 
@@ -111,15 +118,36 @@ impl DvTrust {
         keys: impl IntoIterator<Item = TrustedKey>,
         schema: Option<LvsModel>,
     ) -> Self {
-        let by = keys
+        let keys: HashMap<_, _> = keys
             .into_iter()
             .map(|key| (key_name_of(&key.name), key))
             .collect();
+        let routers = keys.keys().filter_map(router_of_key).collect();
         Self {
             signer: Some(signer),
             certificates: Vec::new(),
-            accepts: Accepts::Signed { by, schema },
+            signers: Some(Signers {
+                keys,
+                routers,
+                schema,
+            }),
         }
+    }
+
+    /// The `[routing.dv.trust] mode` this is.
+    pub fn mode(&self) -> &'static str {
+        match &self.signers {
+            None => "insecure",
+            Some(Signers { schema: None, .. }) => "static",
+            Some(_) => "lvs",
+        }
+    }
+
+    /// Whether anything `router` says could be believed.
+    pub(crate) fn knows(&self, router: &Name) -> bool {
+        self.signers
+            .as_ref()
+            .is_none_or(|signers| signers.routers.contains(router))
     }
 
     /// Serve `certificates` (Data) to a router that verifies by them: one of
@@ -164,14 +192,14 @@ impl DvTrust {
 
     /// Accept `data`, whose name is one of `router`'s, or say why not.
     pub fn check(&self, data: &Data, router: &Name) -> Result<(), String> {
-        let Accepts::Signed { by, schema } = &self.accepts else {
+        let Some(Signers { keys, schema, .. }) = &self.signers else {
             return Ok(());
         };
         let sig = data.sig_info().ok_or("it is not signed")?;
         let locator = sig.key_locator_name().ok_or("its signature names no key")?;
         let key = key_candidates(&locator)
             .iter()
-            .find_map(|name| by.get(name))
+            .find_map(|name| keys.get(name))
             .ok_or_else(|| format!("it is signed by {locator}, which is no trusted key"))?;
         let allowed = match schema {
             Some(schema) => schema.check(&without_rdr(&data.name), &key.name),
@@ -216,6 +244,22 @@ fn without_rdr(name: &Name) -> Name {
 /// The first of the names `router` of `network` signs that `schema` lets no
 /// key called one of `keys` sign, if any: other routers would refuse it.
 pub fn unsignable(schema: &LvsModel, network: &Name, router: &Name, keys: &[Name]) -> Option<Name> {
+    signed_by(network, router)
+        .into_iter()
+        .find(|name| !keys.iter().any(|key| schema.check(name, key)))
+}
+
+/// The first of the names `router` of `network` signs that `schema` lets
+/// `key` sign, if any: a key of another router could then pass for it.
+pub fn signable(schema: &LvsModel, network: &Name, router: &Name, key: &Name) -> Option<Name> {
+    signed_by(network, router)
+        .into_iter()
+        .find(|name| schema.check(name, key))
+}
+
+/// A name of each kind `router` of `network` signs, as a schema is asked
+/// about it.
+fn signed_by(network: &Name, router: &Name) -> [Name; 4] {
     use crate::protocols::dv::{pfx_sync::DvPfxSync, sync::DvSync};
     [
         DvSync::peer_sync_data_name(router),
@@ -223,9 +267,7 @@ pub fn unsignable(schema: &LvsModel, network: &Name, router: &Name, keys: &[Name
         DvPfxSync::peer_sync_data_name(network, router, 1),
         DvPfxSync::peer_prefix_data_name(network, router, 1, 1),
     ]
-    .into_iter()
     .map(|name| without_rdr(&name))
-    .find(|name| !keys.iter().any(|key| schema.check(name, key)))
 }
 
 #[cfg(test)]
@@ -305,7 +347,8 @@ mod tests {
         assert!(is_public_key(&ndn_security::spki::wrap_ed25519(&ed25519)));
         let ecdsa = EcdsaP256Signer::generate(name("/k/KEY/1")).unwrap();
         assert!(is_public_key(&ecdsa.public_key().unwrap()));
-        for other in [&b""[..], b"not a key", &[7; 31], &[7; 44]] {
+        let weak = ndn_security::spki::wrap_ed25519(&[0; 32]);
+        for other in [&b""[..], b"not a key", &[7; 31], &[7; 44], &[0; 32], &weak] {
             assert!(!is_public_key(other), "{other:?}");
         }
     }

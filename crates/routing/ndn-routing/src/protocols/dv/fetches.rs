@@ -9,6 +9,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ndn_packet::Name;
 use ndn_sync::{NeighborAdvance, StateEntry, SvsLocal};
@@ -20,6 +21,28 @@ pub(crate) type Number = (u64, u64);
 /// `router`'s newest state known to `svs`.
 pub(crate) fn known(svs: &SvsLocal, router: &Name) -> Option<Number> {
     svs.neighbor(router).map(|n| (n.boot, n.seq))
+}
+
+/// How far ahead of this router's clock another may have started, in seconds
+/// (`ndnd/std/sync/svs.go` `onSyncData`).
+const MAX_AHEAD: u64 = 86_400;
+
+/// Refuse a state vector with a start time far ahead: it would outrank every
+/// number its router reaches until then.
+pub(crate) fn refuse_far_ahead<'a>(
+    entries: impl IntoIterator<Item = &'a StateEntry>,
+) -> Result<(), String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    match entries.into_iter().find(|e| e.boot > now + MAX_AHEAD) {
+        Some(e) => Err(format!(
+            "it says {} started at {}, more than a day ahead of this router's clock ({now}): \
+             set whichever clock is wrong",
+            e.name, e.boot
+        )),
+        None => Ok(()),
+    }
 }
 
 fn advance(router: &Name, (boot, seq): Number) -> NeighborAdvance {
@@ -51,6 +74,11 @@ impl FetchTracker {
         let newest = known(svs, router)?;
         (state.applied.get(router) != Some(&newest) && state.queued.insert(router.clone()))
             .then(|| advance(router, newest))
+    }
+
+    /// A router with a fetch queued.
+    pub(crate) fn next(&self) -> Option<Name> {
+        self.state.lock().queued.iter().next().cloned()
     }
 
     /// Take `router`'s queued fetch: its newest state known to `svs`, unless
@@ -96,7 +124,8 @@ struct HearsayState {
 
 struct Saying {
     number: Number,
-    /// Which try took this member's word last; 0: none did.
+    /// The try that took this member's word last, or the last one before it
+    /// was given: a word given anew waits its turn.
     tried: u64,
     /// Not tried since the number changed.
     untried: bool,
@@ -122,17 +151,21 @@ impl Hearsay {
     /// Note the state vector of member `by`, in place of its previous one.
     pub(crate) fn note(&self, by: &Name, vector: &[StateEntry]) {
         let mut state = self.state.lock();
-        state.said.retain(|router, said| {
+        let HearsayState {
+            said,
+            queued,
+            tries,
+        } = &mut *state;
+        said.retain(|router, said| {
             if !vector.iter().any(|e| e.name == *router) {
                 said.remove(by);
             }
             !said.is_empty()
         });
+        queued.retain(|router| said.contains_key(router));
         for entry in vector {
             let number = (entry.boot, entry.seq);
-            state
-                .said
-                .entry(entry.name.clone())
+            said.entry(entry.name.clone())
                 .or_default()
                 .entry(by.clone())
                 .and_modify(|s| {
@@ -141,7 +174,7 @@ impl Hearsay {
                 })
                 .or_insert(Saying {
                     number,
-                    tried: 0,
+                    tried: *tries,
                     untried: true,
                 });
         }
@@ -158,6 +191,24 @@ impl Hearsay {
                 state.news(svs, router).next().is_some() && state.queued.insert(router.clone())
             })
             .collect()
+    }
+
+    /// Of the routers with a fetch queued that are `reachable`, the one tried
+    /// least recently, those first whose Prefix Data `svs` took before.
+    pub(crate) fn next(&self, svs: &SvsLocal, reachable: impl Fn(&Name) -> bool) -> Option<Name> {
+        let state = self.state.lock();
+        state
+            .queued
+            .iter()
+            .filter(|router| reachable(router))
+            .min_by_key(|router| {
+                let tried = state
+                    .said
+                    .get(*router)
+                    .and_then(|said| said.values().map(|s| s.tried).min());
+                (known(svs, router).is_none(), tried)
+            })
+            .cloned()
     }
 
     /// Take `router`'s queued fetch: of what is said, the word of the member

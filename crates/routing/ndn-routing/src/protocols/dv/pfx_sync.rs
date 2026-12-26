@@ -28,7 +28,7 @@ use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_packet::{Data, Interest, Name, NameComponent, tlv_type};
 use ndn_sync::{NeighborAdvance, StateEntry, SvsLocal, SvsLocalError, decode_svs_data};
 
-use crate::protocols::dv::fetches::{Hearsay, known};
+use crate::protocols::dv::fetches::{Hearsay, known, refuse_far_ahead};
 use crate::protocols::dv::signing::DvTrustHandle;
 
 const KW_DV: &[u8] = b"DV";
@@ -103,9 +103,14 @@ impl DvPfxSync {
     /// Data and with none queued: newly advanced routers, and routers whose
     /// fetch failed (e.g. no route to them yet) — retried on the next Pfx
     /// Sync Interest rather than at that router's next change. Returns the
-    /// routers to queue.
+    /// routers newly queued; [`Self::next_fetch`] says which is next.
     pub fn queue_unfetched(&self) -> Vec<Name> {
         self.hearsay.queue_all(&self.svs)
+    }
+
+    /// The `reachable` router whose queued fetch to start now.
+    pub fn next_fetch(&self, reachable: impl Fn(&Name) -> bool) -> Option<Name> {
+        self.hearsay.next(&self.svs, reachable)
     }
 
     /// Take `router`'s queued fetch: a state it is said to be at and whose
@@ -293,7 +298,9 @@ impl DvPfxSync {
             .map_err(DvPfxSyncError::Refused)?;
         let content = data.content().cloned().unwrap_or_default();
         let mut entries = decode_svs_data(&content)?;
-        entries.retain(|e| e.name != self.router);
+        refuse_far_ahead(&entries).map_err(DvPfxSyncError::Refused)?;
+        // Of a router no trusted key speaks for nothing could be verified.
+        entries.retain(|e| e.name != self.router && self.trust.knows(&e.name));
         self.hearsay.note(&sender, &entries);
         Ok(())
     }

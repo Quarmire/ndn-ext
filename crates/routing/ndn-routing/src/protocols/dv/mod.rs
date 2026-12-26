@@ -13,6 +13,8 @@
 //! - A router is heard of itself alone: ndnd takes what a neighbour's
 //!   Advertisement Sync and Prefix Data say of any router, and any number
 //!   its Prefix Sync names.
+//! - A live neighbour moves to another face only with a newer number, and a
+//!   start time far ahead is refused in Advertisement Sync too.
 //! - Prefix snapshots (`32=SNAP`) are not served, so an ndnd router learns
 //!   no prefixes from this one.
 
