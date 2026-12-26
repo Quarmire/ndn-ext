@@ -141,6 +141,39 @@ fn a_replay_moves_no_live_neighbour() {
 
     hear(&sync, &says(2), 9);
     assert_eq!(sync.neighbor_face(&name(B)), Some((FaceId(9), true)));
+    // Face 9 was a stranger's, who called b's Sync Interest active: b, which
+    // sends none that are, comes back all the same.
+    let _ = sync.process_sync_interest(&says(3), FaceId(7), SyncKind::Passive);
+    assert_eq!(sync.neighbor_face(&name(B)), Some((FaceId(7), false)));
+}
+
+/// An LVS schema can only narrow what a router's key says of its router: one
+/// that lets b sign under any name makes it none of them.
+#[test]
+fn whatever_the_schema_a_key_speaks_for_its_own_router_only() {
+    let schema = ndn_security::compile_lvs_to_binary(
+        r#"
+        #router: /_/_/"32=DV"/"KEY"/_
+        #sync: /"net"/"32=DV"/"32=PFS"/"net"/_/_/_ <= #router
+        #deeper: /"net"/"32=DV"/"32=PFS"/"net"/_/_/_/_ <= #router
+    "#,
+    )
+    .unwrap();
+    let schema = ndn_security::LvsModel::decode(&schema).unwrap();
+    let trusted = ["b", "c"].map(|id| TrustedKey {
+        name: key(id).key_name().clone(),
+        public_key: key(id).public_key().unwrap(),
+    });
+    let trust = DvTrust::verified(key("a"), trusted, Some(schema));
+    let sync = DvPfxSync::with_trust(name("/net"), name("/net/a"), 1, trust.into());
+    let says = [entry("c", 5, 1)];
+    let takes = |from, signer| {
+        sync.process_sync_app_param(&pfx_data(from, Some(&key(signer)), &says))
+            .is_ok()
+    };
+    assert!(takes("b", "b"));
+    assert!(!takes("b", "c"), "c spoke for b");
+    assert!(!takes("made-up/b", "b"), "b spoke for a router it made up");
 }
 
 /// A number of a start far ahead would outrank all the router's own for as
@@ -172,9 +205,9 @@ fn made_up_routers_are_not_heard_of() {
     assert_eq!(sync.queue_unfetched(), [name("/net/c")]);
 }
 
-/// Of those with a fetch due: first a router whose prefixes are known, then
-/// the one tried least recently; never one no route leads to, nor one that
-/// nobody speaks of any more.
+/// Of those with a fetch due the one tried least recently, whatever is said
+/// of the others; never one no route leads to, nor one that nobody speaks of
+/// any more.
 #[test]
 fn prefixes_are_fetched_in_turn() {
     let sync = pfx_sync();
@@ -191,9 +224,12 @@ fn prefixes_are_fetched_in_turn() {
     let fetch = sync.start_fetch(&b).unwrap();
     sync.mark_fetched(&fetch);
     hear(&[entry("b", 5, 2), entry("c", 5, 1)]);
-    assert_eq!(sync.next_fetch(|_| true), Some(b), "known before");
+    assert_eq!(sync.next_fetch(|_| true), Some(c.clone()), "b had its turn");
+    sync.start_fetch(&c).unwrap();
     hear(&[]);
     assert_eq!(sync.next_fetch(|_| true), None, "taken back");
+    hear(&[entry("b", 5, 2), entry("c", 5, 2)]);
+    assert_eq!(sync.next_fetch(|_| true), Some(b), "c, named anew, waits");
 }
 
 /// b names a number of c's, and none, by turns: its word is not the first to

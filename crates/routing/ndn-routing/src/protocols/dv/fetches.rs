@@ -8,12 +8,15 @@
 //! rather than waiting for the router's next change.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Once;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ndn_engine::observability::targets as t;
 use ndn_packet::Name;
 use ndn_sync::{NeighborAdvance, StateEntry, SvsLocal};
 use parking_lot::Mutex;
+use tracing::warn;
 
 /// A `(boot, seq)`, in the order a router goes through them.
 pub(crate) type Number = (u64, u64);
@@ -28,21 +31,32 @@ pub(crate) fn known(svs: &SvsLocal, router: &Name) -> Option<Number> {
 const MAX_AHEAD: u64 = 86_400;
 
 /// Refuse a state vector with a start time far ahead: it would outrank every
-/// number its router reaches until then.
+/// number its router reaches until then. The first is warned of: if it is
+/// this router's clock that is behind, everyone is refused.
 pub(crate) fn refuse_far_ahead<'a>(
     entries: impl IntoIterator<Item = &'a StateEntry>,
 ) -> Result<(), String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    match entries.into_iter().find(|e| e.boot > now + MAX_AHEAD) {
-        Some(e) => Err(format!(
-            "it says {} started at {}, more than a day ahead of this router's clock ({now}): \
-             set whichever clock is wrong",
-            e.name, e.boot
-        )),
-        None => Ok(()),
-    }
+    let Some(e) = entries.into_iter().find(|e| e.boot > now + MAX_AHEAD) else {
+        return Ok(());
+    };
+    let why = format!(
+        "it says {} started at {}, more than a day ahead of this router's clock ({now}): set \
+         whichever clock is wrong",
+        e.name, e.boot
+    );
+    static WARNED: Once = Once::new();
+    WARNED.call_once(|| {
+        warn!(
+            target: t::ROUTING_DV,
+            "DV refuses what a router sent: {why}. If it is this router's, DV refuses every \
+             router until it is set; then restart ndn-fwd, whose own start time is wrong too. \
+             This is said once"
+        );
+    });
+    Err(why)
 }
 
 fn advance(router: &Name, (boot, seq): Number) -> NeighborAdvance {
@@ -62,8 +76,9 @@ pub(crate) struct FetchTracker {
 struct FetchState {
     /// Per router, the state whose Data was applied.
     applied: HashMap<Name, Number>,
-    /// Routers with a fetch queued.
-    queued: HashSet<Name>,
+    /// Routers with a fetch queued, each once, the first to be served first:
+    /// one queued over and over does not hold up the others.
+    queued: VecDeque<Name>,
 }
 
 impl FetchTracker {
@@ -72,20 +87,23 @@ impl FetchTracker {
     pub(crate) fn queue(&self, svs: &SvsLocal, router: &Name) -> Option<NeighborAdvance> {
         let mut state = self.state.lock();
         let newest = known(svs, router)?;
-        (state.applied.get(router) != Some(&newest) && state.queued.insert(router.clone()))
-            .then(|| advance(router, newest))
+        if state.applied.get(router) == Some(&newest) || state.queued.contains(router) {
+            return None;
+        }
+        state.queued.push_back(router.clone());
+        Some(advance(router, newest))
     }
 
-    /// A router with a fetch queued.
+    /// The router whose queued fetch is next.
     pub(crate) fn next(&self) -> Option<Name> {
-        self.state.lock().queued.iter().next().cloned()
+        self.state.lock().queued.front().cloned()
     }
 
     /// Take `router`'s queued fetch: its newest state known to `svs`, unless
     /// that state is already applied.
     pub(crate) fn start(&self, svs: &SvsLocal, router: &Name) -> Option<NeighborAdvance> {
         let mut state = self.state.lock();
-        state.queued.remove(router);
+        state.queued.retain(|queued| queued != router);
         let newest = known(svs, router)?;
         (state.applied.get(router) != Some(&newest)).then(|| advance(router, newest))
     }
@@ -120,6 +138,9 @@ struct HearsayState {
     said: HashMap<Name, HashMap<Name, Saying>>,
     queued: HashSet<Name>,
     tries: u64,
+    /// Per router, the try that was its last. It outlives what is said of
+    /// the router: one named anew waits its turn too.
+    last: HashMap<Name, u64>,
 }
 
 struct Saying {
@@ -155,6 +176,7 @@ impl Hearsay {
             said,
             queued,
             tries,
+            ..
         } = &mut *state;
         said.retain(|router, said| {
             if !vector.iter().any(|e| e.name == *router) {
@@ -194,20 +216,14 @@ impl Hearsay {
     }
 
     /// Of the routers with a fetch queued that are `reachable`, the one tried
-    /// least recently, those first whose Prefix Data `svs` took before.
-    pub(crate) fn next(&self, svs: &SvsLocal, reachable: impl Fn(&Name) -> bool) -> Option<Name> {
+    /// least recently, first those never tried.
+    pub(crate) fn next(&self, reachable: impl Fn(&Name) -> bool) -> Option<Name> {
         let state = self.state.lock();
         state
             .queued
             .iter()
             .filter(|router| reachable(router))
-            .min_by_key(|router| {
-                let tried = state
-                    .said
-                    .get(*router)
-                    .and_then(|said| said.values().map(|s| s.tried).min());
-                (known(svs, router).is_none(), tried)
-            })
+            .min_by_key(|router| state.last.get(*router))
             .cloned()
     }
 
@@ -218,6 +234,7 @@ impl Hearsay {
         state.queued.remove(router);
         state.tries += 1;
         let now = state.tries;
+        state.last.insert(router.clone(), now);
         let number = state
             .news(svs, router)
             .min_by_key(|s| (s.tried, Reverse(s.number)))?

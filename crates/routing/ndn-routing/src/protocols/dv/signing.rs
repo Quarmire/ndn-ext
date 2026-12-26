@@ -4,9 +4,10 @@
 //! Sync Data, advertisements and Prefix Data with a key of `<router>/32=DV`,
 //! and only that key speaks for the router. ndnd finds the key by its
 //! certificate, up to a trust anchor; here the operator lists the routers'
-//! public keys. A verified packet's signer is a listed key, and either the
-//! key's name ties it to its router ([`router_of_key`]) or the operator's
-//! LVS schema says what it may sign.
+//! public keys. A verified packet's signer is a listed key named after the
+//! router the packet is from ([`router_of_key`]), and where the operator has
+//! an LVS schema that lets the key sign it too: the reference's ties only
+//! the last component of a router's name to its key's.
 //!
 //! With `KeyChainUri = "insecure"` the reference verifies nothing, and so
 //! does [`DvTrust::insecure`].
@@ -84,7 +85,7 @@ struct Signers {
     keys: HashMap<Name, TrustedKey>,
     /// The routers the keys are of.
     routers: HashSet<Name>,
-    /// What each key may sign, else [`router_of_key`] says it.
+    /// What a key may sign for its router; `None`: anything.
     schema: Option<LvsModel>,
 }
 
@@ -111,8 +112,8 @@ impl DvTrust {
         }
     }
 
-    /// Accepts what one of `keys` signed: with a `schema`, what that lets
-    /// the key sign; without, what is from the router the key is named after.
+    /// Accepts what one of `keys` signed for the router it is named after:
+    /// with a `schema`, what that lets the key sign too.
     pub fn verified(
         signer: Arc<dyn Signer>,
         keys: impl IntoIterator<Item = TrustedKey>,
@@ -201,12 +202,13 @@ impl DvTrust {
             .iter()
             .find_map(|name| keys.get(name))
             .ok_or_else(|| format!("it is signed by {locator}, which is no trusted key"))?;
-        let allowed = match schema {
-            Some(schema) => schema.check(&without_rdr(&data.name), &key.name),
-            None => router_of_key(&key.name).as_ref() == Some(router),
-        };
-        if !allowed {
+        if router_of_key(&key.name).as_ref() != Some(router) {
             return Err(format!("{} may not sign for {router}", key.name));
+        }
+        if let Some(schema) = schema
+            && !schema.check(&without_rdr(&data.name), &key.name)
+        {
+            return Err(format!("the schema does not let {} sign it", key.name));
         }
         // Refuses digests and MACs: neither shows who signed.
         match verify_public_key_signature(
@@ -250,7 +252,8 @@ pub fn unsignable(schema: &LvsModel, network: &Name, router: &Name, keys: &[Name
 }
 
 /// The first of the names `router` of `network` signs that `schema` lets
-/// `key` sign, if any: a key of another router could then pass for it.
+/// `key` sign, if any: where the schema alone decides, as at the reference's
+/// routers, a key of another router could then pass for it.
 pub fn signable(schema: &LvsModel, network: &Name, router: &Name, key: &Name) -> Option<Name> {
     signed_by(network, router)
         .into_iter()

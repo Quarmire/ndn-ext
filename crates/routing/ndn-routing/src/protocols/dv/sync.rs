@@ -7,8 +7,8 @@
 //!   `ApplicationParameters`, mirroring ndnd's
 //!   `advert_sync.go::sendSyncInterestImpl`. Inner Data content is the
 //!   SVS v3 state vector.
-//! - Per-neighbour face tracking with active-wins-over-passive precedence
-//!   per `ndnd/dv/table/neighbor_table.go::RecvPing`.
+//! - Per-neighbour face tracking, by the newest number rather than active
+//!   before passive (`ndnd/dv/table/neighbor_table.go::RecvPing`).
 
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -36,8 +36,8 @@ const LOCALHOP: &[u8] = b"localhop";
 /// `Active` Sync Interests are sent to an explicitly configured
 /// neighbour, FIB-routed via the active prefix. `Passive` are sent on
 /// the incoming face of a prior sync, FIB-routed via the passive prefix.
-/// Per SPEC.md §4 *Advertisement Broadcast*, active wins over passive
-/// for face-routing purposes.
+/// Which one a Sync Interest is stands in its name, which nobody signs, so
+/// unlike in SPEC.md §4 *Advertisement Broadcast* it decides nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncKind {
     Active,
@@ -90,9 +90,7 @@ pub struct FaceChange {
     pub neighbor: Name,
     pub old_face: Option<FaceId>,
     pub new_face: FaceId,
-    /// Whether the new face is `active` (true) or `passive` (false).
-    /// Once a face is bound as active, subsequent passive syncs from
-    /// the same neighbour are ignored for face-update purposes.
+    /// Whether an active Sync Interest bound it.
     pub now_active: bool,
 }
 
@@ -321,9 +319,7 @@ impl DvSync {
     }
 
     /// Per SPEC.md §4 step 6, the incoming face of a Sync Interest is
-    /// used to set up data routes to that neighbour. Per step 3, an
-    /// active sync wins over a passive sync for face routing when both
-    /// apply.
+    /// used to set up data routes to that neighbour.
     ///
     /// Only the router whose Sync Data it is is heard, of itself alone. The
     /// reference takes every entry of the vector.
@@ -382,10 +378,11 @@ impl DvSync {
     /// Bind `neighbor` to the face its Sync Interest came by. Returns a
     /// [`FaceChange`] if that is another face than before.
     ///
-    /// As in `ndnd/dv/table/neighbor_table.go::RecvPing` an active binding
-    /// shadows passive syncs from elsewhere. Unlike there, a live binding
-    /// moves only with a newer number: a Sync Interest can be recorded and
-    /// sent again, as active if it was passive, which nothing signed says.
+    /// A live binding moves with a newer number and with nothing else: a Sync
+    /// Interest can be recorded and sent again. An active one is not
+    /// preferred, as it is in `ndnd/dv/table/neighbor_table.go::RecvPing`:
+    /// nothing signed says which it is, and whoever called a passive
+    /// neighbour's active would keep it.
     fn update_face(
         &self,
         neighbor: &Name,
@@ -396,15 +393,12 @@ impl DvSync {
         let mut faces = self.faces.write().expect("DvSync::faces poisoned");
         let mut old_face = None;
         if let Some(binding) = faces.get_mut(neighbor) {
-            let newer = number > binding.number;
             if binding.face_id == face_id && !binding.gone {
                 binding.last_seen = Instant::now();
                 binding.number = number;
-                binding.is_active |= is_active && newer;
                 return None;
             }
-            let shadowed = binding.is_active && !is_active;
-            if !binding.gone && (shadowed || !newer) {
+            if !binding.gone && number <= binding.number {
                 return None;
             }
             old_face = Some(binding.face_id);
@@ -703,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn passive_does_not_overwrite_active() {
+    fn a_router_heard_on_two_faces_stays_on_the_first() {
         let r2 = fresh("/r2", 200);
         let r1 = fresh("/r1", 100);
         r1.publish_next();
@@ -716,15 +710,13 @@ mod tests {
             .unwrap();
         assert_eq!(r2.neighbor_face(&name("/r1")), Some((FaceId(7), true)));
 
-        // Passive sync from r1 on face 9 — should NOT overwrite, per
-        // SPEC.md §4 (active wins over passive). r2's binding stays
-        // at (face 7, active).
+        // The same number on face 9 — r2's binding stays at (face 7, active).
         let receipt = r2
             .process_sync_interest(&passive_wire, FaceId(9), SyncKind::Passive)
             .unwrap();
         assert!(
             receipt.face_changes.is_empty(),
-            "passive must not displace active",
+            "the same number moves nothing",
         );
         assert_eq!(r2.neighbor_face(&name("/r1")), Some((FaceId(7), true)));
     }

@@ -110,7 +110,7 @@ impl DvPfxSync {
 
     /// The `reachable` router whose queued fetch to start now.
     pub fn next_fetch(&self, reachable: impl Fn(&Name) -> bool) -> Option<Name> {
-        self.hearsay.next(&self.svs, reachable)
+        self.hearsay.next(reachable)
     }
 
     /// Take `router`'s queued fetch: a state it is said to be at and whose

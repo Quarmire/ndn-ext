@@ -701,6 +701,7 @@ impl RoutingProtocol for DvProtocol {
                     prefix_table: Arc::clone(&prefix_table),
                     notify_recompute: Arc::clone(&notify_recompute),
                     pfx_changed,
+                    prefixes_turn: true,
                 };
                 tokio::spawn(fetcher.run(Arc::clone(&fetch_queued), cancel))
             });
@@ -832,6 +833,8 @@ struct Fetcher {
     prefix_table: Arc<PrefixTable>,
     notify_recompute: Arc<tokio::sync::Notify>,
     pfx_changed: Arc<AtomicBool>,
+    /// Whether the last turn was Prefix Data's, not an advertisement's.
+    prefixes_turn: bool,
 }
 
 impl Fetcher {
@@ -853,22 +856,43 @@ impl Fetcher {
         }
     }
 
-    /// Do the fetch whose turn it is; `false`: there is none. A router no
-    /// route leads to waits for one.
+    /// Do the fetch whose turn it is; `false`: there is none. Advertisements
+    /// and Prefix Data take turns: a neighbour that never answers holds up
+    /// nobody's prefixes.
     async fn fetch_next(&mut self) -> bool {
-        if let Some(neighbor) = self.sync.next_fetch() {
-            // Its newest advertisement, unless already applied.
-            if let Some(adv) = self.sync.start_fetch(&neighbor)
-                && let Err(why) = self.advertisement(&adv).await
-            {
-                warn!(
-                    target: t::ROUTING_DV,
-                    peer = %adv.name, boot = adv.boot, seq = adv.seq, %why,
-                    "no advertisement of the neighbour's to be had (retried on its next Sync Interest)",
-                );
+        for _ in 0..2 {
+            self.prefixes_turn = !self.prefixes_turn;
+            let fetched = if self.prefixes_turn {
+                self.next_prefix_data().await
+            } else {
+                self.next_advertisement().await
+            };
+            if fetched {
+                return true;
             }
-            return true;
         }
+        false
+    }
+
+    async fn next_advertisement(&mut self) -> bool {
+        let Some(neighbor) = self.sync.next_fetch() else {
+            return false;
+        };
+        // Its newest advertisement, unless already applied.
+        if let Some(adv) = self.sync.start_fetch(&neighbor)
+            && let Err(why) = self.advertisement(&adv).await
+        {
+            warn!(
+                target: t::ROUTING_DV,
+                peer = %adv.name, boot = adv.boot, seq = adv.seq, %why,
+                "no advertisement of the neighbour's to be had (retried on its next Sync Interest)",
+            );
+        }
+        true
+    }
+
+    /// A router no route leads to waits for one.
+    async fn next_prefix_data(&mut self) -> bool {
         let reachable = |router: &Name| self.rib.best_route(router).is_some();
         let Some(router) = self.pfx_sync.next_fetch(reachable) else {
             return false;
@@ -1681,11 +1705,11 @@ mod tests {
     fn fetcher() -> (ndn_face::local::InProcFace, Fetcher) {
         use ndn_security::Signer as _;
         let own = ndn_security::Ed25519Signer::from_seed(&[1; 32], name("/ndn/r1/32=DV/KEY/k"));
-        let trusted = crate::protocols::dv::signing::TrustedKey {
-            name: r2_key().key_name().clone(),
-            public_key: r2_key().public_key().unwrap(),
-        };
-        let trust: DvTrustHandle = DvTrust::verified(Arc::new(own), [trusted], None).into();
+        let trusted = [2, 3, 4].map(|id| crate::protocols::dv::signing::TrustedKey {
+            name: router_key(id).key_name().clone(),
+            public_key: router_key(id).public_key().unwrap(),
+        });
+        let trust: DvTrustHandle = DvTrust::verified(Arc::new(own), trusted, None).into();
         let config = DvConfig::new(name("/ndn"), name("/ndn/r1"), 100);
         let proto = DvProtocol::build(config, None, None, None, trust);
         let (face, handle) = ndn_face::local::InProcFace::new(FaceId(1), 64);
@@ -1697,12 +1721,136 @@ mod tests {
             prefix_table: Arc::clone(&proto.prefix_table),
             notify_recompute: Arc::clone(&proto.notify_recompute),
             pfx_changed: Arc::clone(&proto.pfx_changed),
+            prefixes_turn: true,
         };
         (face, fetcher)
     }
 
-    fn r2_key() -> ndn_security::Ed25519Signer {
-        ndn_security::Ed25519Signer::from_seed(&[2; 32], name("/ndn/r2/32=DV/KEY/k"))
+    /// The DV key of router `/ndn/r<id>`.
+    fn router_key(id: u8) -> ndn_security::Ed25519Signer {
+        let key = name(&format!("/ndn/r{id}/32=DV/KEY/k"));
+        ndn_security::Ed25519Signer::from_seed(&[id; 32], key)
+    }
+
+    /// Router `/ndn/r<id>`'s Prefix Sync, started at 5.
+    fn pfx_sync_of(id: u8) -> DvPfxSync {
+        let trust = DvTrust::insecure(Some(Arc::new(router_key(id))));
+        let router = name(&format!("/ndn/r{id}"));
+        DvPfxSync::with_trust(name("/ndn"), router, 5, trust.into())
+    }
+
+    /// Whether `fetcher` takes the Prefix Data of `/ndn/r4`, which answers at
+    /// once while nobody else does, within `turns` fetches that time out,
+    /// `hear` being heard every 4 s.
+    async fn r4s_prefixes_arrive(
+        (face, fetcher): (ndn_face::local::InProcFace, Fetcher),
+        turns: u32,
+        mut hear: impl FnMut(&Fetcher),
+    ) -> bool {
+        use crate::protocols::dv::tlv::AdvEntry;
+        use ndn_security::SignWith as _;
+        use ndn_transport::Transport as _;
+        let route = |id| AdvEntry {
+            destination: name(&format!("/ndn/r{id}")),
+            next_hop: name("/ndn/r9"),
+            cost: 1,
+            other_cost: u64::from(crate::protocols::dv::rib::INFINITY),
+        };
+        let entries = [2, 3, 4].map(route).into();
+        fetcher
+            .rib
+            .apply_advertisement(&name("/ndn/r9"), &Advertisement { entries });
+        let (sync, pfx_sync) = (Arc::clone(&fetcher.sync), Arc::clone(&fetcher.pfx_sync));
+        let ears = Fetcher {
+            consumer: Consumer::from_handle(ndn_face::local::InProcFace::new(FaceId(2), 1).1),
+            sync,
+            pfx_sync: Arc::clone(&pfx_sync),
+            rib: Arc::clone(&fetcher.rib),
+            prefix_table: Arc::clone(&fetcher.prefix_table),
+            notify_recompute: Arc::clone(&fetcher.notify_recompute),
+            pfx_changed: Arc::clone(&fetcher.pfx_changed),
+            prefixes_turn: true,
+        };
+        let queued = Arc::new(tokio::sync::Notify::new());
+        let hearing = async {
+            loop {
+                hear(&ears);
+                pfx_sync.queue_unfetched();
+                queued.notify_one();
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+        };
+        let answering = async {
+            let theirs = DvPfxSync::peer_prefix_data_prefix(&name("/ndn"), &name("/ndn/r4"));
+            loop {
+                let asked = Interest::decode(face.recv_bytes().await.unwrap()).unwrap();
+                if asked.name.has_prefix(&theirs) {
+                    let ops = PrefixTable::new(name("/ndn/r4")).snap().encode_content();
+                    let data = only_segment((*asked.name).clone(), &ops)
+                        .sign_with_sync(&router_key(4))
+                        .unwrap();
+                    face.send_bytes(data).await.unwrap();
+                }
+            }
+        };
+        let limit = (DEFAULT_INTEREST_LIFETIME + Duration::from_secs(1)) * turns;
+        tokio::select! {
+            () = fetcher.run(Arc::clone(&queued), CancellationToken::new()) => {}
+            () = hearing => {}
+            () = answering => {}
+            () = tokio::time::sleep(limit) => {}
+        }
+        ears.pfx_sync.neighbor_seq(&name("/ndn/r4")).is_some()
+    }
+
+    /// r2 is away. A stranger who recorded a Sync Interest of its sends it
+    /// over and over and answers nothing: the others' prefixes are fetched
+    /// meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_neighbour_that_never_answers_holds_up_no_prefixes() {
+        let trust = DvTrust::insecure(Some(Arc::new(router_key(2))));
+        let recorded = DvSync::with_trust(name("/ndn"), name("/ndn/r2"), 5, trust.into())
+            .build_sync_interest(SyncKind::Active)
+            .unwrap();
+        let mut syncs = 0;
+        let r4 = pfx_sync_of(4).build_sync_interest().unwrap();
+        let arrived = r4s_prefixes_arrive(fetcher(), 4, |ears| {
+            let _ = ears
+                .sync
+                .process_sync_interest(&recorded, FaceId(9), SyncKind::Active);
+            syncs += 1;
+            // The stranger was there first.
+            if syncs == 2 {
+                ears.pfx_sync.process_sync_interest(&r4).unwrap();
+            }
+        });
+        assert!(arrived.await);
+    }
+
+    /// r2, trusted, keeps saying that r3, whose prefixes are known, has new
+    /// ones, and lets nobody fetch them: r4's have their turn.
+    #[tokio::test(start_paused = true)]
+    async fn a_liar_about_a_known_router_holds_up_no_others() {
+        let (face, fetcher) = fetcher();
+        let r3_at = |seq| NeighborAdvance {
+            name: name("/ndn/r3"),
+            boot: 5,
+            seq,
+        };
+        fetcher.pfx_sync.mark_fetched(&r3_at(1));
+        let liar = pfx_sync_of(2);
+        let r4 = pfx_sync_of(4).build_sync_interest().unwrap();
+        let mut syncs = 1;
+        let arrived = r4s_prefixes_arrive((face, fetcher), 4, |ears| {
+            syncs += 1;
+            liar.mark_fetched(&r3_at(syncs));
+            let lie = liar.build_sync_interest().unwrap();
+            ears.pfx_sync.process_sync_interest(&lie).unwrap();
+            if syncs == 3 {
+                ears.pfx_sync.process_sync_interest(&r4).unwrap();
+            }
+        });
+        assert!(arrived.await);
     }
 
     fn r2_advance() -> NeighborAdvance {
@@ -1721,7 +1869,7 @@ mod tests {
         let asked = Interest::decode(face.recv_bytes().await.unwrap()).unwrap();
         let data = only_segment((*asked.name).clone(), b"");
         let data = match genuine {
-            true => data.sign_with_sync(&r2_key()).unwrap(),
+            true => data.sign_with_sync(&router_key(2)).unwrap(),
             false => data.sign_digest_sha256(),
         };
         face.send_bytes(data).await.unwrap();
