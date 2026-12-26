@@ -15,12 +15,14 @@ use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use ndn_packet::{Data, Interest, Name, NameComponent, encode::InterestBuilder};
+use ndn_packet::encode::{DataBuilder, InterestBuilder};
+use ndn_packet::{Data, Interest, Name, NameComponent};
 use ndn_sync::{NeighborAdvance, SvsLocal, SvsLocalError, decode_svs_data};
 use ndn_transport::FaceId;
 use parking_lot::Mutex;
 
-use crate::protocols::dv::fetches::FetchTracker;
+use crate::protocols::dv::fetches::{FetchTracker, known};
+use crate::protocols::dv::signing::DvTrustHandle;
 use crate::protocols::dv::tlv::Advertisement;
 
 const KW_DV: &[u8] = b"DV";
@@ -49,6 +51,10 @@ pub enum DvSyncError {
     MissingAppParam,
     DataDecode,
     Svs(SvsLocalError),
+    /// This router's own, sent back by a neighbour that forwards it.
+    Own,
+    /// Well-formed, but not to be believed; why. It changed nothing.
+    Refused(String),
 }
 
 impl From<SvsLocalError> for DvSyncError {
@@ -69,6 +75,8 @@ impl std::fmt::Display for DvSyncError {
             }
             DvSyncError::DataDecode => write!(f, "sync Interest AppParam is not a valid Data"),
             DvSyncError::Svs(e) => write!(f, "sync state-vector codec: {e}"),
+            DvSyncError::Own => write!(f, "it is this router's own"),
+            DvSyncError::Refused(why) => write!(f, "refused: {why}"),
         }
     }
 }
@@ -126,32 +134,11 @@ pub struct DvSync {
     /// Which neighbours' advertisements are applied or queued for fetch.
     fetches: FetchTracker,
     faces: RwLock<HashMap<Name, FaceBinding>>,
-    /// Defaults to [`crate::protocols::dv::signing::DvInsecure`]
-    /// (`DigestSha256` outgoing, accepts every incoming packet —
-    /// matches ndnd's `KeyChainUri = "insecure"`).
-    trust: crate::protocols::dv::signing::DvTrustHandle,
+    trust: DvTrustHandle,
 }
 
 impl DvSync {
-    /// Uses [`crate::protocols::dv::signing::DvInsecure`]; call
-    /// [`Self::with_trust`] to install
-    /// [`crate::protocols::dv::signing::DvStaticKeys`] or
-    /// [`crate::protocols::dv::signing::DvLvs`].
-    pub fn new(network: Name, router: Name, boot: u64) -> Self {
-        Self::with_trust(
-            network,
-            router,
-            boot,
-            crate::protocols::dv::signing::DvInsecure::handle(),
-        )
-    }
-
-    pub fn with_trust(
-        network: Name,
-        router: Name,
-        boot: u64,
-        trust: crate::protocols::dv::signing::DvTrustHandle,
-    ) -> Self {
+    pub fn with_trust(network: Name, router: Name, boot: u64, trust: DvTrustHandle) -> Self {
         Self {
             network,
             router: router.clone(),
@@ -163,7 +150,7 @@ impl DvSync {
         }
     }
 
-    pub fn trust(&self) -> &crate::protocols::dv::signing::DvTrustHandle {
+    pub fn trust(&self) -> &DvTrustHandle {
         &self.trust
     }
 
@@ -193,12 +180,13 @@ impl DvSync {
     /// Data packet carried inside an outgoing Sync Interest's
     /// AppParam (per ndnd's `advert_sync.go`).
     pub fn sync_data_name(&self) -> Name {
-        let mut name = localhop().append_components(self.router.components());
-        name = name
-            .append_component(NameComponent::keyword(Bytes::from_static(KW_DV)))
-            .append_component(NameComponent::keyword(Bytes::from_static(KW_ADV)))
-            .append_component(NameComponent::keyword(Bytes::from_static(KW_SYNC)));
-        name
+        Self::peer_sync_data_name(&self.router)
+    }
+
+    /// Same shape as [`Self::sync_data_name`] but for an arbitrary peer.
+    pub fn peer_sync_data_name(peer: &Name) -> Name {
+        Self::peer_advertisement_data_prefix(peer)
+            .append_component(NameComponent::keyword(Bytes::from_static(KW_SYNC)))
     }
 
     /// `/localhop/<router>/32=DV/32=ADV/t=<boot>/v=<seq>` — name of
@@ -302,29 +290,34 @@ impl DvSync {
     /// Both `Active` and `Passive` carry the same payload (a self-only
     /// state vector wrapped in a Data packet); the receiver
     /// distinguishes by which prefix the Interest matched on the FIB.
-    pub fn build_sync_interest(&self, kind: SyncKind) -> Bytes {
+    ///
+    /// `None` when it could not be signed.
+    pub fn build_sync_interest(&self, kind: SyncKind) -> Option<Bytes> {
         let sv_bytes = self.svs.encode_self_state_vector();
-        let inner_data = crate::protocols::dv::signing::encode_inner_data(
-            &self.sync_data_name(),
-            &sv_bytes,
-            self.trust.as_ref(),
-        );
+        let inner_data = self
+            .trust
+            .sign(DataBuilder::new(self.sync_data_name(), &sv_bytes).freshness(Duration::ZERO))?;
 
         let interest_name = match kind {
             SyncKind::Active => self.active_sync_prefix(),
             SyncKind::Passive => self.passive_sync_prefix(),
         };
-        InterestBuilder::new(interest_name)
-            .lifetime(Duration::from_millis(1000))
-            .hop_limit(2) // SPEC.md §4: HopLimit of 2, localhop
-            .app_parameters(inner_data.to_vec())
-            .build()
+        Some(
+            InterestBuilder::new(interest_name)
+                .lifetime(Duration::from_millis(1000))
+                .hop_limit(2) // SPEC.md §4: HopLimit of 2, localhop
+                .app_parameters(inner_data.to_vec())
+                .build(),
+        )
     }
 
     /// Per SPEC.md §4 step 6, the incoming face of a Sync Interest is
     /// used to set up data routes to that neighbour. Per step 3, an
     /// active sync wins over a passive sync for face routing when both
     /// apply.
+    ///
+    /// Only the router whose Sync Data it is is heard, of itself alone. The
+    /// reference takes every entry of the vector.
     pub fn process_sync_interest(
         &self,
         interest_bytes: &Bytes,
@@ -338,39 +331,47 @@ impl DvSync {
             .cloned()
             .ok_or(DvSyncError::MissingAppParam)?;
 
-        // Untrusted/forged Data is silently dropped — the receipt is
-        // empty so no face binding moves and no advance is queued.
-        // Insecure deployments fall through `validate`'s default impl
-        // which accepts everything.
         let data = Data::decode(app_param).map_err(|_| DvSyncError::DataDecode)?;
-        if !crate::protocols::dv::signing::validate_inner_data(&data, self.trust.as_ref()) {
-            return Ok(SyncReceipt::default());
+        if *data.name == self.sync_data_name() {
+            return Err(DvSyncError::Own);
         }
         let content = data.content().cloned().unwrap_or_default();
-        let entries = decode_svs_data(&content)?;
-
-        let mut receipt = SyncReceipt::default();
-        let is_active = kind == SyncKind::Active;
-        for entry in &entries {
-            if let Some(change) = self.update_face(&entry.name, incoming_face, is_active) {
-                receipt.face_changes.push(change);
-            }
-            // A newer state, or one whose fetch failed: fetch it, unless queued.
-            self.svs.apply_entry(entry);
-            if let Some(fetch) = self.fetches.queue(&self.svs, &entry.name) {
-                receipt.fetches.push(fetch);
-            }
+        let entry = decode_svs_data(&content)?
+            .into_iter()
+            .find(|e| Self::peer_sync_data_name(&e.name) == *data.name)
+            .ok_or_else(|| {
+                DvSyncError::Refused(format!("{} says nothing of its own router", data.name))
+            })?;
+        self.trust
+            .check(&data, &entry.name)
+            .map_err(DvSyncError::Refused)?;
+        // It carries no time: one of before a restart verifies for good, and
+        // whoever kept it could draw the neighbour's routes to its own face.
+        if known(&self.svs, &entry.name) > Some((entry.boot, entry.seq)) {
+            return Err(DvSyncError::Refused(format!(
+                "it is older than what {} sent before",
+                entry.name
+            )));
         }
-        Ok(receipt)
+
+        let is_active = kind == SyncKind::Active;
+        let face_change = self.update_face(&entry.name, incoming_face, is_active);
+        // A newer state, or one whose fetch failed: fetch it, unless queued.
+        self.svs.apply_entry(&entry);
+        Ok(SyncReceipt {
+            fetches: self
+                .fetches
+                .queue(&self.svs, &entry.name)
+                .into_iter()
+                .collect(),
+            face_changes: face_change.into_iter().collect(),
+        })
     }
 
     /// Mirrors `ndnd/dv/table/neighbor_table.go::RecvPing`. Returns a
     /// [`FaceChange`] if the binding moved or `None` if unchanged (or
     /// skipped because an active binding shadows a passive sync).
     fn update_face(&self, neighbor: &Name, face_id: FaceId, is_active: bool) -> Option<FaceChange> {
-        if neighbor == &self.router {
-            return None;
-        }
         let mut faces = self.faces.write().expect("DvSync::faces poisoned");
         match faces.get_mut(neighbor) {
             Some(binding) => {
@@ -426,14 +427,13 @@ impl DvSync {
             .collect()
     }
 
-    /// Drop the face binding for `neighbor` and forget its applied
-    /// advertisement, whose routes the caller drops. The underlying SVS
-    /// state is intentionally preserved: on rejoin, the SVS skip-rule
-    /// handles a new boot timestamp, and its next Sync Interest queues a
-    /// fetch even at the same `(boot, seq)`.
+    /// Drop all that is known of `neighbor`, whose routes the caller drops,
+    /// as the reference does: its next Sync Interest makes it a neighbour
+    /// anew at any `(boot, seq)`, its clock having perhaps gone back.
     pub fn forget_neighbor(&self, neighbor: &Name) {
         let mut faces = self.faces.write().expect("DvSync::faces poisoned");
         faces.remove(neighbor);
+        self.svs.forget(neighbor);
         self.fetches.forget(neighbor);
     }
 }
@@ -455,9 +455,15 @@ impl NameAppendExt for Name {
     }
 }
 
-/// Test-only: publish an advertisement that differs from the published one.
 #[cfg(test)]
 impl DvSync {
+    /// Verifies nothing.
+    pub(crate) fn new(network: Name, router: Name, boot: u64) -> Self {
+        let trust = crate::protocols::dv::signing::DvTrust::insecure(None);
+        Self::with_trust(network, router, boot, trust.into())
+    }
+
+    /// Publish an advertisement that differs from the published one.
     pub(crate) fn publish_next(&self) -> u64 {
         let adv = Advertisement {
             entries: vec![crate::protocols::dv::tlv::AdvEntry {
@@ -560,7 +566,7 @@ mod tests {
     fn build_sync_interest_active_is_valid_interest() {
         let dv = fresh("/r1", 100);
         dv.publish_next();
-        let wire = dv.build_sync_interest(SyncKind::Active);
+        let wire = dv.build_sync_interest(SyncKind::Active).unwrap();
         let interest = Interest::decode(wire).expect("Sync Interest must be valid");
         // Name should be the active sync prefix (with a trailing
         // ParametersSha256DigestComponent appended by InterestBuilder).
@@ -576,7 +582,7 @@ mod tests {
     #[test]
     fn build_passive_interest_uses_passive_prefix() {
         let dv = fresh("/r1", 100);
-        let wire = dv.build_sync_interest(SyncKind::Passive);
+        let wire = dv.build_sync_interest(SyncKind::Passive).unwrap();
         let interest = Interest::decode(wire).unwrap();
         assert_eq!(interest.name.components()[4].value.as_ref(), b"PSV");
     }
@@ -588,7 +594,7 @@ mod tests {
 
         // r1 publishes an advertisement (seq -> 1) and sends an active sync.
         r1.publish_next();
-        let wire = r1.build_sync_interest(SyncKind::Active);
+        let wire = r1.build_sync_interest(SyncKind::Active).unwrap();
 
         // r2 receives it on face 7 as an active sync.
         let receipt = r2
@@ -606,7 +612,7 @@ mod tests {
         // Symmetric: r2 sends, r1 receives on face 8.
         r2.publish_next();
         r2.publish_next();
-        let wire = r2.build_sync_interest(SyncKind::Active);
+        let wire = r2.build_sync_interest(SyncKind::Active).unwrap();
         let receipt = r1
             .process_sync_interest(&wire, FaceId(8), SyncKind::Active)
             .unwrap();
@@ -622,7 +628,7 @@ mod tests {
         let r1 = fresh("/r1", 100);
         let r2 = fresh("/r2", 200);
         r1.publish_next();
-        let wire = r1.build_sync_interest(SyncKind::Active);
+        let wire = r1.build_sync_interest(SyncKind::Active).unwrap();
 
         let first = r2
             .process_sync_interest(&wire, FaceId(7), SyncKind::Active)
@@ -645,7 +651,7 @@ mod tests {
         let r2 = fresh("/r2", 200);
         let sync = |r1: &DvSync| {
             r2.process_sync_interest(
-                &r1.build_sync_interest(SyncKind::Active),
+                &r1.build_sync_interest(SyncKind::Active).unwrap(),
                 FaceId(7),
                 SyncKind::Active,
             )
@@ -678,8 +684,8 @@ mod tests {
         let r2 = fresh("/r2", 200);
         let r1 = fresh("/r1", 100);
         r1.publish_next();
-        let active_wire = r1.build_sync_interest(SyncKind::Active);
-        let passive_wire = r1.build_sync_interest(SyncKind::Passive);
+        let active_wire = r1.build_sync_interest(SyncKind::Active).unwrap();
+        let passive_wire = r1.build_sync_interest(SyncKind::Passive).unwrap();
 
         // Active sync from r1 on face 7 — r2 binds r1 to face 7 (active).
         let _ = r2
@@ -705,8 +711,8 @@ mod tests {
         let r2 = fresh("/r2", 200);
         let r1 = fresh("/r1", 100);
         r1.publish_next();
-        let passive_wire = r1.build_sync_interest(SyncKind::Passive);
-        let active_wire = r1.build_sync_interest(SyncKind::Active);
+        let passive_wire = r1.build_sync_interest(SyncKind::Passive).unwrap();
+        let active_wire = r1.build_sync_interest(SyncKind::Active).unwrap();
 
         // First, passive bind on face 9.
         let _ = r2
@@ -730,7 +736,7 @@ mod tests {
         let r2 = fresh("/r2", 200);
         let r1 = fresh("/r1", 100);
         r1.publish_next();
-        let passive_wire = r1.build_sync_interest(SyncKind::Passive);
+        let passive_wire = r1.build_sync_interest(SyncKind::Passive).unwrap();
 
         let _ = r2
             .process_sync_interest(&passive_wire, FaceId(9), SyncKind::Passive)
@@ -761,7 +767,7 @@ mod tests {
         let s = fresh("/me", 100);
         let peer = fresh("/r2", 200);
         peer.publish_next();
-        let wire = peer.build_sync_interest(SyncKind::Active);
+        let wire = peer.build_sync_interest(SyncKind::Active).unwrap();
         s.process_sync_interest(&wire, FaceId(7), SyncKind::Active)
             .unwrap();
         let now = Instant::now();
@@ -776,7 +782,7 @@ mod tests {
         let s = fresh("/me", 100);
         let peer = fresh("/r2", 200);
         peer.publish_next();
-        let wire = peer.build_sync_interest(SyncKind::Active);
+        let wire = peer.build_sync_interest(SyncKind::Active).unwrap();
         s.process_sync_interest(&wire, FaceId(7), SyncKind::Active)
             .unwrap();
         // Advance "now" beyond the dead interval (use a duration
@@ -789,19 +795,18 @@ mod tests {
     }
 
     #[test]
-    fn forget_neighbor_drops_face_binding() {
+    fn forget_neighbor_drops_all_that_is_known_of_it() {
         let s = fresh("/me", 100);
         let peer = fresh("/r2", 200);
         peer.publish_next();
-        let wire = peer.build_sync_interest(SyncKind::Active);
+        let wire = peer.build_sync_interest(SyncKind::Active).unwrap();
         s.process_sync_interest(&wire, FaceId(7), SyncKind::Active)
             .unwrap();
         assert_eq!(s.neighbor_face(&name("/r2")), Some((FaceId(7), true)));
 
         s.forget_neighbor(&name("/r2"));
         assert_eq!(s.neighbor_face(&name("/r2")), None);
-        // SVS state intact: the seq of a rejoining neighbour is known.
-        assert_eq!(s.neighbor_seq(&name("/r2")), Some((200, 1)));
+        assert_eq!(s.neighbor_seq(&name("/r2")), None);
     }
 
     #[test]
@@ -812,7 +817,7 @@ mod tests {
         let s = fresh("/me", 100);
         let peer = fresh("/r2", 200);
         peer.publish_next();
-        let wire1 = peer.build_sync_interest(SyncKind::Active);
+        let wire1 = peer.build_sync_interest(SyncKind::Active).unwrap();
         s.process_sync_interest(&wire1, FaceId(7), SyncKind::Active)
             .unwrap();
         std::thread::sleep(Duration::from_millis(3));
@@ -855,14 +860,9 @@ mod tests {
         r1.publish_next();
         // r1 receives its own sync (could happen with a multicast loop
         // mis-configuration). Should NOT bind a face for self.
-        let wire = r1.build_sync_interest(SyncKind::Active);
-        let receipt = r1
-            .process_sync_interest(&wire, FaceId(5), SyncKind::Active)
-            .unwrap();
-        assert!(receipt.fetches.is_empty(), "self-bounce must not fetch");
-        assert!(
-            receipt.face_changes.is_empty(),
-            "self-bounce must not bind face",
-        );
+        let wire = r1.build_sync_interest(SyncKind::Active).unwrap();
+        let taken = r1.process_sync_interest(&wire, FaceId(5), SyncKind::Active);
+        assert_eq!(taken.unwrap_err(), DvSyncError::Own);
+        assert_eq!(r1.neighbor_face(&name("/r1")), None);
     }
 }

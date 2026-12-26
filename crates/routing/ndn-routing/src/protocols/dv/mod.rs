@@ -8,6 +8,13 @@
 //! - LP reliability default OFF (NDN-LP Ack/TxSequence rejected by ndnd).
 //! - Adv/Pfx Data content is bare entries (no outer 0xC9/0x12D wrapper),
 //!   matching ndnd's `client.Produce`.
+//! - Other routers' keys are listed by the operator, not found by their
+//!   certificates ([`signing`]).
+//! - A router is heard of itself alone: ndnd takes what a neighbour's
+//!   Advertisement Sync and Prefix Data say of any router, and any number
+//!   its Prefix Sync names.
+//! - Prefix snapshots (`32=SNAP`) are not served, so an ndnd router learns
+//!   no prefixes from this one.
 
 mod fetches;
 pub mod fib;

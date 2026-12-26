@@ -1,17 +1,34 @@
-//! Which routers' published Data a sync group member has applied, or has a
-//! fetch queued for. Shared by Adv Sync ([`super::sync::DvSync`]) and Pfx
-//! Sync ([`super::pfx_sync::DvPfxSync`]).
+//! Which routers' published Data is to be fetched: [`FetchTracker`] for
+//! advertisements, whose numbers each neighbour announces itself, and
+//! [`Hearsay`] for Prefix Data, whose numbers the members of the Prefix Sync
+//! group pass on for each other.
 //!
-//! A router is fetched while its newest known `(boot, seq)` is not applied,
-//! with at most one fetch queued per router. A failed fetch leaves the state
+//! At most one fetch is queued per router. A failed one leaves the state
 //! unapplied, so the next Sync Interest naming that router queues it again,
 //! rather than waiting for the router's next change.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use ndn_packet::Name;
-use ndn_sync::{NeighborAdvance, SvsLocal};
+use ndn_sync::{NeighborAdvance, StateEntry, SvsLocal};
 use parking_lot::Mutex;
+
+/// A `(boot, seq)`, in the order a router goes through them.
+pub(crate) type Number = (u64, u64);
+
+/// `router`'s newest state known to `svs`.
+pub(crate) fn known(svs: &SvsLocal, router: &Name) -> Option<Number> {
+    svs.neighbor(router).map(|n| (n.boot, n.seq))
+}
+
+fn advance(router: &Name, (boot, seq): Number) -> NeighborAdvance {
+    NeighborAdvance {
+        name: router.clone(),
+        boot,
+        seq,
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct FetchTracker {
@@ -20,24 +37,10 @@ pub(crate) struct FetchTracker {
 
 #[derive(Default)]
 struct FetchState {
-    /// Per router, the `(boot, seq)` whose Data was applied.
-    applied: HashMap<Name, (u64, u64)>,
+    /// Per router, the state whose Data was applied.
+    applied: HashMap<Name, Number>,
     /// Routers with a fetch queued.
     queued: HashSet<Name>,
-}
-
-impl FetchState {
-    /// Queue `router` at its newest known `(boot, seq)` unless that state is
-    /// applied or a fetch is already queued.
-    fn queue(&mut self, router: &Name, boot: u64, seq: u64) -> Option<NeighborAdvance> {
-        (self.applied.get(router) != Some(&(boot, seq)) && self.queued.insert(router.clone())).then(
-            || NeighborAdvance {
-                name: router.clone(),
-                boot,
-                seq,
-            },
-        )
-    }
 }
 
 impl FetchTracker {
@@ -45,17 +48,9 @@ impl FetchTracker {
     /// applied or already queued. Returns the fetch to queue.
     pub(crate) fn queue(&self, svs: &SvsLocal, router: &Name) -> Option<NeighborAdvance> {
         let mut state = self.state.lock();
-        let newest = svs.neighbor(router)?;
-        state.queue(router, newest.boot, newest.seq)
-    }
-
-    /// [`Self::queue`] for every router `svs` knows.
-    pub(crate) fn queue_all(&self, svs: &SvsLocal) -> Vec<NeighborAdvance> {
-        let mut state = self.state.lock();
-        svs.neighbors()
-            .into_iter()
-            .filter_map(|n| state.queue(&n.name, n.boot, n.seq))
-            .collect()
+        let newest = known(svs, router)?;
+        (state.applied.get(router) != Some(&newest) && state.queued.insert(router.clone()))
+            .then(|| advance(router, newest))
     }
 
     /// Take `router`'s queued fetch: its newest state known to `svs`, unless
@@ -63,12 +58,8 @@ impl FetchTracker {
     pub(crate) fn start(&self, svs: &SvsLocal, router: &Name) -> Option<NeighborAdvance> {
         let mut state = self.state.lock();
         state.queued.remove(router);
-        let newest = svs.neighbor(router)?;
-        (state.applied.get(router) != Some(&(newest.boot, newest.seq))).then(|| NeighborAdvance {
-            name: router.clone(),
-            boot: newest.boot,
-            seq: newest.seq,
-        })
+        let newest = known(svs, router)?;
+        (state.applied.get(router) != Some(&newest)).then(|| advance(router, newest))
     }
 
     /// Record that `adv`'s Data was fetched and applied.
@@ -83,5 +74,114 @@ impl FetchTracker {
     /// a fetch even if its state did not change.
     pub(crate) fn forget(&self, router: &Name) {
         self.state.lock().applied.remove(router);
+    }
+}
+
+/// What each member of the Prefix Sync group says the others are at. None of
+/// it counts until the router's own Data bears it out: a member naming a
+/// number a router never reaches costs one failed fetch each time it says
+/// so, and keeps nobody else's word from being tried.
+#[derive(Default)]
+pub(crate) struct Hearsay {
+    state: Mutex<HearsayState>,
+}
+
+#[derive(Default)]
+struct HearsayState {
+    /// Per router, what each member last said of it.
+    said: HashMap<Name, HashMap<Name, Saying>>,
+    queued: HashSet<Name>,
+    tries: u64,
+}
+
+struct Saying {
+    number: Number,
+    /// Which try took this member's word last; 0: none did.
+    tried: u64,
+    /// Not tried since the number changed.
+    untried: bool,
+}
+
+impl HearsayState {
+    /// What is said of `router` that is newer than what `svs` took.
+    fn news<'a>(
+        &'a mut self,
+        svs: &SvsLocal,
+        router: &Name,
+    ) -> impl Iterator<Item = &'a mut Saying> + use<'a> {
+        let taken = known(svs, router);
+        self.said
+            .get_mut(router)
+            .into_iter()
+            .flat_map(HashMap::values_mut)
+            .filter(move |s| Some(s.number) > taken)
+    }
+}
+
+impl Hearsay {
+    /// Note the state vector of member `by`, in place of its previous one.
+    pub(crate) fn note(&self, by: &Name, vector: &[StateEntry]) {
+        let mut state = self.state.lock();
+        state.said.retain(|router, said| {
+            if !vector.iter().any(|e| e.name == *router) {
+                said.remove(by);
+            }
+            !said.is_empty()
+        });
+        for entry in vector {
+            let number = (entry.boot, entry.seq);
+            state
+                .said
+                .entry(entry.name.clone())
+                .or_default()
+                .entry(by.clone())
+                .and_modify(|s| {
+                    s.untried |= s.number != number;
+                    s.number = number;
+                })
+                .or_insert(Saying {
+                    number,
+                    tried: 0,
+                    untried: true,
+                });
+        }
+    }
+
+    /// Queue a fetch for every router of which something newer than `svs`
+    /// took is said, unless one is queued. Returns those routers.
+    pub(crate) fn queue_all(&self, svs: &SvsLocal) -> Vec<Name> {
+        let mut state = self.state.lock();
+        let routers: Vec<Name> = state.said.keys().cloned().collect();
+        routers
+            .into_iter()
+            .filter(|router| {
+                state.news(svs, router).next().is_some() && state.queued.insert(router.clone())
+            })
+            .collect()
+    }
+
+    /// Take `router`'s queued fetch: of what is said, the word of the member
+    /// tried least recently, among those the newest.
+    pub(crate) fn start(&self, svs: &SvsLocal, router: &Name) -> Option<NeighborAdvance> {
+        let mut state = self.state.lock();
+        state.queued.remove(router);
+        state.tries += 1;
+        let now = state.tries;
+        let number = state
+            .news(svs, router)
+            .min_by_key(|s| (s.tried, Reverse(s.number)))?
+            .number;
+        for said in state.news(svs, router).filter(|s| s.number == number) {
+            said.tried = now;
+            said.untried = false;
+        }
+        Some(advance(router, number))
+    }
+
+    /// A fetch of `router`'s Data failed. Whether another is queued for it
+    /// now, of what somebody else said.
+    pub(crate) fn queue_untried(&self, svs: &SvsLocal, router: &Name) -> bool {
+        let mut state = self.state.lock();
+        state.news(svs, router).any(|s| s.untried) && state.queued.insert(router.clone())
     }
 }

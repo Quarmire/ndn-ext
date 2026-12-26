@@ -15,20 +15,21 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use ndn_app::{Consumer, Producer};
+use ndn_app::{Consumer, DEFAULT_INTEREST_LIFETIME, Producer};
 use ndn_discovery::{
     DiscoveryContext, DiscoveryProtocol, InboundMeta, NeighborTableView, ProtocolId,
 };
 use ndn_engine::observability::targets as t;
 use ndn_engine::rib::RibRoute;
 use ndn_engine::{
-    ConfigError, ConfigUpdate, ReadvertiseDestination, ReadvertisedPrefixes, RoutingHandle,
-    RoutingProtocol, RoutingProtocolStatus,
+    ConfigError, ConfigUpdate, ForwarderEngine, ReadvertiseDestination, ReadvertisedPrefixes,
+    RoutingHandle, RoutingProtocol, RoutingProtocolStatus,
 };
 use ndn_face::local::InProcHandle;
 use ndn_mgmt_wire::control_parameters::origin;
 use ndn_mgmt_wire::control_parameters::route_flags;
-use ndn_packet::{Interest, Name};
+use ndn_packet::encode::{DataBuilder, InterestBuilder};
+use ndn_packet::{Data, Interest, Name};
 use ndn_transport::FaceId;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -38,7 +39,8 @@ use crate::protocols::dv::fib::{FibUpdate, NextHop, compute_fib_updates};
 use crate::protocols::dv::pfx_sync::DvPfxSync;
 use crate::protocols::dv::prefix::PrefixTable;
 use crate::protocols::dv::rib::DvRib;
-use crate::protocols::dv::sync::{DvSync, SyncKind};
+use crate::protocols::dv::signing::DvTrustHandle;
+use crate::protocols::dv::sync::{DvSync, DvSyncError, SyncKind};
 use crate::protocols::dv::tlv::{Advertisement, PrefixOpList};
 use ndn_sync::NeighborAdvance;
 
@@ -91,7 +93,7 @@ impl DvConfig {
 /// blocks ([`DvSync`], [`DvRib`], [`PrefixTable`]) and registers
 /// with the engine via [`RoutingProtocol`].
 ///
-/// Wrap in `Arc` (returned from [`Self::new`]); the `Arc` is shared
+/// Wrap in `Arc` (returned from [`Self::with_io`]); the `Arc` is shared
 /// between the engine's routing registry and any caller that needs
 /// to introspect or drive the protocol (e.g. mgmt verb handlers).
 pub struct DvProtocol {
@@ -119,9 +121,9 @@ pub struct DvProtocol {
     /// tick emits active and passive Sync instead of waiting out
     /// `adv_sync_interval`.
     adv_changed: Arc<AtomicBool>,
-    /// Set when our own prefix announcements changed, or a Pfx Sync
-    /// Interest brought a newer state to relay: the next tick emits a Pfx
-    /// Sync Interest instead of waiting out `pfx_sync_interval`.
+    /// Set when our own prefix announcements changed, or another router's
+    /// newer Prefix Data was applied, to relay that state: the next tick
+    /// emits a Pfx Sync Interest instead of waiting out `pfx_sync_interval`.
     pfx_changed: Arc<AtomicBool>,
     /// Faces from which we recently received a passive Sync Interest;
     /// our passive Sync is sent back on these. Entries older than
@@ -133,8 +135,9 @@ pub struct DvProtocol {
     /// fetch per neighbour.
     advance_tx: mpsc::UnboundedSender<NeighborAdvance>,
     advance_rx: Mutex<Option<mpsc::UnboundedReceiver<NeighborAdvance>>>,
-    /// Caller supplies via [`with_io`]; consumed by `start()`. `None`
-    /// disables the fetch task (test-only `new()` constructor).
+    /// Caller supplies via [`with_io`](Self::with_io); consumed by
+    /// `start()`. `None` disables the fetch task (test-only `new()`
+    /// constructor).
     fetch_handle: Mutex<Option<InProcHandle>>,
     /// `None` disables the producer task.
     produce_handle: Mutex<Option<InProcHandle>>,
@@ -146,63 +149,34 @@ pub struct DvProtocol {
     /// `notified()`. Its single permit keeps a change made while the
     /// task is busy from being lost.
     notify_recompute: Arc<tokio::sync::Notify>,
-    /// Independent from `advance_tx` so the two protocol legs don't
-    /// share queue state.
-    pfx_advance_tx: mpsc::UnboundedSender<NeighborAdvance>,
-    pfx_advance_rx: Mutex<Option<mpsc::UnboundedReceiver<NeighborAdvance>>>,
+    /// Routers whose Prefix Data to fetch. Independent from `advance_tx` so
+    /// the two protocol legs don't share queue state.
+    pfx_advance_tx: mpsc::UnboundedSender<Name>,
+    pfx_advance_rx: Mutex<Option<mpsc::UnboundedReceiver<Name>>>,
 }
 
 impl DvProtocol {
-    /// Test-only constructor: no I/O wiring; `start()` will not spawn
-    /// the fetcher/producer tasks. Use [`Self::with_io`] in production.
-    pub fn new(config: DvConfig) -> Arc<Self> {
-        Self::build(
-            config,
-            None,
-            None,
-            None,
-            crate::protocols::dv::signing::DvInsecure::handle(),
-        )
+    /// No I/O wiring and no verification; `start()` will not spawn the
+    /// fetcher/producer tasks.
+    #[cfg(test)]
+    pub(crate) fn new(config: DvConfig) -> Arc<Self> {
+        let trust = crate::protocols::dv::signing::DvTrust::insecure(None);
+        Self::build(config, None, None, None, trust.into())
     }
 
-    /// Like [`Self::new`] but threads a custom
-    /// [`crate::protocols::dv::signing::DvTrust`].
-    pub fn new_with_trust(
-        config: DvConfig,
-        trust: crate::protocols::dv::signing::DvTrustHandle,
-    ) -> Arc<Self> {
-        Self::build(config, None, None, None, trust)
-    }
-
-    /// Production constructor. The caller creates two
-    /// [`ndn_face::local::InProcFace`] pairs (outgoing fetches, serving
-    /// incoming fetches), installs the engine-side halves via
-    /// [`ndn_engine::EngineBuilder::face`], and passes the application
-    /// handles plus the producer face id here. `start()` installs a FIB
-    /// entry routing `/localhop/<self>/32=DV/32=ADV` to the producer face.
+    /// The caller creates two [`ndn_face::local::InProcFace`] pairs
+    /// (outgoing fetches, serving incoming fetches), installs the
+    /// engine-side halves via [`ndn_engine::EngineBuilder::face`], and
+    /// passes the application handles plus the producer face id here.
+    /// `start()` installs a FIB entry routing `/localhop/<self>/32=DV/32=ADV`
+    /// to the producer face. Once the engine is built it must be
+    /// [`prepare`](Self::prepare)d too.
     pub fn with_io(
         config: DvConfig,
         fetch_handle: InProcHandle,
         produce_handle: InProcHandle,
         produce_face_id: FaceId,
-    ) -> Arc<Self> {
-        Self::build(
-            config,
-            Some(fetch_handle),
-            Some(produce_handle),
-            Some(produce_face_id),
-            crate::protocols::dv::signing::DvInsecure::handle(),
-        )
-    }
-
-    /// Like [`Self::with_io`] with a custom
-    /// [`crate::protocols::dv::signing::DvTrust`].
-    pub fn with_io_and_trust(
-        config: DvConfig,
-        fetch_handle: InProcHandle,
-        produce_handle: InProcHandle,
-        produce_face_id: FaceId,
-        trust: crate::protocols::dv::signing::DvTrustHandle,
+        trust: DvTrustHandle,
     ) -> Arc<Self> {
         Self::build(
             config,
@@ -213,12 +187,35 @@ impl DvProtocol {
         )
     }
 
+    /// Have `engine` leave DV's Data to DV to judge, whatever the forwarder
+    /// itself trusts: what `fetch_face` asks for is handed over unvalidated
+    /// and never answered from the Content Store, and the Prefix Data other
+    /// routers fetch through this one is carried in transit, unvalidated and
+    /// uncached.
+    pub fn prepare(&self, engine: &ForwarderEngine, fetch_face: FaceId) {
+        engine.set_consumer_validates(fetch_face, true);
+        let prefix_data = DvPfxSync::group_prefix(&self.config.network);
+        if let Some(validator) = engine.validator() {
+            let held = validator.keyring().context_for(&prefix_data);
+            if !held.namespace().is_empty() {
+                warn!(
+                    target: t::ROUTING_DV,
+                    network = %self.config.network, trusted_prefix = %held.namespace(),
+                    "DV: the network lies in a trusted prefix this node holds, so its forwarder \
+                     validates by that prefix's rules the Prefix Data other routers fetch through \
+                     this one, and may refuse it; name the DV network outside it",
+                );
+            }
+        }
+        engine.transit().add(&prefix_data, || {});
+    }
+
     fn build(
         config: DvConfig,
         fetch_handle: Option<InProcHandle>,
         produce_handle: Option<InProcHandle>,
         produce_face_id: Option<FaceId>,
-        trust: crate::protocols::dv::signing::DvTrustHandle,
+        trust: DvTrustHandle,
     ) -> Arc<Self> {
         let sync = Arc::new(DvSync::with_trust(
             config.network.clone(),
@@ -305,7 +302,9 @@ impl DvProtocol {
     /// "neighbours explicitly registered" — every neighbour the
     /// engine's `NeighborTable` knows about.
     fn emit_active_sync(&self, neighbors: &Arc<dyn NeighborTableView>, ctx: &dyn DiscoveryContext) {
-        let interest = self.sync.build_sync_interest(SyncKind::Active);
+        let Some(interest) = self.sync.build_sync_interest(SyncKind::Active) else {
+            return;
+        };
         let all = neighbors.all();
         if all.is_empty() {
             trace!(target: t::ROUTING_DV, "no neighbours — skipping active sync emission");
@@ -334,7 +333,9 @@ impl DvProtocol {
     /// between fetch-and-await flow and fire-and-forget send (which
     /// could leak Nack responses into a concurrent fetch's recv path).
     fn emit_pfx_sync(&self, neighbors: &Arc<dyn NeighborTableView>, ctx: &dyn DiscoveryContext) {
-        let interest = self.pfx_sync.build_sync_interest();
+        let Some(interest) = self.pfx_sync.build_sync_interest() else {
+            return;
+        };
         let all = neighbors.all();
         if all.is_empty() {
             return;
@@ -363,7 +364,9 @@ impl DvProtocol {
             trace!(target: t::ROUTING_DV, "no passive faces — skipping passive sync emission");
             return;
         }
-        let interest = self.sync.build_sync_interest(SyncKind::Passive);
+        let Some(interest) = self.sync.build_sync_interest(SyncKind::Passive) else {
+            return;
+        };
         for face_id in passive.keys() {
             ctx.send_on(*face_id, interest.clone());
             trace!(
@@ -415,9 +418,10 @@ impl DiscoveryProtocol for DvProtocol {
                     target: t::ROUTING_DV,
                     face = incoming_face.0,
                     err = %e,
-                    "sync parse failed",
+                    "Sync Interest not taken",
                 );
-                return false;
+                // These are dealt with; the pipeline sees the malformed.
+                return matches!(e, DvSyncError::Own | DvSyncError::Refused(_));
             }
         };
 
@@ -660,6 +664,7 @@ impl RoutingProtocol for DvProtocol {
         let prefix_table = Arc::clone(&self.prefix_table);
         let pfx_advance_tx_for_producer = self.pfx_advance_tx.clone();
         let pfx_advance_tx_for_recompute = self.pfx_advance_tx.clone();
+        let pfx_advance_tx_for_fetcher = self.pfx_advance_tx.clone();
         let pfx_changed = Arc::clone(&self.pfx_changed);
         let notify_recompute = Arc::clone(&self.notify_recompute);
         let adv_changed = Arc::clone(&self.adv_changed);
@@ -694,20 +699,19 @@ impl RoutingProtocol for DvProtocol {
             // PIT tokens (ndn-app limitation).
             let fetcher_task = fetch_handle.map(|h| {
                 let cancel = cancel.child_token();
-                let sync = Arc::clone(&sync);
-                let pfx_sync = Arc::clone(&pfx_sync);
-                let rib = Arc::clone(&rib);
-                let prefix_table = Arc::clone(&prefix_table);
-                let notify_recompute = Arc::clone(&notify_recompute);
-                tokio::spawn(fetcher_loop(
-                    h,
+                let fetcher = Fetcher {
+                    consumer: Consumer::from_handle(h),
+                    sync: Arc::clone(&sync),
+                    pfx_sync: Arc::clone(&pfx_sync),
+                    rib: Arc::clone(&rib),
+                    prefix_table: Arc::clone(&prefix_table),
+                    notify_recompute: Arc::clone(&notify_recompute),
+                    pfx_changed,
+                };
+                tokio::spawn(fetcher.run(
                     advance_rx,
                     pfx_advance_rx,
-                    sync,
-                    pfx_sync,
-                    rib,
-                    prefix_table,
-                    notify_recompute,
+                    pfx_advance_tx_for_fetcher,
                     cancel,
                 ))
             });
@@ -725,7 +729,6 @@ impl RoutingProtocol for DvProtocol {
                     pfx_sync,
                     prefix_table,
                     pfx_advance_tx_for_producer,
-                    pfx_changed,
                     cancel,
                 ))
             });
@@ -814,12 +817,17 @@ fn build_adv_data_response(sync: &DvSync, requested: &Name) -> Option<Bytes> {
     if requested != &expected {
         return None;
     }
-    Some(crate::protocols::dv::signing::encode_inner_segmented_data(
-        &expected,
-        &content,
-        0,
-        sync.trust().as_ref(),
-    ))
+    sync.trust().sign(only_segment(expected, &content))
+}
+
+/// The one segment `name` (`…/seg=0`) of `content`. ndnd's `client.Produce`
+/// always emits segments and its `client.Consume` takes nothing else. Never
+/// fresh, so never answered from a cache to a consumer that asks for fresh
+/// Data.
+fn only_segment(name: Name, content: &[u8]) -> DataBuilder {
+    DataBuilder::new(name, content)
+        .freshness(Duration::ZERO)
+        .final_block_id_typed_seg(0)
 }
 
 /// Snapshot-only: the served Data always carries the full current
@@ -840,113 +848,140 @@ fn build_pfx_data_response(
         return None;
     }
     let content = prefix_table.snap().encode_content();
-    Some(crate::protocols::dv::signing::encode_inner_segmented_data(
-        &expected,
-        &content,
-        0,
-        pfx_sync.trust().as_ref(),
-    ))
+    pfx_sync.trust().sign(only_segment(expected, &content))
 }
 
-/// Drains both advance-signal queues (adv + pfx) on a single
-/// Consumer. Fetches are serialised because one `NdnConnection`
-/// can't correlate concurrent Interests without PIT tokens
-/// (`consumer.rs:188`); ndn-dv's throughput is modest enough.
-#[allow(clippy::too_many_arguments)]
-async fn fetcher_loop(
-    handle: InProcHandle,
-    mut advance_rx: mpsc::UnboundedReceiver<NeighborAdvance>,
-    mut pfx_advance_rx: mpsc::UnboundedReceiver<NeighborAdvance>,
+/// Fetches what the routers announce, and applies what is theirs.
+struct Fetcher {
+    consumer: Consumer,
     sync: Arc<DvSync>,
     pfx_sync: Arc<DvPfxSync>,
     rib: Arc<DvRib>,
     prefix_table: Arc<PrefixTable>,
     notify_recompute: Arc<tokio::sync::Notify>,
-    cancel: CancellationToken,
-) {
-    let mut consumer = Consumer::from_handle(handle);
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break,
-            queued = advance_rx.recv() => {
-                let Some(queued) = queued else { break };
-                // The neighbour's newest advertisement, unless already applied.
-                if let Some(adv) = sync.start_fetch(&queued.name) {
-                    fetch_and_apply_adv(&mut consumer, &adv, &sync, &rib, &notify_recompute).await;
+    pfx_changed: Arc<AtomicBool>,
+}
+
+impl Fetcher {
+    /// Drains both advance-signal queues (adv + pfx) on a single
+    /// Consumer. Fetches are serialised because one `NdnConnection`
+    /// can't correlate concurrent Interests without PIT tokens
+    /// (`consumer.rs:188`); ndn-dv's throughput is modest enough.
+    async fn run(
+        mut self,
+        mut advance_rx: mpsc::UnboundedReceiver<NeighborAdvance>,
+        mut pfx_advance_rx: mpsc::UnboundedReceiver<Name>,
+        pfx_advance_tx: mpsc::UnboundedSender<Name>,
+        cancel: CancellationToken,
+    ) {
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                queued = advance_rx.recv() => {
+                    let Some(queued) = queued else { break };
+                    // The neighbour's newest advertisement, unless already applied.
+                    let Some(adv) = self.sync.start_fetch(&queued.name) else { continue };
+                    if let Err(why) = self.advertisement(&adv).await {
+                        warn!(
+                            target: t::ROUTING_DV,
+                            peer = %adv.name, boot = adv.boot, seq = adv.seq, %why,
+                            "no advertisement of the neighbour's to be had (retried on its next Sync Interest)",
+                        );
+                    }
                 }
-            }
-            queued = pfx_advance_rx.recv() => {
-                let Some(queued) = queued else { break };
-                // The router's newest state, unless already applied.
-                if let Some(adv) = pfx_sync.start_fetch(&queued.name) {
-                    fetch_and_apply_pfx(&mut consumer, &adv, &pfx_sync, &prefix_table, &notify_recompute).await;
+                router = pfx_advance_rx.recv() => {
+                    let Some(router) = router else { break };
+                    // A state it is said to be at, unless already applied.
+                    let Some(adv) = self.pfx_sync.start_fetch(&router) else { continue };
+                    if let Err(why) = self.prefix_data(&adv).await {
+                        debug!(
+                            target: t::ROUTING_DV,
+                            peer = %adv.name, boot = adv.boot, seq = adv.seq, %why,
+                            "no such Prefix Data of the router's to be had (retried on the next Pfx Sync Interest or new route)",
+                        );
+                        if self.pfx_sync.queue_untried(&router) {
+                            let _ = pfx_advance_tx.send(router);
+                        }
+                    }
                 }
             }
         }
+    }
+
+    /// `name`'s only segment, if `router` signed it. What a cache holds may
+    /// be a forgery that outlasts every retry, so it is not asked.
+    async fn fetch(
+        &mut self,
+        name: Name,
+        router: &Name,
+        trust: DvTrustHandle,
+    ) -> Result<Data, String> {
+        let interest = InterestBuilder::new(name.append_segment(0))
+            .lifetime(DEFAULT_INTEREST_LIFETIME)
+            .must_be_fresh();
+        let data = self
+            .consumer
+            .fetch_with(interest)
+            .await
+            .map_err(|e| e.to_string())?;
+        trust.check(&data, router)?;
+        Ok(data)
+    }
+
+    async fn advertisement(&mut self, adv: &NeighborAdvance) -> Result<(), String> {
+        let name = DvSync::peer_advertisement_data_name(&adv.name, adv.boot, adv.seq);
+        let trust = Arc::clone(self.sync.trust());
+        let data = self.fetch(name, &adv.name, trust).await?;
+        let content = data.content().cloned().unwrap_or_default();
+        let advertisement = Advertisement::decode_content(&content)
+            .map_err(|e| format!("its content is no advertisement: {e}"))?;
+        let changes = self.rib.apply_advertisement(&adv.name, &advertisement);
+        self.sync.mark_fetched(adv);
+        // Any cost may have moved, not only a best route: our
+        // advertisement carries second-best costs and the FIB
+        // every path.
+        self.notify_recompute.notify_one();
+        debug!(
+            target: t::ROUTING_DV,
+            peer = %adv.name, changes = changes.len(),
+            "Adv Data applied to RIB",
+        );
+        Ok(())
+    }
+
+    async fn prefix_data(&mut self, adv: &NeighborAdvance) -> Result<(), String> {
+        let network = self.pfx_sync.network();
+        let name = DvPfxSync::peer_prefix_data_name(network, &adv.name, adv.boot, adv.seq);
+        let trust = Arc::clone(self.pfx_sync.trust());
+        let data = self.fetch(name, &adv.name, trust).await?;
+        let ops = own_prefixes(&data, &adv.name)?;
+        let changes = self.prefix_table.apply_op_list(&ops);
+        self.pfx_sync.mark_fetched(adv);
+        // The state is newer than what the neighbours heard of us.
+        self.pfx_changed.store(true, Ordering::Release);
+        if !changes.is_empty() {
+            self.notify_recompute.notify_one();
+        }
+        debug!(
+            target: t::ROUTING_DV,
+            peer = %adv.name, changes = changes.len(),
+            "Pfx Data applied to PrefixTable",
+        );
+        Ok(())
     }
 }
 
-async fn fetch_and_apply_adv(
-    consumer: &mut Consumer,
-    adv: &NeighborAdvance,
-    sync: &DvSync,
-    rib: &DvRib,
-    notify_recompute: &tokio::sync::Notify,
-) {
-    // ndnd's `client.Consume` always segments; single-segment fetch
-    // is sufficient for the typical Advertisement payload (< MTU).
-    let target =
-        DvSync::peer_advertisement_data_name(&adv.name, adv.boot, adv.seq).append_segment(0);
-    trace!(
-        target: t::ROUTING_DV,
-        peer = %adv.name, boot = adv.boot, seq = adv.seq,
-        "Adv Data fetch starting",
-    );
-    match consumer.fetch(target).await {
-        Ok(data) => {
-            // Refuse to apply Adv Data we can't trust. Insecure
-            // deployments still pass since `DvInsecure::validate`
-            // returns `true`.
-            if !crate::protocols::dv::signing::validate_inner_data(&data, sync.trust().as_ref()) {
-                warn!(
-                    target: t::ROUTING_DV,
-                    peer = %adv.name, boot = adv.boot, seq = adv.seq,
-                    "Adv Data dropped — DvTrust::validate returned false",
-                );
-                return;
-            }
-            let content_bytes = match data.content() {
-                Some(c) => Bytes::copy_from_slice(c),
-                None => Bytes::new(),
-            };
-            match Advertisement::decode_content(&content_bytes) {
-                Ok(advertisement) => {
-                    let changes = rib.apply_advertisement(&adv.name, &advertisement);
-                    sync.mark_fetched(adv);
-                    // Any cost may have moved, not only a best route: our
-                    // advertisement carries second-best costs and the FIB
-                    // every path.
-                    notify_recompute.notify_one();
-                    debug!(
-                        target: t::ROUTING_DV,
-                        peer = %adv.name, changes = changes.len(),
-                        "Adv Data applied to RIB",
-                    );
-                }
-                Err(e) => warn!(
-                    target: t::ROUTING_DV,
-                    peer = %adv.name, err = %e,
-                    "Adv Data content does not decode as Advertisement TLV",
-                ),
-            }
-        }
-        Err(e) => debug!(
-            target: t::ROUTING_DV,
-            peer = %adv.name, boot = adv.boot, seq = adv.seq, err = %e,
-            "Adv Data fetch failed (retried on the neighbour's next Sync Interest)",
-        ),
+/// The operations of `router`'s Prefix Data, on its own prefixes: it changes
+/// no other's. The reference applies them to whatever router they name.
+fn own_prefixes(data: &Data, router: &Name) -> Result<PrefixOpList, String> {
+    let content = data.content().cloned().unwrap_or_default();
+    let ops = PrefixOpList::decode_content(&content)
+        .map_err(|e| format!("its content is no PrefixOpList: {e}"))?;
+    if ops.exit_router != *router {
+        return Err(format!("it changes the prefixes of {}", ops.exit_router));
     }
+    Ok(ops)
 }
 
 /// Apply via [`apply_plan`].
@@ -1095,7 +1130,7 @@ async fn recompute_loop(
     network: Name,
     notify_recompute: Arc<tokio::sync::Notify>,
     adv_changed: Arc<AtomicBool>,
-    pfx_advance_tx: mpsc::UnboundedSender<NeighborAdvance>,
+    pfx_advance_tx: mpsc::UnboundedSender<Name>,
     cancel: CancellationToken,
 ) {
     let mut installed: HashMap<Name, Vec<NextHop>> = HashMap::new();
@@ -1112,6 +1147,7 @@ async fn recompute_loop(
                     adv_changed.store(true, Ordering::Release);
                     debug!(target: t::ROUTING_DV, adv_seq = seq, "advertisement changed");
                 }
+                pfx_sync.forget_unless(|router| rib.best_route(router).is_some());
 
                 let updates = compute_fib_updates(
                     &rib,
@@ -1134,8 +1170,8 @@ async fn recompute_loop(
                 apply_plan(&plan, &engine_rib, &engine_fib);
                 installed = new_installed;
                 if !plan.adds.is_empty() {
-                    for adv in pfx_sync.queue_unfetched() {
-                        let _ = pfx_advance_tx.send(adv);
+                    for router in pfx_sync.queue_unfetched() {
+                        let _ = pfx_advance_tx.send(router);
                     }
                 }
             }
@@ -1143,81 +1179,25 @@ async fn recompute_loop(
     }
 }
 
-async fn fetch_and_apply_pfx(
-    consumer: &mut Consumer,
-    adv: &NeighborAdvance,
-    pfx_sync: &DvPfxSync,
-    prefix_table: &PrefixTable,
-    notify_recompute: &tokio::sync::Notify,
-) {
-    let target = DvPfxSync::peer_prefix_data_name(pfx_sync.network(), &adv.name, adv.boot, adv.seq)
-        .append_segment(0);
-    trace!(
-        target: t::ROUTING_DV,
-        peer = %adv.name, boot = adv.boot, seq = adv.seq,
-        "Pfx Data fetch starting",
-    );
-    match consumer.fetch(target).await {
-        Ok(data) => {
-            if !crate::protocols::dv::signing::validate_inner_data(&data, pfx_sync.trust().as_ref())
-            {
-                warn!(
-                    target: t::ROUTING_DV,
-                    peer = %adv.name, boot = adv.boot, seq = adv.seq,
-                    "Pfx Data dropped — DvTrust::validate returned false",
-                );
-                return;
-            }
-            let content_bytes = match data.content() {
-                Some(c) => Bytes::copy_from_slice(c),
-                None => Bytes::new(),
-            };
-            match PrefixOpList::decode_content(&content_bytes) {
-                Ok(ops) => {
-                    let changes = prefix_table.apply_op_list(&ops);
-                    pfx_sync.mark_fetched(adv);
-                    if !changes.is_empty() {
-                        notify_recompute.notify_one();
-                    }
-                    debug!(
-                        target: t::ROUTING_DV,
-                        peer = %adv.name, changes = changes.len(),
-                        "Pfx Data applied to PrefixTable",
-                    );
-                }
-                Err(e) => warn!(
-                    target: t::ROUTING_DV,
-                    peer = %adv.name, err = %e,
-                    "Pfx Data content does not decode as PrefixOpList TLV",
-                ),
-            }
-        }
-        Err(e) => debug!(
-            target: t::ROUTING_DV,
-            peer = %adv.name, boot = adv.boot, seq = adv.seq, err = %e,
-            "Pfx Data fetch failed (retried on the next Pfx Sync Interest or new route)",
-        ),
-    }
-}
-
-/// Serves four kinds of Interest delivered to our InProcFace via
+/// Serves five kinds of Interest delivered to our InProcFace via
 /// the engine's FIB:
 ///
 /// 1. Adv Data fetch → respond with the published advertisement.
 /// 2. Pfx Data fetch → respond from `PrefixTable`'s snap.
-/// 3. Pfx Sync Interest → decode peer state vector, enqueue advances
-///    for the pfx-fetcher task; no Data response. A state newer than
-///    ours is relayed: `pfx_changed` has the next tick send our Pfx
-///    Sync, carrying it, to every neighbour (Pfx Sync Interests travel
-///    one hop).
-/// 4. Anything else → Nack so the requester fails fast.
+/// 3. Pfx Sync Interest → note what the peer's state vector says and
+///    enqueue the routers it is ahead of us on for the fetcher; no Data
+///    response. Once such a router's Prefix Data is applied its state is
+///    relayed: `pfx_changed` has the next tick send our Pfx Sync, carrying
+///    it, to every neighbour (Pfx Sync Interests travel one hop).
+/// 4. Certificate fetch → respond with the one asked for
+///    ([`DvTrust::serving`](crate::protocols::dv::signing::DvTrust::serving)).
+/// 5. Anything else → Nack so the requester fails fast.
 async fn producer_loop(
     handle: InProcHandle,
     sync: Arc<DvSync>,
     pfx_sync: Arc<DvPfxSync>,
     prefix_table: Arc<PrefixTable>,
-    pfx_advance_tx: mpsc::UnboundedSender<NeighborAdvance>,
-    pfx_changed: Arc<AtomicBool>,
+    pfx_advance_tx: mpsc::UnboundedSender<Name>,
     cancel: CancellationToken,
 ) {
     // Producer's prefix is metadata only — the producer answers
@@ -1231,7 +1211,6 @@ async fn producer_loop(
         let pfx_sync = Arc::clone(&pfx_sync);
         let prefix_table = Arc::clone(&prefix_table);
         let pfx_advance_tx = pfx_advance_tx.clone();
-        let pfx_changed = Arc::clone(&pfx_changed);
         let pfx_sync_group = pfx_sync_group.clone();
         async move {
             if let Some(data) = build_adv_data_response(&sync, &interest.name) {
@@ -1250,25 +1229,27 @@ async fn producer_loop(
             if interest.name.has_prefix(&pfx_sync_group) {
                 if let Some(app_param) = interest.app_parameters() {
                     match pfx_sync.process_sync_app_param(app_param) {
-                        // Fetch every router whose newest state is not
-                        // applied: the advances, and earlier failed fetches.
-                        Ok(advances) => {
-                            if !advances.is_empty() {
-                                pfx_changed.store(true, Ordering::Release);
-                            }
-                            for adv in pfx_sync.queue_unfetched() {
-                                let _ = pfx_advance_tx.send(adv);
+                        // Fetch every router said to be ahead of what is
+                        // applied: news, and earlier failed fetches.
+                        Ok(()) => {
+                            for router in pfx_sync.queue_unfetched() {
+                                let _ = pfx_advance_tx.send(router);
                             }
                         }
                         Err(e) => debug!(
                             target: t::ROUTING_DV,
                             err = %e,
-                            "Pfx Sync Interest AppParam parse failed",
+                            "Pfx Sync Interest not taken",
                         ),
                     }
                 }
                 // Sync Interests have no reply; drop responder.
                 drop(responder);
+                return;
+            }
+            if let Some(certificate) = sync.trust().certificate(&interest) {
+                let _ = responder.respond_bytes(certificate).await;
+                trace!(target: t::ROUTING_DV, requested = %interest.name, "served a certificate");
                 return;
             }
             let _ = responder.nack(ndn_packet::NackReason::NoRoute).await;
@@ -1356,6 +1337,7 @@ mod tests {
     use ndn_transport::Face;
 
     use super::*;
+    use crate::protocols::dv::signing::DvTrust;
 
     fn name(s: &str) -> Name {
         Name::from_str(s).expect("valid name")
@@ -1611,7 +1593,7 @@ mod tests {
         let proto_r1 = DvProtocol::new(DvConfig::new(name("/ndn"), name("/r1"), 100));
         let peer_r2 = crate::protocols::dv::sync::DvSync::new(name("/ndn"), name("/r2"), 200);
         peer_r2.publish_next();
-        let wire = peer_r2.build_sync_interest(SyncKind::Active);
+        let wire = peer_r2.build_sync_interest(SyncKind::Active).unwrap();
         let ctx = TrackCtx::new();
         let consumed = proto_r1.on_inbound(&wire, FaceId(7), &InboundMeta::none(), &ctx);
         assert!(consumed);
@@ -1632,7 +1614,7 @@ mod tests {
         let proto_r1 = DvProtocol::new(DvConfig::new(name("/ndn"), name("/r1"), 100));
         let peer_r2 = crate::protocols::dv::sync::DvSync::new(name("/ndn"), name("/r2"), 200);
         peer_r2.publish_next();
-        let wire = peer_r2.build_sync_interest(SyncKind::Active);
+        let wire = peer_r2.build_sync_interest(SyncKind::Active).unwrap();
         let ctx = TrackCtx::new();
         proto_r1.on_inbound(&wire, FaceId(7), &InboundMeta::none(), &ctx);
         let adds = ctx.fib_adds();
@@ -1655,9 +1637,9 @@ mod tests {
         let proto_r1 = DvProtocol::new(DvConfig::new(name("/ndn"), name("/r1"), 100));
         let peer_r2 = crate::protocols::dv::sync::DvSync::new(name("/ndn"), name("/r2"), 200);
         peer_r2.publish_next();
-        let wire1 = peer_r2.build_sync_interest(SyncKind::Active);
+        let wire1 = peer_r2.build_sync_interest(SyncKind::Active).unwrap();
         peer_r2.publish_next();
-        let wire2 = peer_r2.build_sync_interest(SyncKind::Active);
+        let wire2 = peer_r2.build_sync_interest(SyncKind::Active).unwrap();
         let ctx = TrackCtx::new();
         proto_r1.on_inbound(&wire1, FaceId(7), &InboundMeta::none(), &ctx);
         proto_r1.on_inbound(&wire2, FaceId(9), &InboundMeta::none(), &ctx);
@@ -1685,7 +1667,7 @@ mod tests {
         use futures::FutureExt;
         let proto_r1 = DvProtocol::new(DvConfig::new(name("/ndn"), name("/r1"), 100));
         let peer_r2 = crate::protocols::dv::sync::DvSync::new(name("/ndn"), name("/r2"), 200);
-        let wire = peer_r2.build_sync_interest(SyncKind::Active);
+        let wire = peer_r2.build_sync_interest(SyncKind::Active).unwrap();
         let ctx = TrackCtx::new();
         let recompute_due = || {
             proto_r1
@@ -1711,7 +1693,7 @@ mod tests {
         let proto_r1 = DvProtocol::new(DvConfig::new(name("/ndn"), name("/r1"), 100));
         let peer_r2 = crate::protocols::dv::sync::DvSync::new(name("/ndn"), name("/r2"), 200);
         peer_r2.publish_next();
-        let wire = peer_r2.build_sync_interest(SyncKind::Passive);
+        let wire = peer_r2.build_sync_interest(SyncKind::Passive).unwrap();
         let ctx = TrackCtx::new();
         proto_r1.on_inbound(&wire, FaceId(9), &InboundMeta::none(), &ctx);
         assert!(
@@ -1722,6 +1704,44 @@ mod tests {
                 .contains_key(&FaceId(9)),
             "passive face must be recorded for future emission",
         );
+    }
+
+    /// A Sync Interest DV refuses goes no further, and changes nothing: no
+    /// passive sync goes back, no route is made and nothing is fetched.
+    #[test]
+    fn on_inbound_a_refused_sync_leaves_no_trace() {
+        let key = |id: &str| {
+            let name = name(&format!("/ndn/{id}/32=DV/KEY/k"));
+            Arc::new(ndn_security::Ed25519Signer::from_seed(&[7; 32], name))
+        };
+        let trust = DvTrust::verified(key("r1"), [], None);
+        let config = DvConfig::new(name("/ndn"), name("/ndn/r1"), 100);
+        let proto = DvProtocol::build(config, None, None, None, trust.into());
+        let peer = DvSync::with_trust(
+            name("/ndn"),
+            name("/ndn/r2"),
+            200,
+            DvTrust::insecure(Some(key("r2"))).into(),
+        );
+        let ctx = TrackCtx::new();
+        let wire = peer.build_sync_interest(SyncKind::Passive).unwrap();
+        assert!(proto.on_inbound(&wire, FaceId(9), &InboundMeta::none(), &ctx));
+        proto.on_tick(ctx.now, &ctx);
+        assert_eq!(ctx.sent(), []);
+        assert_eq!(ctx.fib_adds(), []);
+        let mut rx = proto.advance_rx.lock().unwrap().take().unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// A router's Prefix Data changes its own prefixes only.
+    #[test]
+    fn a_router_announces_no_prefix_for_another() {
+        let ops = PrefixTable::new(name("/ndn/r3")).snap();
+        let wire = DataBuilder::new(name("/x"), &ops.encode_content()).sign_digest_sha256();
+        let data = Data::decode(wire).unwrap();
+        assert_eq!(own_prefixes(&data, &name("/ndn/r3")), Ok(ops));
+        let why = own_prefixes(&data, &name("/ndn/r2")).unwrap_err();
+        assert!(why.contains("/ndn/r3"), "{why}");
     }
 
     #[test]
@@ -1778,7 +1798,7 @@ mod tests {
         let ctx = TrackCtx::new();
         ctx.add_neighbor(name("/r2"), FaceId(7));
         proto.on_inbound(
-            &peer.build_sync_interest(SyncKind::Passive),
+            &peer.build_sync_interest(SyncKind::Passive).unwrap(),
             FaceId(9),
             &InboundMeta::none(),
             &ctx,
@@ -1802,7 +1822,7 @@ mod tests {
         let proto = DvProtocol::new(DvConfig::new(name("/ndn"), name("/r1"), 100));
         let peer = crate::protocols::dv::sync::DvSync::new(name("/ndn"), name("/r2"), 200);
         peer.publish_next();
-        let passive_in = peer.build_sync_interest(SyncKind::Passive);
+        let passive_in = peer.build_sync_interest(SyncKind::Passive).unwrap();
         let ctx = TrackCtx::new();
         proto.on_inbound(&passive_in, FaceId(9), &InboundMeta::none(), &ctx);
 
@@ -1826,7 +1846,7 @@ mod tests {
         let proto_r1 = DvProtocol::new(DvConfig::new(name("/ndn"), name("/r1"), 100));
         let peer = crate::protocols::dv::sync::DvSync::new(name("/ndn"), name("/r2"), 200);
         peer.publish_next();
-        let wire = peer.build_sync_interest(SyncKind::Active);
+        let wire = peer.build_sync_interest(SyncKind::Active).unwrap();
         let ctx = TrackCtx::new();
         proto_r1.on_inbound(&wire, FaceId(7), &InboundMeta::none(), &ctx);
 
@@ -1847,7 +1867,7 @@ mod tests {
         let proto = DvProtocol::new(DvConfig::new(name("/ndn"), name("/r1"), 100));
         let peer = crate::protocols::dv::sync::DvSync::new(name("/ndn"), name("/r2"), 200);
         peer.publish_next();
-        let wire = peer.build_sync_interest(SyncKind::Active);
+        let wire = peer.build_sync_interest(SyncKind::Active).unwrap();
         let ctx = TrackCtx::new();
         proto.on_inbound(&wire, FaceId(7), &InboundMeta::none(), &ctx);
         proto.on_inbound(&wire, FaceId(7), &InboundMeta::none(), &ctx);
@@ -2161,7 +2181,7 @@ mod tests {
         let proto = DvProtocol::new(DvConfig::new(name("/ndn"), name("/r1"), 100));
         let peer = crate::protocols::dv::sync::DvSync::new(name("/ndn"), name("/r2"), 200);
         peer.publish_next();
-        let wire = peer.build_sync_interest(SyncKind::Passive);
+        let wire = peer.build_sync_interest(SyncKind::Passive).unwrap();
         let ctx = TrackCtx::new();
         proto.on_inbound(&wire, FaceId(9), &InboundMeta::none(), &ctx);
         assert!(proto.passive_faces.read().unwrap().contains_key(&FaceId(9)));

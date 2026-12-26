@@ -19,6 +19,7 @@ use ndn_discovery::{DiscoveryProtocol, MacAddr, NeighborContext, NeighborUpdate}
 use ndn_engine::{EngineBuilder, EngineConfig};
 use ndn_face::local::InProcFace;
 use ndn_packet::Name;
+use ndn_routing::protocols::dv::signing::{DvTrust, DvTrustHandle, TrustedKey};
 use ndn_routing::protocols::dv::{DvConfig, DvProtocol};
 use ndn_transport::{FaceError, FaceId, FaceKind, Transport};
 use tokio::sync::mpsc;
@@ -103,17 +104,14 @@ fn name(s: &str) -> Name {
 /// between the two test engines; the fetch/produce InProcHandles
 /// stay inside DvProtocol for Consumer/Producer wiring.
 ///
-/// `trust = None` uses [`ndn_routing::protocols::dv::signing::DvInsecure`]
-/// (the `DigestSha256` default). `Some(_)` wires a custom
-/// [`DvTrust`](`ndn_routing::protocols::dv::signing::DvTrust`) — e.g.
-/// `DvStaticKeys` for the Stage 5b witness or `DvLvs` for 5c.
+/// `trust = None` verifies nothing.
 async fn build_dv_engine(
     router_name: &str,
     boot: u64,
     link_face: MemoryLink,
     fetch_face_id: FaceId,
     produce_face_id: FaceId,
-    trust: Option<ndn_routing::protocols::dv::signing::DvTrustHandle>,
+    trust: Option<DvTrustHandle>,
 ) -> DvEngine {
     build_router(
         router_name,
@@ -135,7 +133,7 @@ async fn build_router(
     links: Vec<MemoryLink>,
     fetch_face_id: FaceId,
     produce_face_id: FaceId,
-    trust: Option<ndn_routing::protocols::dv::signing::DvTrustHandle>,
+    trust: Option<DvTrustHandle>,
     configure: impl FnOnce(&mut DvConfig),
 ) -> DvEngine {
     let (fetch_face, fetch_handle) = InProcFace::new(fetch_face_id, 256);
@@ -149,12 +147,8 @@ async fn build_router(
     cfg.router_dead_interval = Duration::from_secs(60);
     configure(&mut cfg);
 
-    let dv = match trust {
-        None => DvProtocol::with_io(cfg, fetch_handle, produce_handle, produce_face_id),
-        Some(t) => {
-            DvProtocol::with_io_and_trust(cfg, fetch_handle, produce_handle, produce_face_id, t)
-        }
-    };
+    let trust = trust.unwrap_or_else(|| DvTrust::insecure(None).into());
+    let dv = DvProtocol::with_io(cfg, fetch_handle, produce_handle, produce_face_id, trust);
 
     let link_face_id = links.first().expect("a router has a link").id;
     let mut builder = EngineBuilder::new(EngineConfig::default());
@@ -165,6 +159,7 @@ async fn build_router(
     builder.register_discovery(Arc::clone(&dv) as Arc<dyn DiscoveryProtocol>);
     builder.register_routing_protocol(Arc::clone(&dv) as Arc<dyn ndn_engine::RoutingProtocol>);
     let (engine, shutdown) = builder.build().await.expect("engine build");
+    dv.prepare(&engine, fetch_face_id);
 
     DvEngine {
         engine: Arc::new(engine),
@@ -199,33 +194,23 @@ fn seed_neighbor_on(engine: &DvEngine, peer_router_name: &str, face: FaceId) {
         .update_neighbor(NeighborUpdate::Upsert(entry));
 }
 
-/// Anchor `key`, a peer router's DV key, in `engine`'s validator. The link
-/// between two routers is a network face (`MemoryLink` stands in for a UDP
-/// face), so the forwarder validates the Data that arrives on it, and a key it
-/// holds no anchor for is refused (`untrusted-root`). It does not trust a link
-/// for being in-process. DV names (`/localhop/<router>/DV/...`) are not under
-/// the signer's identity, so the validator's schema authorises any name for an
-/// anchored key, as the DV trust of these routers does.
-fn anchor_peer_key(engine: &DvEngine, key: &Name, public: Bytes) {
-    use ndn_packet::SignatureType;
-    let validator = engine
-        .engine
-        .validator()
-        .expect("the default profile has a validator");
-    validator
-        .keyring()
-        .ambient()
-        .set_schema(ndn_security::TrustSchema::accept_all());
-    validator.add_trust_anchor(ndn_security::Certificate {
-        name: Arc::new(key.clone()),
-        public_key: public,
-        valid_from: 0,
-        valid_until: u64::MAX,
-        issuer: None,
-        signed_region: None,
-        sig_value: None,
-        sig_type: SignatureType::SignatureEd25519,
+/// The DV key of router `router`, whose seed is `seed`.
+fn dv_key(router: &str, seed: u8) -> Arc<ndn_security::Ed25519Signer> {
+    let key = name(&format!("{router}/32=DV/KEY/k"));
+    Arc::new(ndn_security::Ed25519Signer::from_seed(&[seed; 32], key))
+}
+
+/// Trust in the keys of `others` for a router that signs with `own`.
+fn static_trust(
+    own: &Arc<ndn_security::Ed25519Signer>,
+    others: &[&Arc<ndn_security::Ed25519Signer>],
+) -> Option<DvTrustHandle> {
+    use ndn_security::Signer as _;
+    let others = others.iter().map(|key| TrustedKey {
+        name: key.key_name().clone(),
+        public_key: key.public_key().unwrap(),
     });
+    Some(DvTrust::verified(Arc::clone(own) as _, others, None).into())
 }
 
 // ─── Convergence cases ──────────────────────────────────────────────────────
@@ -389,72 +374,20 @@ async fn registered_prefix_is_advertised_and_withdrawn_with_its_face() {
     r2.shutdown.shutdown().await;
 }
 
-/// Stage 5a + 5b witness — both engines sign with Ed25519 *and*
-/// verify the peer's signature against a pre-shared
-/// [`DvStaticKeys`] public-key registry. End-to-end convergence
-/// proves:
-///
-/// 1. (5a) outgoing path encodes Ed25519-signed inner Data,
-/// 2. (5b) receive path runs `DvStaticKeys::validate` and accepts
-///    the peer's wire because the KeyLocator name resolves in
-///    `trusted_keys` and the signature crypto checks out.
-///
-/// If 5b were broken (validate dropping the packet), `process_sync_interest`
-/// would return an empty `SyncReceipt` and the peer's seq would
-/// never enter our `DvSync` — the `neighbor_seq` assert would
-/// fail with `None`.
+/// Two routers that sign and verify converge. Their forwarders, which
+/// validate the Data of a link, hold neither key: DV judges its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ed25519_signed_routers_converge() {
-    use ndn_routing::protocols::dv::signing::DvStaticKeys;
-    use ndn_security::{ActiveSigner, Ed25519Signer, Signer};
-
-    let r1_key = name("/ndn/r1/KEY/dv");
-    let r2_key = name("/ndn/r2/KEY/dv");
-
-    let r1_signer = Arc::new(Ed25519Signer::from_seed(&[1u8; 32], r1_key.clone()));
-    let r2_signer = Arc::new(Ed25519Signer::from_seed(&[2u8; 32], r2_key.clone()));
-
-    let r1_public = r1_signer
-        .public_key()
-        .expect("Ed25519Signer exposes its public key");
-    let r2_public = r2_signer
-        .public_key()
-        .expect("Ed25519Signer exposes its public key");
-
-    // r1 signs with r1's key; trusts r2's key for incoming.
-    let r1_trust = DvStaticKeys::new(Some(Arc::new(ActiveSigner::new(r1_signer.clone()))))
-        .trust_key(r2_key.clone(), r2_public.clone())
-        .handle();
-    let r2_trust = DvStaticKeys::new(Some(Arc::new(ActiveSigner::new(r2_signer.clone()))))
-        .trust_key(r1_key.clone(), r1_public.clone())
-        .handle();
+    let (r1_key, r2_key) = (dv_key("/r1", 1), dv_key("/r2", 2));
+    let r1_trust = static_trust(&r1_key, &[&r2_key]);
+    let r2_trust = static_trust(&r2_key, &[&r1_key]);
 
     let (link_a, link_b) = MemoryLink::pair(FaceId(500), FaceId(600), 256);
 
-    let r1 = build_dv_engine(
-        "/r1",
-        1000,
-        link_a,
-        FaceId(501),
-        FaceId(502),
-        Some(r1_trust),
-    )
-    .await;
-    let r2 = build_dv_engine(
-        "/r2",
-        2000,
-        link_b,
-        FaceId(601),
-        FaceId(602),
-        Some(r2_trust),
-    )
-    .await;
+    let r1 = build_dv_engine("/r1", 1000, link_a, FaceId(501), FaceId(502), r1_trust).await;
+    let r2 = build_dv_engine("/r2", 2000, link_b, FaceId(601), FaceId(602), r2_trust).await;
     seed_neighbor(&r1, "/r2");
     seed_neighbor(&r2, "/r1");
-    // The link is a router-to-router link: a network face, whose Data the
-    // forwarder validates. Each engine anchors the peer's DV key.
-    anchor_peer_key(&r1, &r2_key, r2_public);
-    anchor_peer_key(&r2, &r1_key, r1_public);
 
     assert!(
         eventually(Duration::from_secs(10), || knows(&r1, &r2)
@@ -475,33 +408,12 @@ async fn ed25519_signed_routers_converge() {
 /// Stage 5b negative witness — a router signing with an *unknown*
 /// key cannot inject state into a peer that only trusts the legit
 /// key set. The forged Sync Interests still arrive on the link face,
-/// but `DvStaticKeys::validate` drops them because the attacker's
-/// KeyLocator name isn't in `trusted_keys`. `DvSync.neighbor_seq` on
-/// the victim stays `None`; no FIB or RIB state moves.
+/// but the victim refuses them. `DvSync.neighbor_seq` on the victim
+/// stays `None`; no FIB or RIB state moves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forged_signed_peer_is_rejected_by_static_trust() {
-    use ndn_routing::protocols::dv::signing::DvStaticKeys;
-    use ndn_security::{ActiveSigner, Ed25519Signer, Signer};
-
-    let legit_key = name("/ndn/r1/KEY/dv");
-    let legit_signer = Arc::new(Ed25519Signer::from_seed(&[1u8; 32], legit_key.clone()));
-    let legit_public = legit_signer.public_key().unwrap();
-
-    // The attacker uses /attacker/KEY/evil — not in r2's
-    // trusted_keys.
-    let evil_signer = Arc::new(Ed25519Signer::from_seed(
-        &[9u8; 32],
-        name("/attacker/KEY/evil"),
-    ));
-
-    let attacker_trust =
-        DvStaticKeys::new(Some(Arc::new(ActiveSigner::new(evil_signer.clone())))).handle();
-    // r2 trusts only the legit key. Receiving a packet signed by the
-    // attacker (with KeyLocator naming the attacker's key) hits the
-    // trusted-keys lookup miss and gets dropped.
-    let victim_trust = DvStaticKeys::new(Some(Arc::new(ActiveSigner::new(legit_signer.clone()))))
-        .trust_key(legit_key, legit_public)
-        .handle();
+    let attacker_trust = static_trust(&dv_key("/r1", 9), &[]);
+    let victim_trust = static_trust(&dv_key("/r2", 2), &[&dv_key("/r1", 1)]);
 
     let (link_a, link_b) = MemoryLink::pair(FaceId(700), FaceId(800), 256);
 
@@ -511,18 +423,10 @@ async fn forged_signed_peer_is_rejected_by_static_trust() {
         link_a,
         FaceId(701),
         FaceId(702),
-        Some(attacker_trust),
+        attacker_trust,
     )
     .await;
-    let victim = build_dv_engine(
-        "/r2",
-        2000,
-        link_b,
-        FaceId(801),
-        FaceId(802),
-        Some(victim_trust),
-    )
-    .await;
+    let victim = build_dv_engine("/r2", 2000, link_b, FaceId(801), FaceId(802), victim_trust).await;
     seed_neighbor(&attacker, "/r2");
     seed_neighbor(&victim, "/r1");
 
@@ -532,7 +436,7 @@ async fn forged_signed_peer_is_rejected_by_static_trust() {
     assert_eq!(
         victim.dv.sync().neighbor_seq(&name("/r1")),
         None,
-        "victim must reject forged Sync Interests at validate()",
+        "victim must refuse forged Sync Interests",
     );
     assert!(
         victim.dv.rib().best_route(&name("/r1")).is_none(),

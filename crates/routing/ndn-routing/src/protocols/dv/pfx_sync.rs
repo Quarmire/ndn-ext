@@ -14,22 +14,28 @@
 //! Prefix Data name   = /<network>/32=DV/32=PFS/<router>/t=<boot>/seq=<seq>/v=0
 //! ```
 //!
+//! A state vector says where *other* routers are. Its signer is trusted with
+//! its own word only, so a number counts, and is passed on, once the Prefix
+//! Data it names came from the router itself ([`DvPfxSync::mark_fetched`]).
+//!
 //! Pure wire layer. I/O lives in [`super::protocol`]; PrefixOpList
 //! codec in [`super::tlv`]; table state in [`super::prefix`].
 
 use std::time::Duration;
 
 use bytes::Bytes;
-use ndn_packet::encode::InterestBuilder;
-use ndn_packet::{Data, Interest, Name, NameComponent};
-use ndn_sync::{NeighborAdvance, SvsLocal, SvsLocalError, decode_svs_data};
+use ndn_packet::encode::{DataBuilder, InterestBuilder};
+use ndn_packet::{Data, Interest, Name, NameComponent, tlv_type};
+use ndn_sync::{NeighborAdvance, StateEntry, SvsLocal, SvsLocalError, decode_svs_data};
 
-use crate::protocols::dv::fetches::FetchTracker;
+use crate::protocols::dv::fetches::{Hearsay, known};
+use crate::protocols::dv::signing::DvTrustHandle;
 
 const KW_DV: &[u8] = b"DV";
 const KW_PFS: &[u8] = b"PFS";
 const KW_SVS: &[u8] = b"svs";
-const KW_SYNC: &[u8] = b"SYNC";
+/// The SVS version ending the name of its Sync Data.
+const SVS_VERSION: u64 = 3;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DvPfxSyncError {
@@ -39,6 +45,8 @@ pub enum DvPfxSyncError {
     MissingAppParam,
     DataDecode,
     Svs(SvsLocalError),
+    /// Well-formed, but not to be believed; why. It changed nothing.
+    Refused(String),
 }
 
 impl From<SvsLocalError> for DvPfxSyncError {
@@ -61,6 +69,7 @@ impl std::fmt::Display for DvPfxSyncError {
                 write!(f, "Pfx Sync Interest AppParam is not a valid Data")
             }
             DvPfxSyncError::Svs(e) => write!(f, "Pfx Sync state-vector codec: {e}"),
+            DvPfxSyncError::Refused(why) => write!(f, "refused: {why}"),
         }
     }
 }
@@ -72,60 +81,68 @@ impl std::error::Error for DvPfxSyncError {}
 pub struct DvPfxSync {
     network: Name,
     router: Name,
+    /// The other routers at the numbers whose Prefix Data is applied.
     svs: SvsLocal,
-    trust: crate::protocols::dv::signing::DvTrustHandle,
-    fetches: FetchTracker,
+    trust: DvTrustHandle,
+    /// The numbers they are said to be at.
+    hearsay: Hearsay,
 }
 
 impl DvPfxSync {
-    /// Uses [`crate::protocols::dv::signing::DvInsecure`]; call
-    /// [`Self::with_trust`] for key-based signing or LVS validation.
-    pub fn new(network: Name, router: Name, boot: u64) -> Self {
-        Self::with_trust(
-            network,
-            router,
-            boot,
-            crate::protocols::dv::signing::DvInsecure::handle(),
-        )
-    }
-
-    pub fn with_trust(
-        network: Name,
-        router: Name,
-        boot: u64,
-        trust: crate::protocols::dv::signing::DvTrustHandle,
-    ) -> Self {
+    pub fn with_trust(network: Name, router: Name, boot: u64, trust: DvTrustHandle) -> Self {
         Self {
             network,
             router: router.clone(),
             svs: SvsLocal::new(router, boot),
             trust,
-            fetches: FetchTracker::default(),
+            hearsay: Hearsay::default(),
         }
     }
 
-    /// Queue a fetch for every router whose newest known `(boot, seq)` has
-    /// no applied Prefix Data and none queued: newly advanced routers, and
-    /// routers whose fetch failed (e.g. no route to them yet) — retried on
-    /// the next Pfx Sync Interest rather than at that router's next change.
-    /// Returns the routers to queue.
-    pub fn queue_unfetched(&self) -> Vec<NeighborAdvance> {
-        self.fetches.queue_all(&self.svs)
+    /// Queue a fetch for every router said to be ahead of its applied Prefix
+    /// Data and with none queued: newly advanced routers, and routers whose
+    /// fetch failed (e.g. no route to them yet) — retried on the next Pfx
+    /// Sync Interest rather than at that router's next change. Returns the
+    /// routers to queue.
+    pub fn queue_unfetched(&self) -> Vec<Name> {
+        self.hearsay.queue_all(&self.svs)
     }
 
-    /// Take `router`'s queued fetch: its newest known state, unless that
-    /// state's Prefix Data is already applied.
+    /// Take `router`'s queued fetch: a state it is said to be at and whose
+    /// Prefix Data is not applied. Until one succeeds, each start takes the
+    /// word of another member.
     pub fn start_fetch(&self, router: &Name) -> Option<NeighborAdvance> {
-        self.fetches.start(&self.svs, router)
+        self.hearsay.start(&self.svs, router)
     }
 
-    /// Record that `adv`'s Prefix Data was fetched and applied.
+    /// Record that `adv`'s Prefix Data was fetched and applied: that number
+    /// counts from now on, and is passed on.
     pub fn mark_fetched(&self, adv: &NeighborAdvance) {
-        self.fetches.applied(adv);
+        self.svs.apply_entry(&StateEntry {
+            name: adv.name.clone(),
+            boot: adv.boot,
+            seq: adv.seq,
+        });
+    }
+
+    /// After a fetch of `router`'s Prefix Data failed: whether another is
+    /// queued at once, of a state not tried yet.
+    pub fn queue_untried(&self, router: &Name) -> bool {
+        self.hearsay.queue_untried(&self.svs, router)
+    }
+
+    /// Forget the numbers of the routers not `reachable`: one that comes
+    /// back with its clock gone back starts anew.
+    pub fn forget_unless(&self, reachable: impl Fn(&Name) -> bool) {
+        for router in self.svs.neighbors() {
+            if !reachable(&router.name) {
+                self.svs.forget(&router.name);
+            }
+        }
     }
 
     /// Pluggable trust policy.
-    pub fn trust(&self) -> &crate::protocols::dv::signing::DvTrustHandle {
+    pub fn trust(&self) -> &DvTrustHandle {
         &self.trust
     }
 
@@ -152,19 +169,24 @@ impl DvPfxSync {
         self.svs.advance_seq()
     }
 
+    /// The state of `name` whose Prefix Data is applied.
     pub fn neighbor_seq(&self, name: &Name) -> Option<(u64, u64)> {
-        self.svs.neighbor(name).map(|s| (s.boot, s.seq))
+        known(&self.svs, name)
     }
 
     /// `/<network>/32=DV/32=PFS/32=svs` — canonical-SVS Sync Interest
     /// target; FIB routing fans Interests out network-wide.
     pub fn sync_group_prefix(&self) -> Name {
-        let mut name = self.network.clone();
-        name = name
+        Self::group_prefix(&self.network)
+            .append_component(NameComponent::keyword(Bytes::from_static(KW_SVS)))
+    }
+
+    /// `/<network>/32=DV/32=PFS`, over every router's Prefix Data.
+    pub fn group_prefix(network: &Name) -> Name {
+        network
+            .clone()
             .append_component(NameComponent::keyword(Bytes::from_static(KW_DV)))
             .append_component(NameComponent::keyword(Bytes::from_static(KW_PFS)))
-            .append_component(NameComponent::keyword(Bytes::from_static(KW_SVS)));
-        name
     }
 
     /// `/<network>/32=DV/32=PFS/<router>` — FIB-registration prefix
@@ -175,10 +197,7 @@ impl DvPfxSync {
     }
 
     pub fn peer_prefix_data_prefix(network: &Name, peer: &Name) -> Name {
-        let mut name = network.clone();
-        name = name
-            .append_component(NameComponent::keyword(Bytes::from_static(KW_DV)))
-            .append_component(NameComponent::keyword(Bytes::from_static(KW_PFS)));
+        let mut name = Self::group_prefix(network);
         for c in peer.components() {
             name = name.append_component(c.clone());
         }
@@ -199,40 +218,55 @@ impl DvPfxSync {
         name
     }
 
-    /// `/<network>/32=DV/32=PFS/<router>/32=SYNC` — inner Data name
-    /// carried inside an outgoing Pfx Sync Interest's AppParam.
-    fn sync_data_name(&self) -> Name {
-        let mut name = self.prefix_data_prefix();
-        name = name.append_component(NameComponent::keyword(Bytes::from_static(KW_SYNC)));
-        name
+    /// `/<network>/32=DV/32=PFS/<router>/t=<boot>/32=svs/v=3` — name of the
+    /// Data carried inside a Pfx Sync Interest's AppParam
+    /// (`ndnd/std/sync/svs_alo.go` `SyncDataName`), as the reference's
+    /// schema lets a router sign it.
+    pub fn peer_sync_data_name(network: &Name, peer: &Name, boot: u64) -> Name {
+        Self::peer_prefix_data_prefix(network, peer)
+            .append_timestamp(boot)
+            .append_component(NameComponent::keyword(Bytes::from_static(KW_SVS)))
+            .append_version(SVS_VERSION)
     }
 
-    /// Carries the full canonical state vector (self + every tracked
-    /// neighbour). Caller sends fire-and-forget; SVS expects no Data
-    /// reply.
-    pub fn build_sync_interest(&self) -> Bytes {
+    /// The router a Pfx Sync Interest's Data is from: the generic components
+    /// between the group's prefix and the typed ones ending its name.
+    fn sender(&self, data_name: &Name) -> Option<Name> {
+        let group = Self::group_prefix(&self.network);
+        if !data_name.has_prefix(&group) {
+            return None;
+        }
+        let rest = &data_name.components()[group.len()..];
+        let len = rest
+            .iter()
+            .position(|c| c.typ != tlv_type::NAME_COMPONENT)
+            .filter(|&len| len > 0)?;
+        Some(Name::from_components(rest[..len].iter().cloned()))
+    }
+
+    /// Carries the full canonical state vector: self and every router whose
+    /// Prefix Data is applied. Caller sends fire-and-forget; SVS expects no
+    /// Data reply. `None` when it could not be signed.
+    pub fn build_sync_interest(&self) -> Option<Bytes> {
         let sv_bytes = self.svs.encode_full_state_vector();
-        let inner_data = crate::protocols::dv::signing::encode_inner_data(
-            &self.sync_data_name(),
-            &sv_bytes,
-            self.trust.as_ref(),
-        );
+        let name = Self::peer_sync_data_name(&self.network, &self.router, self.boot());
+        let inner_data = self
+            .trust
+            .sign(DataBuilder::new(name, &sv_bytes).freshness(Duration::ZERO))?;
 
-        InterestBuilder::new(self.sync_group_prefix())
-            .lifetime(Duration::from_millis(1000))
-            // Pfx Sync is network-wide; no HopLimit (Adv Sync's
-            // one-hop scope sets HopLimit=2).
-            .app_parameters(inner_data.to_vec())
-            .build()
+        Some(
+            InterestBuilder::new(self.sync_group_prefix())
+                .lifetime(Duration::from_millis(1000))
+                // Pfx Sync is network-wide; no HopLimit (Adv Sync's
+                // one-hop scope sets HopLimit=2).
+                .app_parameters(inner_data.to_vec())
+                .build(),
+        )
     }
 
-    /// Parse an incoming Pfx Sync Interest from raw wire bytes,
-    /// update our view of every peer mentioned in the state vector,
-    /// and return the peers whose `(boot, seq)` advanced.
-    pub fn process_sync_interest(
-        &self,
-        interest_bytes: &Bytes,
-    ) -> Result<Vec<NeighborAdvance>, DvPfxSyncError> {
+    /// Parse an incoming Pfx Sync Interest from raw wire bytes and note what
+    /// it says of the other routers: see [`Self::queue_unfetched`].
+    pub fn process_sync_interest(&self, interest_bytes: &Bytes) -> Result<(), DvPfxSyncError> {
         let interest =
             Interest::decode(interest_bytes.clone()).map_err(|_| DvPfxSyncError::InterestDecode)?;
         let app_param = interest
@@ -245,27 +279,38 @@ impl DvPfxSync {
     /// Like [`Self::process_sync_interest`] but takes AppParam bytes
     /// directly — useful when the caller already holds the parsed
     /// Interest.
-    pub fn process_sync_app_param(
-        &self,
-        app_param: &Bytes,
-    ) -> Result<Vec<NeighborAdvance>, DvPfxSyncError> {
+    pub fn process_sync_app_param(&self, app_param: &Bytes) -> Result<(), DvPfxSyncError> {
         let data = Data::decode(app_param.clone()).map_err(|_| DvPfxSyncError::DataDecode)?;
-        let content = data.content().cloned().unwrap_or_default();
-        let entries = decode_svs_data(&content)?;
-        let mut advances = Vec::new();
-        for entry in &entries {
-            if let Some(adv) = self.svs.apply_entry(entry) {
-                advances.push(adv);
-            }
+        let sender = self.sender(&data.name).ok_or_else(|| {
+            DvPfxSyncError::Refused(format!("{} is no router's Prefix Sync Data", data.name))
+        })?;
+        // Its own comes back from a neighbour that forwards it.
+        if sender == self.router {
+            return Ok(());
         }
-        Ok(advances)
+        self.trust
+            .check(&data, &sender)
+            .map_err(DvPfxSyncError::Refused)?;
+        let content = data.content().cloned().unwrap_or_default();
+        let mut entries = decode_svs_data(&content)?;
+        entries.retain(|e| e.name != self.router);
+        self.hearsay.note(&sender, &entries);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl DvPfxSync {
+    /// Verifies nothing.
+    pub(crate) fn new(network: Name, router: Name, boot: u64) -> Self {
+        let trust = crate::protocols::dv::signing::DvTrust::insecure(None);
+        Self::with_trust(network, router, boot, trust.into())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndn_packet::tlv_type;
     use std::str::FromStr;
 
     fn name(s: &str) -> Name {
@@ -335,7 +380,7 @@ mod tests {
     fn build_sync_interest_is_valid_with_no_hop_limit() {
         let pfx = fresh("/r1", 100);
         pfx.advance_seq();
-        let wire = pfx.build_sync_interest();
+        let wire = pfx.build_sync_interest().unwrap();
         let interest = Interest::decode(wire).expect("valid Interest");
         // Sync group prefix + ParametersSha256DigestComponent appended.
         let comps = interest.name.components();
@@ -354,7 +399,7 @@ mod tests {
         let r1 = fresh("/r1", 100);
         let r2 = fresh("/r2", 200);
         r1.advance_seq();
-        let wire = r1.build_sync_interest();
+        let wire = r1.build_sync_interest().unwrap();
 
         r2.process_sync_interest(&wire).unwrap();
         let queued = r2.queue_unfetched();
@@ -378,24 +423,21 @@ mod tests {
 
     #[test]
     fn build_sync_interest_carries_full_state_vector() {
-        // Self + two known peers should all appear in the state
-        // vector inside the AppParam Data.
+        // Self + two peers whose Prefix Data is applied should all appear in
+        // the state vector inside the AppParam Data.
         let pfx = fresh("/r1", 100);
         pfx.advance_seq();
-        // Make /r1 learn two peers by processing inbound state vectors.
         let peer_a = fresh("/peer-a", 200);
-        peer_a.advance_seq();
-        let _ = pfx
-            .process_sync_interest(&peer_a.build_sync_interest())
-            .unwrap();
         let peer_b = fresh("/peer-b", 300);
-        peer_b.advance_seq();
-        peer_b.advance_seq();
-        let _ = pfx
-            .process_sync_interest(&peer_b.build_sync_interest())
-            .unwrap();
+        for peer in [&peer_a, &peer_b] {
+            peer.advance_seq();
+            pfx.process_sync_interest(&peer.build_sync_interest().unwrap())
+                .unwrap();
+            let fetch = pfx.start_fetch(peer.router_name()).unwrap();
+            pfx.mark_fetched(&fetch);
+        }
 
-        let wire = pfx.build_sync_interest();
+        let wire = pfx.build_sync_interest().unwrap();
         let interest = Interest::decode(wire).unwrap();
         let app_param = interest.app_parameters().unwrap().clone();
         let data = Data::decode(app_param).unwrap();
@@ -414,24 +456,77 @@ mod tests {
         let r1 = fresh("/r1", 100);
         let r2 = fresh("/r2", 200);
         r1.advance_seq();
-        let advances = r2.process_sync_interest(&r1.build_sync_interest()).unwrap();
-        assert_eq!(advances.len(), 1);
-        assert_eq!(advances[0].name, name("/r1"));
-        assert_eq!(advances[0].boot, 100);
-        assert_eq!(advances[0].seq, 1);
+        r2.process_sync_interest(&r1.build_sync_interest().unwrap())
+            .unwrap();
+        assert_eq!(r2.queue_unfetched(), [name("/r1")]);
+        assert_eq!(r2.neighbor_seq(&name("/r1")), None, "not fetched yet");
+        let fetch = r2.start_fetch(&name("/r1")).unwrap();
+        r2.mark_fetched(&fetch);
         assert_eq!(r2.neighbor_seq(&name("/r1")), Some((100, 1)));
     }
 
+    /// The members lag behind each other: a fetch of what one said that
+    /// fails is followed at once by one of what another said, and only once
+    /// each.
     #[test]
-    fn duplicate_state_vector_does_not_re_advance() {
-        let r1 = fresh("/r1", 100);
-        let r2 = fresh("/r2", 200);
-        r1.advance_seq();
-        let wire = r1.build_sync_interest();
-        let first = r2.process_sync_interest(&wire).unwrap();
-        let second = r2.process_sync_interest(&wire).unwrap();
-        assert_eq!(first.len(), 1);
-        assert!(second.is_empty(), "same (boot, seq) must not re-advance");
+    fn a_failed_fetch_tries_what_the_others_said_at_once() {
+        let (r1, r2) = (fresh("/r1", 1), fresh("/r2", 2));
+        let c = name("/c");
+        for (seq, by) in [(5, &r2), (6, &fresh("/r3", 3))] {
+            by.mark_fetched(&NeighborAdvance {
+                name: c.clone(),
+                boot: 9,
+                seq,
+            });
+            r1.process_sync_interest(&by.build_sync_interest().unwrap())
+                .unwrap();
+        }
+        assert!(r1.queue_unfetched().contains(&c));
+        assert_eq!(r1.start_fetch(&c).unwrap().seq, 6, "the newest first");
+        assert!(r1.queue_untried(&c));
+        assert!(!r1.queue_untried(&c), "queued once");
+        assert_eq!(r1.start_fetch(&c).unwrap().seq, 5);
+        assert!(!r1.queue_untried(&c), "all were tried");
+    }
+
+    /// A router restarted with its clock gone back is taken anew once it was
+    /// out of reach; an unchanged one stays known.
+    #[test]
+    fn a_router_out_of_reach_starts_anew() {
+        let (r1, r2, r3) = (fresh("/r1", 1), fresh("/r2", 200), fresh("/r3", 300));
+        for peer in [&r2, &r3] {
+            r1.process_sync_interest(&peer.build_sync_interest().unwrap())
+                .unwrap();
+            let fetch = r1.start_fetch(peer.router_name()).unwrap();
+            r1.mark_fetched(&fetch);
+        }
+        r1.queue_unfetched();
+        let restarted = fresh("/r2", 150);
+        let wire = restarted.build_sync_interest().unwrap();
+        r1.process_sync_interest(&wire).unwrap();
+        assert!(r1.queue_unfetched().is_empty(), "older than what is known");
+
+        r1.forget_unless(|router| *router != name("/r2"));
+        assert_eq!(r1.neighbor_seq(&name("/r3")), Some((300, 0)));
+        assert_eq!(r1.queue_unfetched(), [name("/r2")]);
+        assert_eq!(r1.start_fetch(&name("/r2")).unwrap().boot, 150);
+    }
+
+    /// The router is what stands before the typed components, whatever they
+    /// are.
+    #[test]
+    fn a_sync_interest_names_its_sender() {
+        let r1 = fresh("/ndn/r1", 100);
+        let ours = DvPfxSync::peer_sync_data_name(&name("/ndn"), &name("/ndn/r2"), 7);
+        assert_eq!(ours, name("/ndn/32=DV/32=PFS/ndn/r2/t=7/32=svs/v=3"));
+        assert_eq!(r1.sender(&ours), Some(name("/ndn/r2")));
+        for nobody in [
+            "/ndn/32=DV/32=PFS/32=svs",
+            "/ndn/32=DV/32=PFS/ndn/r2",
+            "/other/32=DV/32=PFS/ndn/r2/t=7/32=svs/v=3",
+        ] {
+            assert_eq!(r1.sender(&name(nobody)), None, "{nobody}");
+        }
     }
 
     #[test]
