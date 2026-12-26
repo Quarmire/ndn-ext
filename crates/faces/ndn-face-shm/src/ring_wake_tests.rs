@@ -90,9 +90,7 @@ fn a_never_read_eventfd_wakes_every_async_fd_reader_for_every_write() {
                 .build()
                 .unwrap();
             rt.block_on(async move {
-                let fd =
-                    tokio::io::unix::AsyncFd::with_interest(own, tokio::io::Interest::READABLE)
-                        .unwrap();
+                let fd = async_fd(own, tokio::io::Interest::READABLE).unwrap();
                 for _ in 0..ROUNDS {
                     parked.fetch_add(1, Ordering::SeqCst);
                     let mut g = fd.readable().await.unwrap();

@@ -53,7 +53,7 @@ use tokio::time::Instant;
 use crate::ShmError;
 
 use super::{
-    Bounded, Handoff, SPIN_ITERS, ShmRegion, ShmToken, check_peer_seals, client_session,
+    Bounded, Handoff, SPIN_ITERS, ShmRegion, ShmToken, async_fd, check_peer_seals, client_session,
     fstat_at_least, recv_fds_by, send_fds, set_nonblock_cloexec,
 };
 
@@ -1058,12 +1058,10 @@ impl BroadcastReader {
         set_nonblock_cloexec(pipe.as_raw_fd())?;
         set_nonblock_cloexec(wake.as_raw_fd())?;
         set_nonblock_cloexec(room.as_raw_fd())?;
-        let pipe_rx = tokio::io::unix::AsyncFd::with_interest(pipe, tokio::io::Interest::READABLE)
-            .map_err(ShmError::Io)?;
+        let pipe_rx = async_fd(pipe, tokio::io::Interest::READABLE)?;
         // Edge-triggered and readable only: the counter is never read, so it is always readable,
         // and each write is a new edge.
-        let wake_rx = tokio::io::unix::AsyncFd::with_interest(wake, tokio::io::Interest::READABLE)
-            .map_err(ShmError::Io)?;
+        let wake_rx = async_fd(wake, tokio::io::Interest::READABLE)?;
 
         // Start where the writer was when it registered this reader — a new subscriber sees new
         // frames, not the buffered backlog (matches Aeron/Spark "join the live stream"), and not

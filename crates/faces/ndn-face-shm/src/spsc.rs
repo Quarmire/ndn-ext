@@ -232,7 +232,7 @@ struct RoomPipe {
 impl RoomPipe {
     fn new(fd: OwnedFd) -> Result<RoomPipe, ShmError> {
         Ok(RoomPipe {
-            fd: tokio::io::unix::AsyncFd::new(fd).map_err(ShmError::Io)?,
+            fd: async_fd(fd, READ_WRITE)?,
             drained: tokio::sync::Notify::new(),
         })
     }
@@ -2424,6 +2424,21 @@ fn open_fifo_rdwr(path: &std::path::Path) -> Result<std::os::unix::io::OwnedFd, 
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// The interest of a wake descriptor registered for both directions.
+const READ_WRITE: tokio::io::Interest =
+    tokio::io::Interest::READABLE.add(tokio::io::Interest::WRITABLE);
+
+/// Register `fd` with the current runtime. Panics outside one.
+#[track_caller]
+fn async_fd(
+    fd: OwnedFd,
+    interest: tokio::io::Interest,
+) -> std::io::Result<tokio::io::unix::AsyncFd<OwnedFd>> {
+    // SAFETY: the `AsyncFd` owns the open descriptor, and nothing in this crate replaces or
+    // closes it before the `AsyncFd` is dropped.
+    Ok(unsafe { tokio::io::unix::AsyncFd::register_with_interest(fd, interest)? })
+}
+
 async fn pipe_await(
     rx: &tokio::io::unix::AsyncFd<std::os::unix::io::OwnedFd>,
 ) -> std::io::Result<()> {
@@ -2543,8 +2558,6 @@ impl SpscFace {
         let a2e_off = a2e_ring_offset();
         let e2a_off = e2a_ring_offset(capacity, slot_size);
 
-        use tokio::io::unix::AsyncFd;
-
         let paths = fifo_paths(name);
         for p in &paths {
             let _ = std::fs::remove_file(p);
@@ -2555,7 +2568,7 @@ impl SpscFace {
         }
         let [a2e_path, e2a_path, a2e_room_path, e2a_room_path] = &paths;
 
-        let a2e_rx = AsyncFd::new(open_fifo_rdwr(a2e_path)?).map_err(ShmError::Io)?;
+        let a2e_rx = async_fd(open_fifo_rdwr(a2e_path)?, READ_WRITE)?;
         let e2a_tx = open_fifo_rdwr(e2a_path)?;
         let a2e_room_tx = open_fifo_rdwr(a2e_room_path)?;
         let e2a_room_rx = RoomPipe::new(open_fifo_rdwr(e2a_room_path)?)?;
@@ -2593,8 +2606,6 @@ impl SpscFace {
         capacity: u32,
         slot_size: u32,
     ) -> Result<(Self, [OwnedFd; RING_FDS]), ShmError> {
-        use tokio::io::unix::AsyncFd;
-
         validate_geometry(capacity, slot_size)?;
         let size = shm_total_size(capacity, slot_size);
         let (shm, region_fd) = ShmRegion::create_anon(size)?;
@@ -2611,7 +2622,7 @@ impl SpscFace {
         let (e2a_r, e2a_w) = anon_pipe()?;
         let (a2e_room_r, a2e_room_w) = anon_pipe()?;
         let (e2a_room_r, e2a_room_w) = anon_pipe()?;
-        let a2e_rx = AsyncFd::new(a2e_r).map_err(ShmError::Io)?;
+        let a2e_rx = async_fd(a2e_r, READ_WRITE)?;
         let e2a_room_rx = RoomPipe::new(e2a_room_r)?;
 
         let face = SpscFace {
@@ -3431,11 +3442,9 @@ impl SpscHandle {
         let a2e_off = a2e_ring_offset();
         let e2a_off = e2a_ring_offset(capacity, slot_size);
 
-        use tokio::io::unix::AsyncFd;
-
         let [a2e_path, e2a_path, a2e_room_path, e2a_room_path] = fifo_paths(name);
         let a2e_tx = open_fifo_rdwr(&a2e_path)?;
-        let e2a_rx = AsyncFd::new(open_fifo_rdwr(&e2a_path)?).map_err(ShmError::Io)?;
+        let e2a_rx = async_fd(open_fifo_rdwr(&e2a_path)?, READ_WRITE)?;
         let a2e_room_rx = RoomPipe::new(open_fifo_rdwr(&a2e_room_path)?)?;
         let e2a_room_tx = open_fifo_rdwr(&e2a_room_path)?;
 
@@ -3469,7 +3478,6 @@ impl SpscHandle {
             a2e_room_read,
             e2a_room_write,
         ] = fds;
-        use tokio::io::unix::AsyncFd;
 
         // Read the header from the fd to learn the geometry, then map the full
         // region. (O_NONBLOCK on the pipe ends rides the open-file-description
@@ -3515,7 +3523,7 @@ impl SpscHandle {
 
         let a2e_off = a2e_ring_offset();
         let e2a_off = e2a_ring_offset(capacity, slot_size);
-        let e2a_rx = AsyncFd::new(e2a_read).map_err(ShmError::Io)?;
+        let e2a_rx = async_fd(e2a_read, READ_WRITE)?;
         let a2e_room_rx = RoomPipe::new(a2e_room_read)?;
 
         Ok(SpscHandle {

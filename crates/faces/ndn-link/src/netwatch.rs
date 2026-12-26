@@ -569,6 +569,7 @@ mod netlink {
     impl Subscription {
         /// Subscribe to IPv4 and IPv6 address changes; `Err` says why where
         /// the system does not allow it (the poll goes on alone).
+        #[allow(unsafe_code)] // `AsyncFd` has no safe constructor.
         pub(super) fn open() -> io::Result<Self> {
             let fd = socket(
                 AddressFamily::Netlink,
@@ -579,7 +580,9 @@ mod netlink {
             .map_err(io::Error::from)?;
             let groups = (nix::libc::RTMGRP_IPV4_IFADDR | nix::libc::RTMGRP_IPV6_IFADDR) as u32;
             bind(fd.as_raw_fd(), &NetlinkAddr::new(0, groups)).map_err(io::Error::from)?;
-            let fd = AsyncFd::with_interest(fd, Interest::READABLE)?;
+            // SAFETY: the `AsyncFd` owns the open descriptor, and nothing replaces or closes
+            // it before the `AsyncFd` is dropped.
+            let fd = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE)? };
             Ok(Self { fd })
         }
 

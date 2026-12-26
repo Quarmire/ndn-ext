@@ -184,8 +184,9 @@ ndn-keychain  = { path = "crates/security/ndn-keychain" }
 ndn-radio-cognition = { path = "../ndn-radio/crates/faces/ndn-radio-cognition" }
 ndn-nan-core  = { path = "crates/faces/ndn-nan-core", default-features = false }
 
-# Core async runtime — individual crates enable only the features they need
-tokio      = { version = "1", default-features = false }
+# Core async runtime — individual crates enable only the features they need.
+# 1.53.3 is the first with `AsyncFd::register`; older ones are unsound (RUSTSEC-2026-0386).
+tokio      = { version = "1.53.3", default-features = false }
 tokio-util = { version = "0.7.10", default-features = false }
 
 # Zero-copy byte buffers (no default features — crates opt in to bytes/std explicitly)

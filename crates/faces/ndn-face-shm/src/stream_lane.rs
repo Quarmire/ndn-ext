@@ -623,7 +623,7 @@ impl BroadcastWriter {
             .room
             .try_clone()
             .map_err(|e| StreamRefusal::NoRuntime(e.to_string()))?;
-        let rx = tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE)
+        let rx = async_fd(fd, tokio::io::Interest::READABLE)
             .map_err(|e| StreamRefusal::NoRuntime(e.to_string()))?;
         Ok(self.room_rx.get_or_init(|| rx))
     }
