@@ -1000,17 +1000,27 @@ async fn a_direct_path_admitted_when_the_device_is_turned_off_is_not_made() {
 }
 
 /// The punch of a direct path that is refused so is over at once, and turning the device on again punches at once: neither
-/// waits out the time a punch has.
+/// waits out the time a punch has. The device has an entry here that is reached through the relay: this one punches it,
+/// whichever of the two would by membership.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_direct_path_refused_as_the_device_is_turned_off_is_punched_again_as_soon_as_it_is_on() {
     let home = Home::new();
     let relay = device(&home, "/node/relay", true, Vec::new()).await;
-    let bob = device(&home, "/member/bob", false, vec![uses(&relay)]).await;
+    let bob = device(&home, "/member/bob", false, Vec::new()).await;
+    let through = bob.links.add_peer(uses(&relay));
     until("bob links to the relay", || linked(&bob, &relay)).await;
     bob.gate.shut();
-    let ann = device(&home, "/member/ann", false, vec![uses(&relay)]).await;
+    let id = bob.links.add_peer(PeerSpec {
+        label: "ann".into(),
+        device: Some(n(ANN)),
+        relay: Some(through),
+        ..PeerSpec::default()
+    });
+    // Ann lists Bob with no relay to reach him through, and so punches him never.
+    let peers = vec![entry(&bob, None, LinkMode::Always), uses(&relay)];
+    let ann = device(&home, "/member/ann", false, peers).await;
     until("a direct path is admitted", || bob.gate.holds()).await;
-    let id = bob.links.add_peer(entry(&ann, None, LinkMode::Off));
+    bob.links.set_mode(id, LinkMode::Off);
     bob.gate.open();
     tokio::time::sleep(Duration::from_millis(500)).await;
     bob.links.set_mode(id, LinkMode::Always);
