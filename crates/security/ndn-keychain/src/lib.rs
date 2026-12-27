@@ -10,6 +10,10 @@
 //! ([`KeeperError`]): no keychain in this session, a locked one, a refusal
 //! by the user or the keychain's access list, no such entry, or an entry
 //! that is there but not one we wrote (malformed, or several match).
+//!
+//! Only [`probe`](SecretKeeper::probe) never waits for the user. On a locked
+//! keychain the other calls may block until the user unlocks it: call them
+//! where blocking is fine, or probe first.
 
 use base64::Engine as _;
 use ndn_security::{KeeperEntry, KeeperError, SecretKeeper};
