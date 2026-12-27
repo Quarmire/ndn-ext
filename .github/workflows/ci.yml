@@ -303,6 +303,14 @@ jobs:
       - name: real keychain tests
         env:
           NDN_KEYCHAIN_PRIVATE_KEYCHAIN: ${{ runner.temp }}/ndn-ci.keychain-db
+        # A failure's last lines go into an annotation, which can be read
+        # without a login; the log can't.
         run: |
-          cargo test -p ndn-keychain --test real_keychain -- --ignored --exact a_secret_put_is_got_and_deleted
-          cargo test -p ndn-keychain --test real_keychain -- --ignored --exact a_locked_collection_is_locked_not_unreachable
+          set -o pipefail
+          t() {
+            cargo test -p ndn-keychain --test real_keychain -- --ignored --exact "$1" 2>&1 | tee "$RUNNER_TEMP/out" && return
+            echo "::error title=$1::$(tail -c 3000 "$RUNNER_TEMP/out" | perl -pe 's/%/%25/g; s/\r/%0D/g; s/\n/%0A/g')"
+            return 1
+          }
+          t a_secret_put_is_got_and_deleted
+          t a_locked_collection_is_locked_not_unreachable
