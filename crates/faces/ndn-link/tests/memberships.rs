@@ -20,8 +20,8 @@ use ndn_face_quic::{
 };
 use ndn_link::policy::{BACKOFF_REFUSED, VIA_RELAY_COST};
 use ndn_link::{
-    ConfiguredEndpoints, FaceSink, JoinedRoutes, LinkSetup, LinkTrust, Links, OwnMembership,
-    PeerId, PeerSpec, RelaySource, RelayUse, Route,
+    ConfiguredEndpoints, FaceSink, Grant, GrantRole, HoldLimits, JoinedRoutes, LinkSetup,
+    LinkTrust, Links, OwnMembership, PeerId, PeerSpec, RelayService, RelaySource, RelayUse, Route,
 };
 use ndn_packet::{Data, Name};
 use ndn_security::{
@@ -250,6 +250,10 @@ impl LinkTrust for Trust {
         let of_key = |c: &&Certificate| KeyFingerprint::of_ndn_key(&c.public_key) == *key;
         self.known.iter().find(of_key).cloned()
     }
+    fn known_certificates_of_key(&self, key: &KeyFingerprint) -> Vec<Certificate> {
+        let of_key = |c: &&Certificate| KeyFingerprint::of_ndn_key(&c.public_key) == *key;
+        self.known.iter().filter(of_key).cloned().collect()
+    }
 }
 
 /// The link faces and routes a device's forwarder gets: a face's routes go
@@ -265,6 +269,8 @@ struct Recorder {
     /// The faces the links asked the forwarder to take its side routes from.
     side_removed: Mutex<Vec<FaceId>>,
     routes: Mutex<Vec<(FaceId, Route)>>,
+    /// What is routed to a face that is no link's: the one where Interests wait for a device asleep.
+    waited_for: Mutex<Vec<Name>>,
     /// Woken on every change of the faces or routes.
     changed: tokio::sync::Notify,
 }
@@ -344,6 +350,9 @@ impl FaceSink for Recorder {
             self.routes
                 .lock()
                 .extend(routes.iter().map(|r| (face, r.clone())));
+        } else {
+            let prefixes = routes.iter().map(|r| r.prefix.clone());
+            self.waited_for.lock().extend(prefixes);
         }
         self.changed.notify_waiters();
     }
@@ -351,6 +360,9 @@ impl FaceSink for Recorder {
         self.routes
             .lock()
             .retain(|(f, r)| *f != face || !prefixes.contains(&r.prefix));
+        if !self.live.lock().contains(&face) {
+            self.waited_for.lock().retain(|p| !prefixes.contains(p));
+        }
         self.changed.notify_waiters();
     }
     fn routes_to(&self, face: FaceId) -> bool {
@@ -399,7 +411,10 @@ fn start(
             socket,
             transport,
             relays: Default::default(),
-            service: Default::default(),
+            service: RelayService {
+                hold: Some(HoldLimits::default()),
+                ..RelayService::default()
+            },
             direct: Default::default(),
             reliability: Default::default(),
         },
@@ -826,6 +841,7 @@ async fn linked_in_two(
         Trust::new(&[&a, &c], in_a.chain.clone(), vec![in_c.membership(&c)]),
         vec![PeerSpec {
             persistent: true,
+            hold: true,
             ..relay_peer("/a/node/relay", addr)
         }],
         false,
@@ -874,6 +890,55 @@ async fn a_link_that_loses_its_first_identity_and_no_limit_changes_stays() {
         .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(*at_relay.live.lock(), link, "the same link");
+    cancel.cancel();
+}
+
+/// Asleep, a device that loses one of its two identities is held for by the other, as its link would have stayed; when
+/// that goes too, it is held for no more.
+#[tokio::test]
+async fn a_sleeping_device_is_held_for_by_the_identity_it_has_left() {
+    let cancel = CancellationToken::new();
+    let (relay, phone, at_relay, keyring, a) = linked_in_two("member", &cancel).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    phone.set_online(false);
+    let waited_for = |names: &[&str]| {
+        let names = sorted(names);
+        move |r: &Recorder| {
+            // Not where the relay hears of punches, a face of its own.
+            let mut waited = r.waited_for.lock().clone();
+            waited.retain(|p| !p.to_string().contains("/node/relay/"));
+            waited.sort();
+            waited.dedup();
+            waited == names
+        }
+    };
+    let both = [
+        "/a/member/phone",
+        "/a/32=sync",
+        "/c/member/phone",
+        "/c/32=sync",
+    ];
+    at_relay.settles("it sleeps", waited_for(&both)).await;
+    keyring
+        .adopt_update(a.context_revoking(2, Some("/a/member/phone/KEY/k")))
+        .unwrap();
+    at_relay
+        .settles("held for as C's alone", waited_for(&both[2..]))
+        .await;
+    let asleep = || {
+        let links = relay.report().links;
+        links
+            .iter()
+            .find(|l| l.asleep.is_some())
+            .and_then(|l| l.device.clone())
+    };
+    assert_eq!(asleep(), Some(n("/c/member/phone")));
+    let c = namespace("/c", 30).await;
+    keyring
+        .adopt_update(c.context_revoking(2, Some("/c/member/phone/KEY/k")))
+        .unwrap();
+    at_relay.settles("held for no more", waited_for(&[])).await;
+    assert_eq!(asleep(), None);
     cancel.cancel();
 }
 
@@ -958,6 +1023,147 @@ async fn a_revoked_key_with_a_foreign_membership_is_refused_before_the_verdict()
         "{:?}",
         phone.report().links[0].down
     );
+    cancel.cancel();
+}
+
+/// What becomes of a phone whose key `/a` revokes and `/b` certifies anew, at a relay that holds both, serves its own
+/// namespaces, knows the key's two certificates (`/b`'s first, which must not hide `/a`'s) and has the peer entry
+/// `entry` for the key: the relay, its forwarder and its keyring, not yet revoking, once `before` did what it does.
+async fn revoked_in_a_and_certified_in_b(
+    entry: impl FnOnce(KeyFingerprint) -> PeerSpec,
+    revoked: bool,
+    before: impl FnOnce(&Links, KeyFingerprint),
+    cancel: &CancellationToken,
+) -> (
+    Arc<Links>,
+    Arc<Links>,
+    Arc<Recorder>,
+    Arc<Keyring>,
+    Namespace,
+) {
+    let (a, b) = (namespace("/a", 10).await, namespace("/b", 30).await);
+    let relay_key = a.device("node", "relay", 91).await;
+    let (was, is) = (
+        a.device("member", "phone", 12).await,
+        b.device("member", "phone", 12).await,
+    );
+    let key = is.link_key().fingerprint();
+    let trust = Trust::new(&[&a, &b], relay_key.chain.clone(), Vec::new())
+        .knowing(&is)
+        .knowing(&was);
+    let keyring = Arc::clone(&trust.keyring);
+    if revoked {
+        keyring
+            .adopt_update(a.context_revoking(2, Some("/a/member/phone/KEY/k")))
+            .unwrap();
+    }
+    let (relay, at_relay, addr) =
+        start(relay_key.link_key(), trust, vec![entry(key)], true, cancel);
+    before(&relay, key);
+    let (phone, _, _) = start(
+        is.link_key(),
+        Trust::new(&[&a, &b], is.chain.clone(), Vec::new()),
+        vec![PeerSpec {
+            persistent: true,
+            // By its key: a device shows its certificate of `/b` to a device of `/b`, or to one it does not name.
+            key: Some(relay_key.link_key().fingerprint()),
+            device: None,
+            ..relay_peer("/a/node/relay", addr)
+        }],
+        false,
+        cancel,
+    );
+    (relay, phone, at_relay, keyring, a)
+}
+
+/// Whether the last dial of the device whose links are `links` was refused for good, so that it waits its long wait.
+fn refused(links: &Links) -> bool {
+    let down = links.report().links[0].down.clone();
+    down.and_then(|d| d.param("retry_secs")?.parse::<f64>().ok())
+        .is_some_and(|s| s >= BACKOFF_REFUSED.as_secs_f64())
+}
+
+/// The entry a host left for `key`, with a route of its own.
+fn left_for(key: KeyFingerprint) -> PeerSpec {
+    PeerSpec {
+        key: Some(key),
+        routes: Some(vec![n("/routed")]),
+        ..PeerSpec::default()
+    }
+}
+
+/// A peer entry left for a key that is revoked since admits nobody, though the key shows an identity in another
+/// namespace: the serving policy decides, and it serves none of `/b`.
+#[tokio::test]
+async fn an_entry_left_for_a_revoked_key_admits_it_by_no_other_identity() {
+    let cancel = CancellationToken::new();
+    let (_relay, phone, at_relay, _, _) =
+        revoked_in_a_and_certified_in_b(left_for, true, |_, _| {}, &cancel).await;
+    until("the phone is refused", || refused(&phone)).await;
+    assert_eq!(at_relay.given.load(Ordering::SeqCst), 0);
+    cancel.cancel();
+}
+
+/// The same with a grant of the key: its link is the grant's, and not the entry's with its routes.
+#[tokio::test]
+async fn an_entry_left_for_a_revoked_key_does_not_widen_its_grant() {
+    let cancel = CancellationToken::new();
+    let grants = |relay: &Links, key| {
+        relay.grant(Grant {
+            key,
+            namespaces: vec![n("/b")],
+            folder: n("/a/32=data/notes"),
+            role: GrantRole::Reader,
+            until: None,
+        });
+    };
+    let (relay, _phone, at_relay, _, _) =
+        revoked_in_a_and_certified_in_b(left_for, true, grants, &cancel).await;
+    until("linked", || at_relay.live.lock().len() == 1).await;
+    let links = relay.report().links;
+    assert!(
+        links
+            .iter()
+            .any(|l| l.granted.is_some() && !l.paths.is_empty()),
+        "{links:#?}"
+    );
+    assert!(!at_relay.routed().contains(&n("/routed")));
+    cancel.cancel();
+}
+
+/// An entry that names the device the key proves to be is of that device, and stands.
+#[tokio::test]
+async fn an_entry_that_names_the_device_a_revoked_key_is_elsewhere_admits_it() {
+    let cancel = CancellationToken::new();
+    let named = |key| PeerSpec {
+        device: Some(n("/b/member/phone")),
+        ..left_for(key)
+    };
+    let (_relay, _phone, at_relay, _, _) =
+        revoked_in_a_and_certified_in_b(named, true, |_, _| {}, &cancel).await;
+    at_relay
+        .settles("the entry's link", |r| r.routed().contains(&n("/routed")))
+        .await;
+    cancel.cancel();
+}
+
+/// Revoked while it is linked by such an entry, the key loses the link.
+#[tokio::test]
+async fn a_link_by_an_entry_for_its_key_closes_when_the_key_is_revoked() {
+    let cancel = CancellationToken::new();
+    let (_relay, phone, at_relay, keyring, a) =
+        revoked_in_a_and_certified_in_b(left_for, false, |_, _| {}, &cancel).await;
+    at_relay
+        .settles("the entry's link", |r| r.routed().contains(&n("/routed")))
+        .await;
+    keyring
+        .adopt_update(a.context_revoking(2, Some("/a/member/phone/KEY/k")))
+        .unwrap();
+    at_relay
+        .settles("it closes", |r| r.live.lock().is_empty())
+        .await;
+    until("its next dial is refused", || refused(&phone)).await;
+    assert_eq!(at_relay.given.load(Ordering::SeqCst), 1);
     cancel.cancel();
 }
 

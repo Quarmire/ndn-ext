@@ -81,6 +81,17 @@ pub trait LinkTrust: Send + Sync + 'static {
     /// sends no certificate is told revoked by it. Called with the link table
     /// locked too: it must not call back into [`Links`](crate::Links).
     fn known_certificate_of_key(&self, fingerprint: &KeyFingerprint) -> Option<Certificate>;
+
+    /// Every certificate this device already has of the key with
+    /// `fingerprint`, as [`known_certificate_of_key`](Self::known_certificate_of_key)
+    /// gives one. A key may have one in each of several namespaces, and one of
+    /// them revoked: a host that keeps more than one gives them all, or the one
+    /// it gives may hide the revoked one.
+    fn known_certificates_of_key(&self, fingerprint: &KeyFingerprint) -> Vec<Certificate> {
+        self.known_certificate_of_key(fingerprint)
+            .into_iter()
+            .collect()
+    }
 }
 
 /// A route a link gets.

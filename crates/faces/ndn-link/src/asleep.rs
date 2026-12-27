@@ -128,6 +128,8 @@ struct Sleeper {
     devices: Vec<Name>,
     /// The identities its last path was admitted by: what may be revoked.
     identities: Vec<Identity>,
+    /// What is routed to the waiting face for it.
+    routes: Vec<Name>,
     since: Instant,
     until: Instant,
     hold: bool,
@@ -158,24 +160,25 @@ impl Links {
             return;
         }
         // Let go of by either side, or closed here for what it is no longer
-        // admitted by, it does not sleep: its link is over.
-        if matches!(
-            why,
-            LinkError::Refused {
-                reason: Some(CloseReason::Released | CloseReason::Revoked),
-                ..
-            } | LinkError::RefusedHere {
-                reason: CloseReason::Released
-                    | CloseReason::Revoked
-                    | CloseReason::NotServed
-                    | CloseReason::Unrecognized,
-                ..
+        // admitted by, it does not sleep: its link is over. A link this device
+        // closed as its own address changed is not let go of: the device is
+        // held for and woken.
+        let over = match why {
+            LinkError::Refused { reason, .. } => {
+                matches!(reason, Some(CloseReason::Released | CloseReason::Revoked))
             }
-        ) {
-            return;
-        }
-        let kept_out = || self.kept_out(&fingerprint, &ended.devices, &ended.identities);
-        if kept_out() {
+            LinkError::RefusedHere { reason, .. } => match reason {
+                CloseReason::Revoked | CloseReason::NotServed | CloseReason::Unrecognized => true,
+                CloseReason::Released => ended.peer.is_some_and(|id| {
+                    self.peers
+                        .get(id)
+                        .is_none_or(|p| p.relay_use.is_some() && !self.relay_wanted(id))
+                }),
+                _ => false,
+            },
+            _ => false,
+        };
+        if over || self.kept_out(&fingerprint, &ended.devices, &ended.identities) {
             return;
         }
         let hold = reach.hold && self.service.hold.is_some();
@@ -188,12 +191,14 @@ impl Links {
             .as_ref()
             .map_or_else(|| format!("key {fingerprint}"), ToString::to_string);
         let now = Instant::now();
+        let routes: Vec<Name> = ended.routes.iter().map(|r| r.prefix.clone()).collect();
         self.sleepers.map.lock().insert(
             fingerprint,
             Sleeper {
                 device,
                 devices: ended.devices.clone(),
                 identities: ended.identities.clone(),
+                routes: routes.clone(),
                 since: now,
                 until: now + self.service.asleep_max,
                 hold,
@@ -202,12 +207,10 @@ impl Links {
                 wakes: 0,
             },
         );
-        let prefixes = ended.routes.iter().map(|r| r.prefix.clone()).collect();
         self.waiting()
-            .route(self, WaitFor::Asleep(fingerprint), prefixes);
+            .route(self, WaitFor::Asleep(fingerprint), routes);
         // Turned off or revoked since it was looked at above: this read finds that, or its change found the sleeper.
-        if kept_out() {
-            self.turn_away(fingerprint);
+        if !self.review_sleeper(fingerprint, &ended.devices, &ended.identities) {
             return;
         }
         tracing::info!(
@@ -259,8 +262,8 @@ impl Links {
     }
 
     /// Whether a device that would sleep here is refused when it links again, so that nothing is held for it and it is
-    /// not woken to be refused: the host turned it off, or what admitted it last (`identities`, or its key when they are
-    /// none) is revoked.
+    /// not woken to be refused: the host turned it off, or all that admitted it last (`identities`, or its key when they
+    /// are none) is revoked.
     fn kept_out(
         &self,
         fingerprint: &KeyFingerprint,
@@ -268,15 +271,59 @@ impl Links {
         identities: &[Identity],
     ) -> bool {
         let devices: Vec<&Name> = devices.iter().collect();
-        let keyring = self.trust.keyring();
-        let revoked = |id: &Identity| id.revoked_by(&keyring.context_for(&id.device)).is_some();
         self.turned_off(Some(fingerprint), &devices).is_some()
-            || identities.iter().any(revoked)
-            || (identities.is_empty() && self.judge().revoked_key(fingerprint).is_some())
+            || if identities.is_empty() {
+                self.judge().revoked_key(fingerprint).is_some()
+            } else {
+                identities.iter().all(|id| self.is_revoked(id))
+            }
     }
 
-    /// The host changed whom it links, or a trust context revokes: a device asleep here that is
-    /// [`kept_out`](Self::kept_out) now is no longer held for or woken.
+    fn is_revoked(&self, id: &Identity) -> bool {
+        let ctx = self.trust.keyring().context_for(&id.device);
+        id.revoked_by(&ctx).is_some()
+    }
+
+    /// Judge the device with key `fingerprint`, asleep here, by what holds now: `false` when it is
+    /// [`kept_out`](Self::kept_out), and no longer held for or woken. One that loses some of its identities is held for
+    /// by those it has left, without the routes of the others.
+    fn review_sleeper(
+        &self,
+        fingerprint: KeyFingerprint,
+        devices: &[Name],
+        identities: &[Identity],
+    ) -> bool {
+        if self.kept_out(&fingerprint, devices, identities) {
+            self.turn_away(fingerprint);
+            return false;
+        }
+        let lost: Vec<&Identity> = identities.iter().filter(|id| self.is_revoked(id)).collect();
+        if lost.is_empty() {
+            return true;
+        }
+        let mut map = self.sleepers.map.lock();
+        // Awake by now, it is judged by its link.
+        if let Some(sleeper) = map.get_mut(&fingerprint) {
+            sleeper
+                .identities
+                .retain(|id| !lost.iter().any(|l| l.namespace == id.namespace));
+            sleeper.device = sleeper.identities.first().map(|id| id.device.clone());
+            // Its CA's endpoint goes with a namespace, as over a live link.
+            sleeper.routes.retain(|r| {
+                !lost.iter().any(|id| {
+                    let ctx = self.trust.keyring().context_for(&id.device);
+                    id.routes(r) || ctx.ca_endpoints().contains(r)
+                })
+            });
+            // With the map locked, so that a link that comes up takes these routes with the others.
+            self.waiting()
+                .route(self, WaitFor::Asleep(fingerprint), sleeper.routes.clone());
+        }
+        true
+    }
+
+    /// The host changed whom it links, or a trust context revokes: each device asleep here is
+    /// [reviewed](Self::review_sleeper).
     pub(crate) fn turn_away_sleepers(&self) {
         let sleepers: Vec<_> = {
             let map = self.sleepers.map.lock();
@@ -285,14 +332,12 @@ impl Links {
                 .collect()
         };
         for (fingerprint, devices, identities) in sleepers {
-            if self.kept_out(&fingerprint, &devices, &identities) {
-                self.turn_away(fingerprint);
-            }
+            self.review_sleeper(fingerprint, &devices, &identities);
         }
     }
 
-    /// The device with key `fingerprint`, kept out, is no longer held for or woken.
-    fn turn_away(&self, fingerprint: KeyFingerprint) {
+    /// The device with key `fingerprint`, kept out or refused, is no longer held for or woken.
+    pub(crate) fn turn_away(&self, fingerprint: KeyFingerprint) {
         self.sleepers.map.lock().remove(&fingerprint);
         let target = WaitFor::Asleep(fingerprint);
         let waiting = Arc::clone(self.waiting());

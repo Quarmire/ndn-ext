@@ -516,13 +516,17 @@ impl Links {
     }
 
     /// A newly adopted trust context revokes certificates: close the paths
-    /// it leaves with no identity, and those their key alone holds up when a
-    /// certificate this device knows says it is revoked; a path another
-    /// membership still admits loses that membership's routes and presence. A
-    /// revoked device asleep here is held for no more.
+    /// it leaves with no identity, and those their key alone holds up, or a
+    /// peer entry for their key alone, when a certificate this device knows
+    /// says it is revoked; a path another membership still admits loses that
+    /// membership's routes and presence. A revoked device asleep here is held
+    /// for no more.
     fn revoked(&self, ctx: &Arc<ndn_security::SignedTrustContext>) {
         self.table
-            .close_revoked_keys(|key| self.judge().revoked_key(key));
+            .close_revoked_keys(|key, by_key, peer, identities, dialed| {
+                self.judge()
+                    .key_ended(key, by_key, peer, identities, dialed)
+            });
         self.dropped(self.table.close_revoked(ctx));
         self.turn_away_sleepers();
     }
@@ -950,6 +954,8 @@ impl Links {
             // so that it routes their sync groups here (ndn-link.md §10).
             let relay = match origin {
                 Origin::Dialed(id) => Some(id),
+                // Who it is is not known yet, and an entry for a revoked key may be one that counts for nothing.
+                Origin::Accepted if self.judge().revoked_key(&peer_fp).is_some() => None,
                 Origin::Accepted => self.peers.find(peer_fp, None),
                 Origin::Direct(_) => None,
             };
@@ -1028,7 +1034,13 @@ impl Links {
             Ok(a) => a,
             Err(refusal) => match self.introduction_link(&refusal, peer_fp, origin) {
                 Some(a) => a,
-                None => return Err(refuse(hs, refusal.reason, refusal.detail)),
+                None => {
+                    // Woken again it would be refused again.
+                    if matches!(origin, Origin::Accepted) && !refusal.reason.is_transient() {
+                        self.turn_away(peer_fp);
+                    }
+                    return Err(refuse(hs, refusal.reason, refusal.detail));
+                }
             },
         };
         // The host's word on the device, whoever dialled and as whichever entry: turned off, it has no link.
@@ -1470,7 +1482,13 @@ impl Links {
         if let Some(off) = self.link_off(&admitted.fingerprint, &admitted.proved, dialed) {
             return Some((CloseReason::Asleep, off));
         }
-        if by_key && let Some(refusal) = self.judge().revoked_key(&admitted.fingerprint) {
+        if let Some(refusal) = self.judge().key_ended(
+            &admitted.fingerprint,
+            by_key,
+            admitted.peer,
+            &admitted.identities,
+            dialed.is_some(),
+        ) {
             return Some((refusal.reason, refusal.detail));
         }
         let keyring = self.trust.keyring();

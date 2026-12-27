@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use ndn_face_quic::{CloseReason, Direction, KeyFingerprint, LinkHandle, SideStats};
 use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::Name;
-use ndn_security::{SignedTrustContext, sync_group};
+use ndn_security::SignedTrustContext;
 use ndn_transport::{Face, FaceId};
 
 use crate::admission::{CaHolding, Identity, RENEW, Refusal};
@@ -728,26 +728,22 @@ impl LinkTable {
         }
     }
 
-    /// Close each path nothing but its key holds up
-    /// ([`Registration::by_key`]) whose key `revoked` says is revoked: its
-    /// next dial is refused in the same words.
-    /// Asked, as `ended` of [`register`](Self::register) asks it, with the
-    /// table locked.
-    pub(crate) fn close_revoked_keys(&self, revoked: impl Fn(&KeyFingerprint) -> Option<Refusal>) {
+    /// Close each path that `ended` says is over as its key is revoked
+    /// ([`Judge::key_ended`](crate::admission::Judge::key_ended)), told the
+    /// key, [`Registration::by_key`], the peer and the identities it was
+    /// admitted by, and whether this device dialled it as that peer. Asked, as
+    /// `ended` of [`register`](Self::register) asks it, with the table locked.
+    pub(crate) fn close_revoked_keys(
+        &self,
+        ended: impl Fn(&KeyFingerprint, bool, Option<PeerId>, &[Identity], bool) -> Option<Refusal>,
+    ) {
         let live = self.live.lock();
         for (key, link) in live.iter() {
-            let mut by_key = link
-                .paths
-                .iter()
-                .filter(|p| p.by_key && !p.path.handle.is_closed())
-                .peekable();
-            if by_key.peek().is_none() {
-                continue;
-            }
-            let Some(refusal) = revoked(key) else {
-                continue;
-            };
-            for p in by_key {
+            for p in link.paths.iter().filter(|p| !p.path.handle.is_closed()) {
+                let dialed = p.path.kind == PathKind::Link && p.path.direction == Direction::Dialed;
+                let Some(refusal) = ended(key, p.by_key, p.peer, &p.identities, dialed) else {
+                    continue;
+                };
                 tracing::warn!(target: "face.quic", face = p.path.face.0, %key, "closing a link: {}", refusal.detail.text);
                 p.path.handle.close(refusal.reason, &refusal.detail.text);
             }
@@ -1088,20 +1084,12 @@ impl LinkTable {
                 ),
             }
             for (id, _) in lost {
-                // A link has one identity of a namespace: its sync group and its CA go too.
-                let prefixes = [
-                    sync_group(&id.namespace),
-                    id.device.clone(),
-                    id.namespace.clone(),
-                ];
-                let mut gone = Vec::new();
-                p.path.routes.retain(|r| {
-                    let ends = prefixes.contains(&r.prefix);
-                    if ends {
-                        gone.push(r.prefix.clone());
-                    }
-                    !ends
-                });
+                let mut gone: Vec<Name> = p
+                    .path
+                    .routes
+                    .extract_if(.., |r| id.routes(&r.prefix))
+                    .map(|r| r.prefix)
+                    .collect();
                 gone.extend(p.end_ca(|c| c.endpoint.has_prefix(&id.namespace)));
                 if p.identities.is_empty() {
                     // The path is over: nothing it routed is held for its device.

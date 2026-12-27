@@ -110,6 +110,14 @@ fn first_revoked<'a>(certificates: &'a [Name], ctx: &SignedTrustContext) -> Opti
 }
 
 impl Identity {
+    /// Whether a link admitted by this identity routes `prefix` for it: its device, its namespace or that one's sync
+    /// group. A link has one identity of a namespace, so all three go with it.
+    pub(crate) fn routes(&self, prefix: &Name) -> bool {
+        *prefix == self.device
+            || *prefix == self.namespace
+            || *prefix == ndn_security::sync_group(&self.namespace)
+    }
+
     /// Why this identity is none under `ctx`: it revokes the certificate, or an issuer of it.
     pub(crate) fn revoked_by(&self, ctx: &SignedTrustContext) -> Option<String> {
         if !self.device.has_prefix(ctx.namespace()) {
@@ -228,7 +236,7 @@ impl Unidentified {
 
 /// Why a link is refused: the close reason the other device gets, and what
 /// this device says (its sentence is the close text).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Refusal {
     pub(crate) reason: CloseReason,
     pub(crate) detail: LinkDetail,
@@ -595,13 +603,15 @@ impl Judge<'_> {
         // certificate; what it is in another namespace is judged there.
         let revoked = self.known_revoked(&key.fingerprint());
         let elsewhere = |leaf: &Bytes| {
-            revoked.as_ref().is_none_or(|(_, ctx)| {
-                decode_with_data(leaf).is_ok_and(|(_, leaf)| {
-                    self.keyring().context_for(&leaf.name).namespace() != ctx.namespace()
+            revoked.is_empty()
+                || decode_with_data(leaf).is_ok_and(|(_, leaf)| {
+                    let ctx = self.keyring().context_for(&leaf.name);
+                    revoked
+                        .iter()
+                        .all(|(_, in_)| in_.namespace() != ctx.namespace())
                 })
-            })
         };
-        if revoked.is_some() {
+        if !revoked.is_empty() {
             held_back = self.revoked_key(&key.fingerprint());
         }
         if let Some((leaf_wire, issuers)) = hello.certificates.split_first()
@@ -1153,7 +1163,7 @@ impl Judge<'_> {
     /// either. A key this device knows no certificate of cannot be told
     /// from a new one; the CA refuses what it revoked.
     pub(crate) fn revoked_key(&self, key: &KeyFingerprint) -> Option<Refusal> {
-        let (cert, ctx) = self.known_revoked(key)?;
+        let (cert, ctx) = self.known_revoked(key).into_iter().next()?;
         Some(Refusal::new(
             CloseReason::Revoked,
             LinkDetail::new(
@@ -1171,15 +1181,71 @@ impl Judge<'_> {
         ))
     }
 
-    /// The certificate this device knows of `key`, when a held trust context
-    /// revokes it, and that context.
-    fn known_revoked(
+    /// The certificates this device knows of `key` that a held trust context
+    /// revokes, each with that context.
+    fn known_revoked(&self, key: &KeyFingerprint) -> Vec<(Certificate, Arc<SignedTrustContext>)> {
+        let known = self.trust.known_certificates_of_key(key).into_iter();
+        known
+            .map(|cert| {
+                let ctx = self.keyring().context_for(&cert.name);
+                (cert, ctx)
+            })
+            .filter(|(cert, ctx)| !ctx.namespace().is_empty() && ctx.is_revoked(&cert.name))
+            .collect()
+    }
+
+    /// Whether the entry `peer` stands for the device with key `key` by that
+    /// key alone, `identities` being who it is: the entry names no device, or
+    /// another. Once the key is revoked such an entry admits nobody, by no
+    /// identity in another namespace either: it was made for the device the
+    /// key was. Not the entry of a code this device `dialed`, which gives the
+    /// party no more than a stranger's.
+    fn entry_rests_on_key(
+        &self,
+        peer: PeerId,
+        key: &KeyFingerprint,
+        identities: &[Identity],
+        dialed: bool,
+    ) -> bool {
+        self.peers.get(peer).is_some_and(|p| {
+            let named = |d: &Name| {
+                identities
+                    .iter()
+                    .any(|id| id.served.is_none() && id.device == *d)
+            };
+            p.key == Some(*key)
+                && !(dialed && p.unidentified_routes.is_some())
+                && !p.device.as_ref().is_some_and(named)
+        })
+    }
+
+    /// Why a path admitted by `identities`, as `peer`, is over now that its
+    /// key `key` is revoked: its key alone held it up (`by_key`), or its peer
+    /// entry rests on the key. A device that dialled in and has an identity
+    /// left is judged by it without the entry: its link is made again
+    /// ([`CloseReason::Enrolled`]).
+    pub(crate) fn key_ended(
         &self,
         key: &KeyFingerprint,
-    ) -> Option<(Certificate, Arc<SignedTrustContext>)> {
-        let cert = self.trust.known_certificate_of_key(key)?;
-        let ctx = self.keyring().context_for(&cert.name);
-        (!ctx.namespace().is_empty() && ctx.is_revoked(&cert.name)).then_some((cert, ctx))
+        by_key: bool,
+        peer: Option<PeerId>,
+        identities: &[Identity],
+        dialed: bool,
+    ) -> Option<Refusal> {
+        let by_entry = !identities.is_empty()
+            && peer.is_some_and(|p| self.entry_rests_on_key(p, key, identities, dialed));
+        if !by_key && !by_entry {
+            return None;
+        }
+        let mut refusal = self.revoked_key(key)?;
+        let left = |id: &Identity| {
+            let ctx = self.keyring().context_for(&id.device);
+            id.revoked_by(&ctx).is_none()
+        };
+        if !dialed && identities.iter().any(left) {
+            refusal.reason = CloseReason::Enrolled;
+        }
+        Some(refusal)
     }
 
     /// Decide whether the link from `key` (which sent `hello` on the
@@ -1203,7 +1269,21 @@ impl Judge<'_> {
             .filter(|id| id.served.is_none())
             .map(|id| &id.device)
             .collect();
-        let peer = dialed.or_else(|| self.peers.find_any(fingerprint, &devices));
+        let revoked = self.revoked_key(&fingerprint);
+        let peer = match dialed {
+            Some(id) => {
+                if let Some(refusal) = &revoked
+                    && self.entry_rests_on_key(id, &fingerprint, &proven.identities, true)
+                {
+                    return Err(refusal.clone());
+                }
+                Some(id)
+            }
+            // An entry for a revoked key is found by the device it names only.
+            None => self
+                .peers
+                .find_any(revoked.is_none().then_some(fingerprint), &devices),
+        };
         let ca = proven.ca;
         let identities = if proven.identities.is_empty() {
             Err(proven.why)
@@ -1214,8 +1294,8 @@ impl Judge<'_> {
         let mut admitted = decide_identified(self, fingerprint, identities, peer, dialed)?;
         // An identity the hello proved kept a revoked key from being refused
         // above, and then admitted nothing: the key alone would.
-        if self.rests_on_key(&admitted)
-            && let Some(refusal) = self.revoked_key(&fingerprint)
+        if let Some(refusal) = revoked
+            && self.rests_on_key(&admitted)
         {
             return Err(refusal);
         }
@@ -3658,6 +3738,43 @@ mod tests {
                 }
                 Err(refusal) => {
                     assert!(!taken, "{refusal:?}");
+                    assert_eq!(refusal.reason, CloseReason::Revoked);
+                }
+            }
+        }
+    }
+
+    /// Dialled as an entry for its key, a device whose key `/a` revokes is refused, though it shows it is of `/b`: the
+    /// entry was made for who the key was. One that names the device it is in `/b` stands, and so does a code's.
+    #[tokio::test]
+    async fn a_dial_by_the_entry_of_a_revoked_key_is_refused_unless_it_names_who_the_key_is_now() {
+        let (a, b) = (namespace("/a", 10).await, namespace("/b", 20).await);
+        let (_, was) = a.device("member", "phone", 22).await;
+        let (phone, chain) = b.device("member", "phone", 22).await;
+        let (_, own) = a.device("node", "relay", 90).await;
+        let known = Certificate::decode(&Data::decode(was[0].clone()).unwrap()).unwrap();
+        let by_key = |device| spec(Some(phone.fingerprint()), device);
+        let of_a_code = PeerSpec {
+            unidentified_routes: Some(Vec::new()),
+            ..by_key(None)
+        };
+        for (entry, taken) in [
+            (by_key(None), false),
+            (by_key(Some("/b/member/phone")), true),
+            (of_a_code, true),
+        ] {
+            let keyring = keyring_with(a.context().with_revocation(n("/a/member/phone/KEY/k")));
+            keyring.adopt(Arc::new(b.context())).unwrap();
+            let bare = Bare(Arc::new(keyring), Some(known.clone()), own.clone());
+            let world = World::new(bare, vec![entry.clone()], ServePolicy::Own);
+            let decided = world
+                .judge()
+                .decide(&phone, &hello(chain.clone()), &CH, Some(PeerId(0)))
+                .await;
+            match decided {
+                Ok(_) => assert!(taken, "{entry:?}"),
+                Err(refusal) => {
+                    assert!(!taken, "{entry:?}: {refusal:?}");
                     assert_eq!(refusal.reason, CloseReason::Revoked);
                 }
             }

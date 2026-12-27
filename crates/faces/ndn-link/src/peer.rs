@@ -294,7 +294,7 @@ impl Peers {
         fingerprint: KeyFingerprint,
         device: Option<&Name>,
     ) -> Option<PeerId> {
-        self.find_any(fingerprint, device.as_slice())
+        self.find_any(Some(fingerprint), device.as_slice())
     }
 
     /// The entry the host listed that expects key `fingerprint`, or names
@@ -319,14 +319,14 @@ impl Peers {
             .map(PeerId)
     }
 
-    /// The first peer expecting key `fingerprint`, or naming one of
-    /// `devices` (the names a device proved, in each of its namespaces). An
-    /// entry the host listed is found before a remembered one
+    /// The first peer expecting key `fingerprint` (`None`: the key counts for
+    /// nothing), or naming one of `devices` (the names a device proved, in
+    /// each of its namespaces). An entry the host listed is found before a remembered one
     /// ([`PeerSpec::remembered`]) whatever their slots: a redial's entry, made
     /// before the host added its own, must not hide it.
     pub(crate) fn find_any(
         &self,
-        fingerprint: KeyFingerprint,
+        fingerprint: Option<KeyFingerprint>,
         devices: &[&Name],
     ) -> Option<PeerId> {
         let slots = self.slots.read();
@@ -334,7 +334,7 @@ impl Peers {
             slots.iter().position(|p| {
                 p.as_ref().is_some_and(|p| {
                     p.remembered == remembered
-                        && (p.key == Some(fingerprint)
+                        && (fingerprint.is_some() && p.key == fingerprint
                             || p.device.as_ref().is_some_and(|d| devices.contains(&d)))
                 })
             })
@@ -385,7 +385,7 @@ mod tests {
             ..PeerSpec::default()
         });
         assert_eq!(
-            peers.find_any(fp(2), &[&device]),
+            peers.find_any(Some(fp(2)), &[&device]),
             Some(hosts),
             "the remembered entry in the lower slot hid the host's entry"
         );
@@ -395,7 +395,7 @@ mod tests {
             ..PeerSpec::default()
         });
         assert_eq!(
-            peers.find_any(fp(1), &[]),
+            peers.find_any(Some(fp(1)), &[]),
             Some(by_key),
             "the remembered entry of the same key hid the host's"
         );
@@ -406,7 +406,7 @@ mod tests {
             remembered: true,
             ..PeerSpec::default()
         }]);
-        assert_eq!(only.find_any(fp(1), &[&device]), Some(PeerId(0)));
-        assert_eq!(only.find_any(fp(3), &[&n("/other/device")]), None);
+        assert_eq!(only.find_any(Some(fp(1)), &[&device]), Some(PeerId(0)));
+        assert_eq!(only.find_any(Some(fp(3)), &[&n("/other/device")]), None);
     }
 }

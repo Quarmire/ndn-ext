@@ -1020,6 +1020,21 @@ async fn a_device_revoked_while_it_sleeps_is_held_for_no_more() {
     }
 }
 
+/// A device the host removes while it sleeps is held for until it dials in and is refused, and no longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sleeping_device_that_is_refused_when_it_dials_in_is_held_for_no_more() {
+    let relay = device(&Home::new(), "/node/relay", true, Vec::new()).await;
+    let bob = device(&Home::new(), "/member/bob", false, Vec::new()).await;
+    let id = held_for_by_key(&relay, &bob).await;
+    let to_relay = bob.links.report().links[0].peer.unwrap();
+    bob.links.set_mode(to_relay, LinkMode::Off);
+    until("bob sleeps", || asleep(&relay)).await;
+    relay.links.remove_peer(id);
+    bob.links.set_mode(to_relay, LinkMode::Always);
+    until("refused, he is held for no more", || !asleep(&relay)).await;
+    assert!(!linked(&relay, &bob));
+}
+
 // ---- what the device does -----------------------------------------------------------------------
 
 /// A device turned off is refused when it dials in, dials again and comes from another address; turned on, it links.

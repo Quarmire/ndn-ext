@@ -588,6 +588,48 @@ async fn a_relay_holds_and_wakes_a_sleeping_device_and_delivers_when_it_links_ag
     cancel.cancel();
 }
 
+/// A relay whose address changes closes the links it accepted, which cannot follow it. A device that links on demand has
+/// nothing to dial again for: the relay holds for it and wakes it, as it would had the link broken.
+#[tokio::test]
+async fn a_device_whose_link_ends_as_its_relay_moves_is_held_for_and_woken() {
+    let cancel = CancellationToken::new();
+    let (device, relay) = (key(14), key(15));
+    let (fd, fr) = (device.fingerprint(), relay.fingerprint());
+    let wakes = Arc::new(Wakes::default());
+    let service = RelayService {
+        hold: Some(HoldLimits::default()),
+        wake: Some(Arc::clone(&wakes) as Arc<dyn WakeNotifier>),
+        ..RelayService::default()
+    };
+    let entry = peer(fd, None, Some(vec!["/dev".parse().unwrap()]));
+    let (at_relay, relay_faces, addr) = start_with(relay, vec![entry], true, &cancel, service);
+    let spec = PeerSpec {
+        mode: LinkMode::OnDemand {
+            idle: Duration::from_secs(60),
+        },
+        hold: true,
+        ..peer(fr, addr, None)
+    };
+    let (dev, _, _) = start(device, vec![spec], false, &cancel);
+    let id = dev.report().links[0].peer.unwrap();
+    dev.set_wake_token(id, Some(Bytes::from_static(b"tok")));
+    dev.set_active(false);
+    dev.connect(id);
+    until("the device links", || relay_faces.live.lock().len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    at_relay.network_changed(None);
+    until("the relay counts the device asleep", || {
+        at_relay.report().links[0].asleep.is_some()
+    })
+    .await;
+    let waiting = relay_faces.face(false, 1);
+    waiting.send_bytes(interest("/dev/x")).await.unwrap();
+    until("it is woken", || wakes.0.lock().len() == 1).await;
+    assert_eq!(wakes.0.lock()[0].token.as_ref(), b"tok");
+    cancel.cancel();
+}
+
 /// The tasks alive on this runtime.
 fn alive() -> usize {
     tokio::runtime::Handle::current()
