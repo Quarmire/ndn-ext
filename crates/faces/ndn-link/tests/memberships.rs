@@ -192,6 +192,8 @@ struct Trust {
     memberships: Vec<OwnMembership>,
     /// The CA keys it holds ([`LinkTrust::own_ca_keys`]).
     ca: Vec<OwnMembership>,
+    /// The certificates it knows ([`LinkTrust::known_certificate_of_key`]).
+    known: Vec<Certificate>,
 }
 
 impl Trust {
@@ -205,7 +207,15 @@ impl Trust {
             chain,
             memberships,
             ca: Vec::new(),
+            known: Vec::new(),
         }
+    }
+
+    /// The same, knowing the certificate of `device`.
+    fn knowing(mut self, device: &DeviceKey) -> Self {
+        let leaf = Data::decode(device.chain[0].clone()).unwrap();
+        self.known.push(Certificate::decode(&leaf).unwrap());
+        self
     }
 
     /// The same, holding the CA key `signer` of `namespace`, certified by
@@ -236,8 +246,9 @@ impl LinkTrust for Trust {
     fn known_certificate(&self, _: &Name) -> Option<Certificate> {
         None
     }
-    fn known_certificate_of_key(&self, _: &KeyFingerprint) -> Option<Certificate> {
-        None
+    fn known_certificate_of_key(&self, key: &KeyFingerprint) -> Option<Certificate> {
+        let of_key = |c: &&Certificate| KeyFingerprint::of_ndn_key(&c.public_key) == *key;
+        self.known.iter().find(of_key).cloned()
     }
 }
 
@@ -779,6 +790,117 @@ async fn revoking_one_membership_keeps_the_link_by_another_and_the_last_closes_i
         .await;
     at_phone
         .settles("the device's side closes", |r| r.live.lock().is_empty())
+        .await;
+    cancel.cancel();
+}
+
+/// A relay of A and C, and the device linked to it as a member of A and as `c_role` of C, by A first: the relay's
+/// forwarder and its keyring, and A.
+async fn linked_in_two(
+    c_role: &str,
+    cancel: &CancellationToken,
+) -> (
+    Arc<Links>,
+    Arc<Links>,
+    Arc<Recorder>,
+    Arc<Keyring>,
+    Namespace,
+) {
+    let (a, c) = (namespace("/a", 10).await, namespace("/c", 30).await);
+    let relay_a = a.device("node", "relay", 91).await;
+    let relay_c = c.device("node", "relay", 90).await;
+    let trust = Trust::new(
+        &[&a, &c],
+        relay_a.chain.clone(),
+        vec![relay_c.membership(&c)],
+    );
+    let keyring = Arc::clone(&trust.keyring);
+    let (relay, at_relay, addr) = start(relay_a.link_key(), trust, Vec::new(), true, cancel);
+    let in_a = a.device("member", "phone", 12).await;
+    let in_c = c.device(c_role, "phone", 32).await;
+    let (phone, _, _) = start(
+        in_a.link_key(),
+        Trust::new(&[&a, &c], in_a.chain.clone(), vec![in_c.membership(&c)]),
+        vec![PeerSpec {
+            persistent: true,
+            ..relay_peer("/a/node/relay", addr)
+        }],
+        false,
+        cancel,
+    );
+    let in_c = format!("/c/{c_role}/phone");
+    let routes = sorted(&["/a/member/phone", "/a/32=sync", &in_c, "/c/32=sync"]);
+    at_relay
+        .settles("routed in both", |r| r.sorted_routes() == routes)
+        .await;
+    (relay, phone, at_relay, keyring, a)
+}
+
+/// The identity that decided the link goes, and the one left takes a guest's limits: the link is made again, so that it
+/// has them. It would have kept a member's.
+#[tokio::test]
+async fn a_link_that_loses_the_identity_its_limits_are_of_is_made_again() {
+    let cancel = CancellationToken::new();
+    let (_relay, _phone, at_relay, keyring, a) = linked_in_two("guest", &cancel).await;
+    let member = at_relay.live.lock()[0];
+    keyring
+        .adopt_update(a.context_revoking(2, Some("/a/member/phone/KEY/k")))
+        .unwrap();
+    at_relay
+        .settles("linked again, as C's guest alone", |r| {
+            !r.live.lock().contains(&member)
+                && r.sorted_routes() == sorted(&["/c/guest/phone", "/c/32=sync"])
+        })
+        .await;
+    cancel.cancel();
+}
+
+/// The same with the one left under the same limits, none: the link stays, and is not cut for nothing.
+#[tokio::test]
+async fn a_link_that_loses_its_first_identity_and_no_limit_changes_stays() {
+    let cancel = CancellationToken::new();
+    let (_relay, _phone, at_relay, keyring, a) = linked_in_two("member", &cancel).await;
+    let link = at_relay.live.lock().clone();
+    keyring
+        .adopt_update(a.context_revoking(2, Some("/a/member/phone/KEY/k")))
+        .unwrap();
+    at_relay
+        .settles("A's routes go", |r| {
+            r.sorted_routes() == sorted(&["/c/member/phone", "/c/32=sync"])
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(*at_relay.live.lock(), link, "the same link");
+    cancel.cancel();
+}
+
+/// A device that shows no certificate gets an enrollment link; when the one the relay knows of its key is revoked, that
+/// link closes too, as its next dial gets none.
+#[tokio::test]
+async fn an_enrollment_link_closes_when_the_known_certificate_of_its_key_is_revoked() {
+    let cancel = CancellationToken::new();
+    let a = namespace("/a", 10).await;
+    let relay_key = a.device("node", "relay", 91).await;
+    let phone = a.device("member", "phone", 12).await;
+    let trust = Trust::new(&[&a], relay_key.chain.clone(), Vec::new()).knowing(&phone);
+    let keyring = Arc::clone(&trust.keyring);
+    let (_relay, at_relay, addr) = start(relay_key.link_key(), trust, Vec::new(), true, &cancel);
+    let (_phone, _at_phone, _) = start(
+        phone.link_key(),
+        Trust::new(&[&a], Vec::new(), Vec::new()),
+        vec![relay_peer("/a/node/relay", addr)],
+        false,
+        &cancel,
+    );
+    at_relay
+        .settles("an enrollment link", |r| r.live.lock().len() == 1)
+        .await;
+    assert!(at_relay.routed().is_empty());
+    keyring
+        .adopt_update(a.context_revoking(2, Some("/a/member/phone/KEY/k")))
+        .unwrap();
+    at_relay
+        .settles("it closes", |r| r.live.lock().is_empty())
         .await;
     cancel.cancel();
 }

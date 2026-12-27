@@ -78,7 +78,8 @@ pub trait LinkTrust: Send + Sync + 'static {
     /// A certificate this device already has of the key with `fingerprint`
     /// (SHA-256 of the key as a certificate carries it), whatever its name
     /// — the newest valid one, else the newest. Never fetched. A key that
-    /// sends no certificate is told revoked by it.
+    /// sends no certificate is told revoked by it. Called with the link table
+    /// locked too: it must not call back into [`Links`](crate::Links).
     fn known_certificate_of_key(&self, fingerprint: &KeyFingerprint) -> Option<Certificate>;
 }
 

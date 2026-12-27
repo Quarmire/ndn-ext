@@ -515,10 +515,13 @@ impl Links {
         shown
     }
 
-    /// A newly adopted trust context revokes certificates: close the links
-    /// it leaves with no identity; a link another membership still admits
-    /// loses that membership's routes and presence.
+    /// A newly adopted trust context revokes certificates: close the paths
+    /// it leaves with no identity, and those admitted with none whose key a
+    /// certificate this device knows says is revoked; a path another
+    /// membership still admits loses that membership's routes and presence.
     fn revoked(&self, ctx: &Arc<ndn_security::SignedTrustContext>) {
+        self.table
+            .close_revoked_keys(|key| self.judge().revoked_key(key));
         self.dropped(self.table.close_revoked(ctx));
     }
 
@@ -526,12 +529,11 @@ impl Links {
     /// lapsed): the identity's routes and presence.
     fn dropped(&self, dropped: Vec<crate::table::Dropped>) {
         for dropped in dropped {
-            for (face, prefixes) in &dropped.routes {
+            let (face, prefixes) = &dropped.routes;
+            if !prefixes.is_empty() {
                 self.faces.remove_routes(*face, prefixes);
             }
-            for face in &dropped.faces {
-                self.faces.side_remove_face(*face);
-            }
+            self.faces.side_remove_face(*face);
             if let Some(handle) = &dropped.handle {
                 handle.send_presence(&ndn_face_quic::Presence {
                     namespace: dropped.namespace.clone(),
@@ -1095,6 +1097,7 @@ impl Links {
         if let Some(scope) = &mut admission.scope {
             scope.counts = Some(Arc::clone(&self.scope_counts));
         }
+        let terms = judge.terms(&admitted);
         let quota = (admitted.quota.take(), std::mem::take(&mut admitted.quotas));
         let direction = hs.direction();
         let gone = CancellationToken::new();
@@ -1203,6 +1206,7 @@ impl Links {
             fingerprint: admitted.fingerprint,
             peer: admitted.peer,
             identities: admitted.identities.clone(),
+            terms,
             devices: admitted.proved.clone(),
             grant: admitted.grant.clone(),
             ca: admitted.ca.clone(),
@@ -1407,7 +1411,8 @@ impl Links {
                         &why,
                     );
                 }
-                if ended.last {
+                // Presence lists the devices of link paths: one ended, though the device's direct path may stay.
+                if ended.last || ended.kind == PathKind::Link {
                     for id in &ended.identities {
                         links.announce_presence(&id.namespace);
                     }
@@ -1454,6 +1459,11 @@ impl Links {
         }
         if let Some(off) = self.link_off(&admitted.fingerprint, &admitted.proved, dialed) {
             return Some((CloseReason::Asleep, off));
+        }
+        if admitted.identities.is_empty()
+            && let Some(refusal) = self.judge().revoked_key(&admitted.fingerprint)
+        {
+            return Some((refusal.reason, refusal.detail));
         }
         let keyring = self.trust.keyring();
         let revoked = |id: &Identity| id.revoked_by(&keyring.context_for(&id.device));

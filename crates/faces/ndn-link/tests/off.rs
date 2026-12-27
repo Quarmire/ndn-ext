@@ -79,7 +79,11 @@ impl Home {
     }
 }
 
+/// The certificates a device knows, whoever showed them.
+type Known = Arc<Mutex<Vec<Certificate>>>;
+
 struct Trust {
+    known: Known,
     keyring: Arc<Keyring>,
     chain: Vec<Bytes>,
 }
@@ -94,8 +98,10 @@ impl LinkTrust for Trust {
     fn known_certificate(&self, _: &Name) -> Option<Certificate> {
         None
     }
-    fn known_certificate_of_key(&self, _: &KeyFingerprint) -> Option<Certificate> {
-        None
+    fn known_certificate_of_key(&self, key: &KeyFingerprint) -> Option<Certificate> {
+        let known = self.known.lock();
+        let of_key = |c: &&Certificate| KeyFingerprint::of_ndn_key(&c.public_key) == *key;
+        known.iter().find(of_key).cloned()
     }
 }
 
@@ -169,6 +175,8 @@ impl FaceSink for Gate {
 struct Device {
     name: Name,
     key_name: Name,
+    certificate: Certificate,
+    knows: Known,
     keyring: Arc<Keyring>,
     links: Arc<Links>,
     key: KeyFingerprint,
@@ -213,6 +221,7 @@ async fn device(home: &Home, name: &str, listen: bool, peers: Vec<PeerSpec>) -> 
         .unwrap();
     let keyring = Arc::new(Keyring::new());
     keyring.adopt(Arc::clone(&home.context)).unwrap();
+    let knows = Known::default();
     let transport = LinkTransportConfig::default();
     let key: Arc<dyn LinkKeySource> = Arc::new(key);
     let socket = Arc::new(
@@ -239,6 +248,7 @@ async fn device(home: &Home, name: &str, listen: bool, peers: Vec<PeerSpec>) -> 
             peers,
             key,
             trust: Arc::new(Trust {
+                known: Arc::clone(&knows),
                 keyring: Arc::clone(&keyring),
                 chain: vec![cert.data_wire().unwrap()],
             }),
@@ -263,6 +273,8 @@ async fn device(home: &Home, name: &str, listen: bool, peers: Vec<PeerSpec>) -> 
     Device {
         name,
         key_name,
+        certificate: cert,
+        knows,
         keyring,
         links,
         key: fingerprint,
@@ -1078,17 +1090,60 @@ async fn a_device_revoked_while_a_direct_path_is_admitted_gets_none() {
     .await;
 }
 
+/// The host's entry for the key of `device`, whatever it is.
+fn by_key(device: &Device, endpoint: Option<SocketAddr>) -> PeerSpec {
+    PeerSpec {
+        key: Some(device.key),
+        device: None,
+        ..entry(device, endpoint, LinkMode::Always)
+    }
+}
+
+/// A device its key alone admits, as it shows no certificate that identifies it here: when the one this device knows of
+/// that key is revoked, the link closes, as its next dial is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_admitted_by_its_key_alone_is_closed_when_its_known_certificate_is_revoked() {
+    let home = Home::new();
+    let ann = device(&home, "/member/ann", true, Vec::new()).await;
+    let bob = device(&Home::new(), "/member/bob", false, Vec::new()).await;
+    let eve = device(&Home::new(), "/member/eve", false, Vec::new()).await;
+    for stranger in [&bob, &eve] {
+        ann.links.add_peer(by_key(stranger, None));
+        stranger.links.add_peer(by_key(&ann, Some(ann.addr)));
+        until("linked by key", || linked(&ann, stranger)).await;
+    }
+    ann.knows
+        .lock()
+        .extend([bob.certificate.clone(), eve.certificate.clone()]);
+    let eves = faces(&ann, &eve);
+    ann.keyring.adopt_update(home.revoking(&bob)).unwrap();
+    until("revoked, it closes", || !linked(&ann, &bob)).await;
+    stays_unlinked(&ann, &bob).await;
+    assert_eq!(faces(&ann, &eve), eves, "a key that is not revoked stays");
+}
+
+/// The same of a link on its way up: the table takes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_known_key_revoked_while_its_dial_in_is_admitted_is_not_linked() {
+    let home = Home::new();
+    let ann = device(&home, "/member/ann", true, Vec::new()).await;
+    let bob = device(&Home::new(), "/member/bob", false, Vec::new()).await;
+    ann.knows.lock().push(bob.certificate.clone());
+    ann.links.add_peer(by_key(&bob, None));
+    ann.gate.shut();
+    bob.links.add_peer(by_key(&ann, Some(ann.addr)));
+    off_at_the_gate(&ann, &bob, || {
+        ann.keyring.adopt_update(home.revoking(&bob)).unwrap();
+    })
+    .await;
+}
+
 /// A stranger the host's entry admits by its key, and removes before the link is in the table: no loop of that entry is
 /// left to close it, and the table takes none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_removed_while_its_dial_in_is_admitted_is_not_linked() {
     let ann = device(&Home::new(), "/member/ann", true, Vec::new()).await;
     let bob = device(&Home::new(), "/member/bob", false, Vec::new()).await;
-    let by_key = |device: &Device, endpoint: Option<SocketAddr>| PeerSpec {
-        key: Some(device.key),
-        device: None,
-        ..entry(device, endpoint, LinkMode::Always)
-    };
     let id = ann.links.add_peer(by_key(&bob, None));
     ann.gate.shut();
     bob.links.add_peer(by_key(&ann, Some(ann.addr)));

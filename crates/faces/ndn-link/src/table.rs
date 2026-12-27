@@ -19,13 +19,14 @@ use ndn_packet::Name;
 use ndn_security::{SignedTrustContext, sync_group};
 use ndn_transport::{Face, FaceId};
 
-use crate::admission::{CaHolding, Identity, RENEW};
+use crate::admission::{CaHolding, Identity, RENEW, Refusal};
 use crate::grants::Grant;
 use crate::host::Route;
 use crate::joined::JoinedSet;
 use crate::peer::PeerId;
 use crate::policy::{DIAL_RACE_WINDOW, JOINED_ROUTE_COST};
 use crate::routes::RelayRoutes;
+use crate::serving::Terms;
 use crate::status::{PathKind, PathStatus};
 
 /// Which link stays when a link to a device that is already linked comes
@@ -108,15 +109,14 @@ pub(crate) struct Member {
     pub(crate) handle: LinkHandle,
 }
 
-/// A membership a revocation took from a link that stays up (another
-/// membership still admits it): the routes its face loses, and the link's
-/// handle, to tell the device it is no longer listed in that namespace.
+/// A membership a revocation took from a path another membership still
+/// admits: the path's face with the routes it loses (the forwarder's side
+/// routes over it were installed under channel authority it no longer has),
+/// and a link path's handle, to tell the device it is no longer listed in that
+/// namespace.
 pub(crate) struct Dropped {
     pub(crate) namespace: Name,
-    pub(crate) routes: Vec<(FaceId, Vec<Name>)>,
-    /// Every face of the link's paths: the forwarder's side routes over them
-    /// were installed under channel authority the link no longer has.
-    pub(crate) faces: Vec<FaceId>,
+    pub(crate) routes: (FaceId, Vec<Name>),
     pub(crate) handle: Option<LinkHandle>,
 }
 
@@ -130,25 +130,29 @@ pub(crate) struct DirectUp {
     pub(crate) gone: CancellationToken,
 }
 
-/// A path as the table keeps it.
+/// A path as the table keeps it, with what admitted it: the device chooses
+/// what each hello shows, so what admits one path says nothing of another.
 struct LivePath {
     path: LinkPath,
     generation: u64,
+    /// The peer entry it was admitted as: the entry's end closes it.
+    peer: Option<PeerId>,
+    /// The identities it was admitted by, the deciding one first.
+    identities: Vec<Identity>,
+    /// [`Registration::terms`].
+    terms: Vec<Terms>,
+    /// The CA endpoints it routes toward the peer, by the CA key the peer
+    /// proved: a revocation of their certificates ends those routes.
+    ca: Vec<CaHolding>,
+    /// The grant that admitted it, when no policy did: its end closes the
+    /// path.
+    grant: Option<Grant>,
 }
 
 /// A link to one device, by its key.
 struct LiveLink {
-    peer: Option<PeerId>,
-    /// The identities it was admitted by, the deciding one first.
-    identities: Vec<Identity>,
     /// [`Registration::devices`], of each of its paths.
     devices: Vec<Name>,
-    /// The CA endpoints it routes toward the peer, by the CA key the peer
-    /// proved: a revocation of their certificates makes the link again.
-    ca: Vec<CaHolding>,
-    /// The grant that admitted it, when no policy did: its end closes the
-    /// link.
-    grant: Option<Grant>,
     /// The namespaces this device showed in its hello on the link path
     /// (its link key's and its memberships'): when they change, the link
     /// is made again.
@@ -168,10 +172,14 @@ struct LiveLink {
 }
 
 impl LiveLink {
-    fn close(&self, reason: CloseReason, text: &str) {
-        for p in &self.paths {
-            p.path.handle.close(reason, text);
-        }
+    /// Its path of kind [`PathKind::Link`].
+    fn link(&self) -> Option<&LivePath> {
+        self.paths.iter().find(|p| p.path.kind == PathKind::Link)
+    }
+
+    /// The path the link is shown by: its link path, else its direct one.
+    fn shown_by(&self) -> Option<&LivePath> {
+        self.link().or(self.paths.first())
     }
 }
 
@@ -188,6 +196,8 @@ pub(crate) struct Registration {
     pub(crate) fingerprint: KeyFingerprint,
     pub(crate) peer: Option<PeerId>,
     pub(crate) identities: Vec<Identity>,
+    /// What the link would be under if each of `identities` decided it, in their order.
+    pub(crate) terms: Vec<Terms>,
     /// The devices it proved to be in namespaces held here, whether or not they admitted the link: what the host's word
     /// on a device is looked up by.
     pub(crate) devices: Vec<Name>,
@@ -342,16 +352,17 @@ impl LinkTable {
         let new = LivePath {
             path: link.path,
             generation,
+            peer: link.peer,
+            identities: link.identities,
+            terms: link.terms,
+            ca: link.ca,
+            grant: link.grant,
         };
         let Some(existing) = live.get_mut(&link.fingerprint) else {
             live.insert(
                 link.fingerprint,
                 LiveLink {
-                    peer: link.peer,
                     devices: link.devices,
-                    identities: link.identities,
-                    ca: link.ca,
-                    grant: link.grant,
                     shown: link.shown,
                     told: link.told,
                     enrolling: link.enrolling,
@@ -383,18 +394,10 @@ impl LinkTable {
             p.path.handle.close(CloseReason::Replaced, text);
         }
         existing.paths.retain(|p| p.path.kind != kind);
-        if link.peer.is_some() {
-            existing.peer = link.peer;
-        }
         for device in link.devices {
             if !existing.devices.contains(&device) {
                 existing.devices.push(device);
             }
-        }
-        if !link.identities.is_empty() {
-            existing.identities = link.identities;
-            existing.grant = link.grant;
-            existing.ca = link.ca;
         }
         if kind == PathKind::Link {
             existing.enrolling = link.enrolling;
@@ -412,13 +415,13 @@ impl LinkTable {
         let mut live = self.live.lock();
         let link = live.get_mut(&fingerprint)?;
         let at = link.paths.iter().position(|p| p.generation == generation)?;
-        let path = link.paths.remove(at).path;
+        let path = link.paths.remove(at);
         let ended = Ended {
-            peer: link.peer,
-            identities: link.identities.clone(),
+            peer: path.peer,
+            identities: path.identities,
             devices: link.devices.clone(),
-            kind: path.kind,
-            routes: path.routes,
+            kind: path.path.kind,
+            routes: path.path.routes,
             enrolling: !link.enrolling.is_empty(),
             last: link.paths.is_empty(),
         };
@@ -432,9 +435,8 @@ impl LinkTable {
     pub(crate) fn link_face(&self, peer: PeerId) -> Option<FaceId> {
         let live = self.live.lock();
         live.values()
-            .filter(|l| l.peer == Some(peer))
-            .flat_map(|l| l.paths.iter())
-            .find(|p| p.path.kind == PathKind::Link)
+            .filter_map(LiveLink::link)
+            .find(|p| p.peer == Some(peer))
             .map(|p| p.path.face)
     }
 
@@ -459,7 +461,8 @@ impl LinkTable {
     /// The link path to the device with key `fingerprint`, whichever peer entry or other
     /// device made it.
     pub(crate) fn link_to_key(&self, fingerprint: &KeyFingerprint) -> Option<LinkHandle> {
-        self.path_to(|_, fp| fp == fingerprint, PathKind::Link)
+        let live = self.live.lock();
+        live.get(fingerprint)?.link().map(|p| p.path.handle.clone())
     }
 
     /// Whether the device with key `fingerprint` is linked and has shown a
@@ -468,33 +471,25 @@ impl LinkTable {
         self.live
             .lock()
             .get(fingerprint)
-            .is_some_and(|l| !l.identities.is_empty())
+            .is_some_and(|l| l.paths.iter().any(|p| !p.identities.is_empty()))
     }
 
     /// The sender of the link to the device with key `fingerprint` (its
     /// link path, else its direct path).
     pub(crate) fn sender_to(&self, fingerprint: &KeyFingerprint) -> Option<Arc<Face>> {
         let live = self.live.lock();
-        let link = live.get(fingerprint)?;
-        link.paths
-            .iter()
-            .find(|p| p.path.kind == PathKind::Link)
-            .or_else(|| link.paths.first())
-            .map(|p| Arc::clone(&p.path.sender))
+        let path = live.get(fingerprint)?.shown_by()?;
+        Some(Arc::clone(&path.path.sender))
     }
 
     /// The key of the device linked as `peer`, and the sender of its link
     /// path.
     pub(crate) fn peer_sender(&self, peer: PeerId) -> Option<(KeyFingerprint, Arc<Face>)> {
         let live = self.live.lock();
-        live.iter()
-            .filter(|(_, l)| l.peer == Some(peer))
-            .find_map(|(fp, l)| {
-                l.paths
-                    .iter()
-                    .find(|p| p.path.kind == PathKind::Link)
-                    .map(|p| (*fp, Arc::clone(&p.path.sender)))
-            })
+        live.iter().find_map(|(fp, l)| {
+            let path = l.link().filter(|p| p.peer == Some(peer))?;
+            Some((*fp, Arc::clone(&path.path.sender)))
+        })
     }
 
     /// The devices linked over a full link path with an identity in
@@ -504,8 +499,9 @@ impl LinkTable {
         live.iter()
             .filter(|(_, l)| l.enrolling.is_empty())
             .filter_map(|(fp, l)| {
-                let identity = l.identities.iter().find(|id| &id.namespace == namespace)?;
-                let path = l.paths.iter().find(|p| p.path.kind == PathKind::Link)?;
+                let path = l.link()?;
+                let mut identities = path.identities.iter();
+                let identity = identities.find(|id| &id.namespace == namespace)?;
                 Some(Member {
                     fingerprint: *fp,
                     identity: identity.clone(),
@@ -523,11 +519,10 @@ impl LinkTable {
     pub(crate) fn peer_devices(&self, fingerprint: &KeyFingerprint) -> Vec<Name> {
         let live = self.live.lock();
         live.get(fingerprint)
-            .filter(|l| {
-                l.enrolling.is_empty() && l.paths.iter().any(|p| p.path.kind == PathKind::Link)
-            })
-            .map(|l| {
-                l.identities
+            .filter(|l| l.enrolling.is_empty())
+            .and_then(LiveLink::link)
+            .map(|p| {
+                p.identities
                     .iter()
                     .filter(|id| id.served.is_none())
                     .map(|id| id.device.clone())
@@ -548,16 +543,15 @@ impl LinkTable {
     /// The live link path of kind [`PathKind::Link`] to `peer`, if any (the
     /// one its dial loop keeps).
     pub(crate) fn link_to(&self, peer: PeerId) -> Option<LinkHandle> {
-        self.path_to(|l, _| l.peer == Some(peer), PathKind::Link)
+        self.link_path(peer).map(|(handle, _)| handle)
     }
 
     /// [`link_to`](Self::link_to), with what is cancelled once that path has left the table and the forwarder: closed, it
     /// is found here until then.
     pub(crate) fn link_path(&self, peer: PeerId) -> Option<(LinkHandle, CancellationToken)> {
         let live = self.live.lock();
-        let paths = live.values().filter(|l| l.peer == Some(peer));
-        let mut paths = paths.flat_map(|l| &l.paths);
-        let path = paths.find(|p| p.path.kind == PathKind::Link)?;
+        let mut links = live.values().filter_map(LiveLink::link);
+        let path = links.find(|p| p.peer == Some(peer))?;
         Some((path.path.handle.clone(), path.path.gone.clone()))
     }
 
@@ -570,14 +564,13 @@ impl LinkTable {
         peer: Option<PeerId>,
     ) -> Option<(KeyFingerprint, LinkHandle)> {
         let live = self.live.lock();
-        live.iter()
-            .filter(|(fp, l)| Some(**fp) == fingerprint || (peer.is_some() && l.peer == peer))
-            .find_map(|(fp, l)| {
-                l.paths
-                    .iter()
-                    .find(|p| p.path.kind == PathKind::Direct && !p.path.handle.is_closed())
-                    .map(|p| (*fp, p.path.handle.clone()))
-            })
+        live.iter().find_map(|(fp, l)| {
+            l.paths
+                .iter()
+                .filter(|p| Some(*fp) == fingerprint || (peer.is_some() && p.peer == peer))
+                .find(|p| p.path.kind == PathKind::Direct && !p.path.handle.is_closed())
+                .map(|p| (*fp, p.path.handle.clone()))
+        })
     }
 
     /// The direct paths up now (as [`LinkTable::direct_to`] counts them).
@@ -590,26 +583,13 @@ impl LinkTable {
                     .filter(|p| p.path.kind == PathKind::Direct && !p.path.handle.is_closed())
                     .map(|p| DirectUp {
                         fingerprint: *fp,
-                        peer: l.peer,
-                        device: l.identities.first().map(|id| id.device.clone()),
+                        peer: p.peer,
+                        device: p.identities.first().map(|id| id.device.clone()),
                         handle: p.path.handle.clone(),
                         gone: p.path.gone.clone(),
                     })
             })
             .collect()
-    }
-
-    fn path_to(
-        &self,
-        matches: impl Fn(&LiveLink, &KeyFingerprint) -> bool,
-        kind: PathKind,
-    ) -> Option<LinkHandle> {
-        let live = self.live.lock();
-        live.iter()
-            .filter(|(fp, l)| matches(l, fp))
-            .flat_map(|(_, l)| l.paths.iter())
-            .find(|p| p.path.kind == kind)
-            .map(|p| p.path.handle.clone())
     }
 
     /// The addresses linked devices see this device at, through the socket
@@ -637,10 +617,13 @@ impl LinkTable {
         let live = self.live.lock();
         live.iter()
             .map(|(fp, l)| LinkView {
-                granted: l.grant.clone(),
+                granted: l.paths.iter().find_map(|p| p.grant.clone()),
                 fingerprint: *fp,
-                peer: l.peer,
-                device: l.identities.first().map(|id| id.device.clone()),
+                peer: l.shown_by().and_then(|p| p.peer),
+                device: l
+                    .shown_by()
+                    .and_then(|p| p.identities.first())
+                    .map(|id| id.device.clone()),
                 paths: l
                     .paths
                     .iter()
@@ -662,7 +645,7 @@ impl LinkTable {
             .collect()
     }
 
-    /// Close the link to `fingerprint` when only a grant admitted it and
+    /// Close each path to `fingerprint` that only a grant admitted and
     /// `closes` says so of the identities it was admitted by, saying `text`;
     /// `true` when one was closed.
     pub(crate) fn close_granted(
@@ -673,30 +656,30 @@ impl LinkTable {
         closes: impl Fn(&[Identity]) -> bool,
     ) -> bool {
         let live = self.live.lock();
-        match live.get(fingerprint) {
-            Some(link) if link.grant.is_some() && closes(&link.identities) => {
-                link.close(reason, text);
-                true
+        let mut closed = false;
+        for p in live.get(fingerprint).iter().flat_map(|l| &l.paths) {
+            if p.grant.is_some() && closes(&p.identities) {
+                p.path.handle.close(reason, text);
+                closed = true;
             }
-            _ => false,
         }
+        closed
     }
 
-    /// The handles of the paths of the link to `fingerprint` when only a
-    /// grant admitted it: what narrows to a departure when its last entry
-    /// ends.
+    /// The handles of the paths to `fingerprint` that only a grant admitted:
+    /// what narrows to a departure when its last entry ends.
     pub(crate) fn granted_handles(&self, fingerprint: &KeyFingerprint) -> Vec<LinkHandle> {
         let live = self.live.lock();
-        match live.get(fingerprint) {
-            Some(link) if link.grant.is_some() => {
-                link.paths.iter().map(|p| p.path.handle.clone()).collect()
-            }
-            _ => Vec::new(),
-        }
+        live.get(fingerprint)
+            .iter()
+            .flat_map(|l| &l.paths)
+            .filter(|p| p.grant.is_some())
+            .map(|p| p.path.handle.clone())
+            .collect()
     }
 
-    /// Close every path to each device that is `off`, told its key, the names it proved ([`Registration::devices`]) and
-    /// the peer its link is of. Called after the mode changed; `off` is asked with the table locked, as
+    /// Close each path to a device that is `off`, told its key, the names it proved ([`Registration::devices`]) and
+    /// the peer the path is of. Called after the mode changed; `off` is asked with the table locked, as
     /// [`register`](Self::register) asks it, and must not call back into the table.
     pub(crate) fn close_off(
         &self,
@@ -704,17 +687,46 @@ impl LinkTable {
     ) {
         let live = self.live.lock();
         for (key, link) in live.iter() {
-            if let Some(off) = off(key, &link.devices, link.peer) {
-                link.close(CloseReason::Asleep, &off.text);
+            for p in &link.paths {
+                if let Some(off) = off(key, &link.devices, p.peer) {
+                    p.path.handle.close(CloseReason::Asleep, &off.text);
+                }
             }
         }
     }
 
-    /// Close every path of the links of `peer`, which was removed, saying `text`.
+    /// Close every path admitted as `peer`, which was removed, saying `text`.
     pub(crate) fn close_peer(&self, peer: PeerId, reason: CloseReason, text: &str) {
         let live = self.live.lock();
-        for link in live.values().filter(|l| l.peer == Some(peer)) {
-            link.close(reason, text);
+        let paths = live.values().flat_map(|l| &l.paths);
+        for p in paths.filter(|p| p.peer == Some(peer)) {
+            p.path.handle.close(reason, text);
+        }
+    }
+
+    /// Close each path no identity admitted (its device's key alone did, or
+    /// it is an enrollment, introduction or departure link) whose key
+    /// `revoked` says is revoked: its next dial is refused in the same words.
+    /// Asked, as `ended` of [`register`](Self::register) asks it, with the
+    /// table locked.
+    pub(crate) fn close_revoked_keys(&self, revoked: impl Fn(&KeyFingerprint) -> Option<Refusal>) {
+        let live = self.live.lock();
+        for (key, link) in live.iter() {
+            let mut unidentified = link
+                .paths
+                .iter()
+                .filter(|p| p.identities.is_empty() && !p.path.handle.is_closed())
+                .peekable();
+            if unidentified.peek().is_none() {
+                continue;
+            }
+            let Some(refusal) = revoked(key) else {
+                continue;
+            };
+            for p in unidentified {
+                tracing::warn!(target: "face.quic", face = p.path.face.0, %key, "closing a link: {}", refusal.detail.text);
+                p.path.handle.close(refusal.reason, &refusal.detail.text);
+            }
         }
     }
 
@@ -722,8 +734,8 @@ impl LinkTable {
     /// `text`.
     pub(crate) fn close_all(&self, reason: CloseReason, text: &str) {
         let live = self.live.lock();
-        for link in live.values() {
-            link.close(reason, text);
+        for p in live.values().flat_map(|l| &l.paths) {
+            p.path.handle.close(reason, text);
         }
     }
 
@@ -773,7 +785,7 @@ impl LinkTable {
     /// enrollment link for a namespace one of them is certified in, and mark
     /// its peer to be dialled again, now as an enrolled device.
     pub(crate) fn relink_enrolled(&self, certificates: &[Name]) {
-        self.relink_where(|link| {
+        self.relink_where(|link, _| {
             let (ns, cert) = link.enrolling.iter().find_map(|ns| {
                 certificates
                     .iter()
@@ -792,7 +804,7 @@ impl LinkTable {
     /// device did not dial is dialled again by the other device (the close
     /// is transient).
     pub(crate) fn relink_changed(&self, shown: &[Name]) {
-        self.relink_where(|link| {
+        self.relink_where(|link, _| {
             if !link.enrolling.is_empty() || link.shown == shown {
                 return None;
             }
@@ -813,12 +825,12 @@ impl LinkTable {
     /// again, so the relay routes exactly the groups followed now. A link
     /// whose hello told nothing is left alone.
     pub(crate) fn relink_followed(&self, now: impl Fn(PeerId) -> Option<Vec<Name>>) {
-        self.relink_where(|link| {
+        self.relink_where(|link, path| {
             let told = link.told.as_ref()?;
             if !link.enrolling.is_empty() {
                 return None;
             }
-            let now = link.peer.and_then(&now).unwrap_or_default();
+            let now = path.peer.and_then(&now).unwrap_or_default();
             if *told == now {
                 return None;
             }
@@ -848,9 +860,9 @@ impl LinkTable {
         held: impl Fn(PeerId) -> bool,
         introduced: impl Fn(PeerId) -> bool,
     ) {
-        self.relink_where(|link| {
-            let peer = link.peer?;
-            (link.identities.is_empty()
+        self.relink_where(|link, path| {
+            let peer = path.peer?;
+            (path.identities.is_empty()
                 && (link.enrolling.is_empty() || introduced(peer))
                 && held(peer))
             .then(|| {
@@ -861,17 +873,16 @@ impl LinkTable {
         });
     }
 
-    /// Close the link paths of each link `why` gives a reason for, with
-    /// [`CloseReason::Enrolled`], marking their peers to be dialled again.
-    fn relink_where(&self, why: impl Fn(&LiveLink) -> Option<String>) {
+    /// Close the link path of each link `why` gives a reason for, with
+    /// [`CloseReason::Enrolled`], marking its peer to be dialled again.
+    fn relink_where(&self, why: impl Fn(&LiveLink, &LivePath) -> Option<String>) {
         let mut closing = Vec::new();
         {
             let live = self.live.lock();
             for link in live.values() {
-                let Some(text) = why(link) else { continue };
-                for p in link.paths.iter().filter(|p| p.path.kind == PathKind::Link) {
-                    closing.push((p.path.handle.clone(), p.path.face, link.peer, text.clone()));
-                }
+                let Some(p) = link.link() else { continue };
+                let Some(text) = why(link, p) else { continue };
+                closing.push((p.path.handle.clone(), p.path.face, p.peer, text));
             }
         }
         // Marked before closing, so the dial loop that sees the close dials
@@ -901,28 +912,21 @@ impl LinkTable {
         memorys: impl Fn(PeerId) -> bool,
         text: &str,
     ) {
-        let closing: Vec<(LinkHandle, FaceId)> = {
+        let closing = {
             let live = self.live.lock();
-            let unowned = |l: &&LiveLink| l.peer.is_none_or(&memorys);
-            let Some(link) = live.get(fingerprint).filter(unowned) else {
-                return;
-            };
-            link.paths
-                .iter()
-                .filter(|p| p.path.full && p.path.kind == PathKind::Link)
+            live.get(fingerprint)
+                .and_then(LiveLink::link)
+                .filter(|p| p.path.full && p.peer.is_none_or(&memorys))
                 .map(|p| (p.path.handle.clone(), p.path.face))
-                .collect()
         };
-        if closing.is_empty() {
+        let Some((handle, face)) = closing else {
             return;
-        }
+        };
         // Marked before closing, so the dial loop that sees the close dials
         // again.
         self.relink.lock().insert(peer);
-        for (handle, face) in closing {
-            tracing::info!(target: "face.quic", face = face.0, "{text}");
-            handle.close(CloseReason::Enrolled, text);
-        }
+        tracing::info!(target: "face.quic", face = face.0, "{text}");
+        handle.close(CloseReason::Enrolled, text);
     }
 
     /// Whether `peer` is to be dialled again once.
@@ -930,19 +934,17 @@ impl LinkTable {
         self.relink.lock().remove(&peer)
     }
 
-    /// `ctx`, newly adopted, revokes certificates: take from each link the
+    /// `ctx`, newly adopted, revokes certificates: take from each path the
     /// identities in its namespace whose certificate (or an issuer of it) it
-    /// revokes. A link left with no identity is closed; one that another
-    /// membership still admits stays, losing the routes of that identity
-    /// (returned, for the caller to take from the forwarder).
+    /// revokes ([`drop_identities`](Self::drop_identities)).
     pub(crate) fn close_revoked(&self, ctx: &Arc<SignedTrustContext>) -> Vec<Dropped> {
         self.drop_identities(CloseReason::Revoked, |id| id.revoked_by(ctx), None)
     }
 
-    /// Take from each link the CA endpoints `ended` gives a reason for
+    /// Take from each path the CA endpoints `ended` gives a reason for
     /// ([`CaHolding::lapse`], [`CaHolding::ended_by`]), with the namespace
-    /// route beside each (`routes::ca_holder_routes`): the link stays, its
-    /// paths losing those routes. Returns the routes each face loses, for
+    /// route beside each (`routes::ca_holder_routes`): the path stays,
+    /// losing those routes. Returns the routes each face loses, for
     /// the caller to take from the forwarder.
     pub(crate) fn end_ca_routes(
         &self,
@@ -950,13 +952,11 @@ impl LinkTable {
     ) -> Vec<(FaceId, Vec<Name>)> {
         let mut gone: Vec<(FaceId, Vec<Name>)> = Vec::new();
         let mut live = self.live.lock();
-        for link in live.values_mut() {
+        for p in live.values_mut().flat_map(|l| &mut l.paths) {
             let mut endpoints = Vec::new();
-            link.ca.retain(|holding| match ended(holding) {
+            p.ca.retain(|holding| match ended(holding) {
                 Some(text) => {
-                    for p in &link.paths {
-                        tracing::warn!(target: "face.quic", face = p.path.face.0, "{text}");
-                    }
+                    tracing::warn!(target: "face.quic", face = p.path.face.0, "{text}");
                     endpoints.push(holding.endpoint.clone());
                     false
                 }
@@ -965,30 +965,28 @@ impl LinkTable {
             if endpoints.is_empty() {
                 continue;
             }
-            for p in &mut link.paths {
-                let mut lost = Vec::new();
-                p.path.routes.retain(|r| {
-                    let ends = endpoints
-                        .iter()
-                        .any(|e| crate::routes::is_ca_holder_route(e, r));
-                    if ends {
-                        lost.push(r.prefix.clone());
-                    }
-                    !ends
-                });
-                // A prefix another route of the path still has stays routed.
-                lost.retain(|prefix| !p.path.routes.iter().any(|r| r.prefix == *prefix));
-                if !lost.is_empty() {
-                    gone.push((p.path.face, lost));
+            let mut lost = Vec::new();
+            p.path.routes.retain(|r| {
+                let ends = endpoints
+                    .iter()
+                    .any(|e| crate::routes::is_ca_holder_route(e, r));
+                if ends {
+                    lost.push(r.prefix.clone());
                 }
+                !ends
+            });
+            // A prefix another route of the path still has stays routed.
+            lost.retain(|prefix| !p.path.routes.iter().any(|r| r.prefix == *prefix));
+            if !lost.is_empty() {
+                gone.push((p.path.face, lost));
             }
         }
         gone
     }
 
     /// The certificate of an identity of a live link lapsed (the clock passed
-    /// its NotAfter): as for a revocation, take the identity from its link,
-    /// closing a link left with none ([`CloseReason::Unrecognized`]: the key has
+    /// its NotAfter): as for a revocation, take the identity from its path,
+    /// closing a path left with none ([`CloseReason::Unrecognized`]: the key has
     /// no valid certificate now, as a hello with the lapsed one is refused), and
     /// return what a link that stays loses.
     pub(crate) fn close_lapsed(&self, now: SystemTime) -> Vec<Dropped> {
@@ -1001,9 +999,10 @@ impl LinkTable {
         self.live
             .lock()
             .values()
-            .flat_map(|link| {
-                let ids = link.identities.iter().filter_map(|id| id.lapses.as_ref());
-                ids.chain(link.ca.iter().filter_map(|c| c.lapses.as_ref()))
+            .flat_map(|link| &link.paths)
+            .flat_map(|p| {
+                let ids = p.identities.iter().filter_map(|id| id.lapses.as_ref());
+                ids.chain(p.ca.iter().filter_map(|c| c.lapses.as_ref()))
             })
             .map(|(_, at)| *at)
             .min()
@@ -1015,11 +1014,16 @@ impl LinkTable {
         Arc::clone(&self.lapse_wake)
     }
 
-    /// Take from each link the identities `ended` gives a reason for (every one
-    /// that has: a link may lose several). A link left with no identity is
-    /// closed with `reason` and the words `text; this link is closed[: advice]`;
-    /// one that another membership still admits stays, losing the routes of
-    /// that identity (returned, for the caller to take from the forwarder).
+    /// Take from each path the identities `ended` gives a reason for (every one
+    /// that has: a path may lose several). A path left with no identity is
+    /// closed with `reason` and the words `text; this link is closed[: advice]`.
+    /// One that another membership still admits loses the routes of what ended
+    /// (returned, for the caller to take from the forwarder). It stays when it
+    /// would be under the same terms if it were judged now; when it would not
+    /// (the identity that decided it ended, and the next is a guest's, or not
+    /// the device its peer entry expects), or when a grant admitted it (its
+    /// scope names the person's devices), it is closed with
+    /// [`CloseReason::Enrolled`] and made again.
     fn drop_identities(
         &self,
         reason: CloseReason,
@@ -1028,58 +1032,72 @@ impl LinkTable {
     ) -> Vec<Dropped> {
         let mut dropped = Vec::new();
         let mut live = self.live.lock();
-        for link in live.values_mut() {
-            while let Some((at, text)) = link
-                .identities
-                .iter()
-                .enumerate()
-                .find_map(|(at, id)| ended(id).map(|text| (at, text)))
+        for p in live.values_mut().flat_map(|l| &mut l.paths) {
+            let decided = p.terms.first().copied();
+            let mut lost: Vec<(Identity, String)> = Vec::new();
+            for (id, terms) in std::mem::take(&mut p.identities)
+                .into_iter()
+                .zip(std::mem::take(&mut p.terms))
             {
-                let id = link.identities.remove(at);
-                if link.identities.is_empty() {
-                    let text = closed_text(&text, advice);
-                    for p in &link.paths {
-                        tracing::warn!(target: "face.quic", face = p.path.face.0, peer = %id.device, "{text}");
-                    }
-                    link.close(reason, &text);
-                    break;
-                }
-                let mut prefixes = vec![id.device.clone(), id.namespace.clone()];
-                // The namespace's sync group goes with the last identity in it.
-                if !link.identities.iter().any(|i| i.namespace == id.namespace) {
-                    prefixes.push(sync_group(&id.namespace));
-                }
-                let mut routes = Vec::new();
-                for p in &mut link.paths {
-                    let gone: Vec<Name> = p
-                        .path
-                        .routes
-                        .iter()
-                        .filter(|r| prefixes.contains(&r.prefix))
-                        .map(|r| r.prefix.clone())
-                        .collect();
-                    p.path.routes.retain(|r| !prefixes.contains(&r.prefix));
-                    tracing::warn!(
-                        target: "face.quic",
-                        face = p.path.face.0,
-                        peer = %id.device,
-                        "{text}; the link stays, admitted by {}, without its routes in {}",
-                        link.identities.iter().map(|i| i.device.to_string()).collect::<Vec<_>>().join(", "),
-                        id.namespace
-                    );
-                    if !gone.is_empty() {
-                        routes.push((p.path.face, gone));
+                match ended(&id) {
+                    Some(text) => lost.push((id, text)),
+                    None => {
+                        p.identities.push(id);
+                        p.terms.push(terms);
                     }
                 }
+            }
+            let Some((first, text)) = lost.first() else {
+                continue;
+            };
+            let (face, kind) = (p.path.face, p.path.kind);
+            let devices: Vec<Name> = p.identities.iter().map(|i| i.device.clone()).collect();
+            let left = crate::admission::list(&devices);
+            let closing = if devices.is_empty() {
+                Some((reason, closed_text(text, advice)))
+            } else if p.grant.is_some() || p.terms.first().copied() != decided {
+                let again = format!("it is made again, admitted by {left}");
+                Some((CloseReason::Enrolled, closed_text(text, Some(&again))))
+            } else {
+                None
+            };
+            match closing {
+                Some((reason, text)) if !p.path.handle.is_closed() => {
+                    tracing::warn!(target: "face.quic", face = face.0, peer = %first.device, "{text}");
+                    // Marked before closing, so the dial loop that sees the
+                    // close dials again; a direct path is punched again.
+                    if reason == CloseReason::Enrolled && kind == PathKind::Link {
+                        self.relink.lock().extend(p.peer);
+                    }
+                    p.path.handle.close(reason, &text);
+                }
+                Some(_) => {}
+                None => tracing::warn!(
+                    target: "face.quic",
+                    face = face.0,
+                    peer = %first.device,
+                    "{text}; the link stays, admitted by {left}, without the routes of what ended"
+                ),
+            }
+            for (id, _) in lost {
+                // A link has one identity of a namespace: its sync group goes too.
+                let prefixes = [
+                    sync_group(&id.namespace),
+                    id.device.clone(),
+                    id.namespace.clone(),
+                ];
+                let mut gone = Vec::new();
+                p.path.routes.retain(|r| {
+                    let ends = prefixes.contains(&r.prefix);
+                    if ends {
+                        gone.push(r.prefix.clone());
+                    }
+                    !ends
+                });
                 dropped.push(Dropped {
                     namespace: id.namespace,
-                    routes,
-                    faces: link.paths.iter().map(|p| p.path.face).collect(),
-                    handle: link
-                        .paths
-                        .iter()
-                        .find(|p| p.path.kind == PathKind::Link)
-                        .map(|p| p.path.handle.clone()),
+                    routes: (face, gone),
+                    handle: (kind == PathKind::Link).then(|| p.path.handle.clone()),
                 });
             }
         }
@@ -1098,10 +1116,10 @@ impl LinkTable {
         let mut out = Vec::new();
         let mut live = self.live.lock();
         for link in live.values_mut() {
-            let Some(now) = link.peer.and_then(&routed) else {
-                continue;
-            };
             for p in &mut link.paths {
+                let Some(now) = p.peer.and_then(&routed) else {
+                    continue;
+                };
                 let path = &mut p.path;
                 let Some(relay) = path.relay.as_mut() else {
                     continue;
@@ -1155,8 +1173,8 @@ impl LinkTable {
             *joined = set;
         }
         for (fingerprint, link) in live.iter_mut() {
-            let wanted = joined.wanted(fingerprint, &link.identities);
             for p in &mut link.paths {
+                let wanted = joined.wanted(fingerprint, &p.identities);
                 let path = &mut p.path;
                 let routed = path.full && path.kind == PathKind::Link && !path.handle.is_closed();
                 let now: Vec<Name> = if routed {
@@ -1242,7 +1260,252 @@ pub(crate) fn closed_text(why: &str, advice: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use ndn_cert::roles::Role;
+    use ndn_face_quic::{
+        Admission, Link, LinkEndpoint, LinkHello, LinkKey, LinkKeySource, LinkTransportConfig,
+    };
+    use ndn_security::Ed25519Signer;
+    use ndn_transport::FaceKind;
+
     use super::*;
+
+    const T: Duration = Duration::from_secs(10);
+    /// The device every path of these tests goes to, by its key.
+    const PHONE: KeyFingerprint = KeyFingerprint([7; 32]);
+
+    fn n(s: &str) -> Name {
+        s.parse().unwrap()
+    }
+
+    /// The phone, a member of `namespace`.
+    fn phone_of(namespace: &str) -> Identity {
+        Identity {
+            namespace: n(namespace),
+            version: 1,
+            device: n(&format!("{namespace}/member/phone")),
+            role: Role::Member,
+            certificates: vec![n(&format!("{namespace}/member/phone/KEY/k/CA/v=1"))],
+            served: None,
+            lapses: None,
+        }
+    }
+
+    /// Two ends over loopback, and what keeps them open.
+    struct Wire {
+        listener: LinkEndpoint,
+        dialler: LinkEndpoint,
+        others: Vec<Link>,
+        faces: u64,
+    }
+
+    impl Wire {
+        fn new() -> Self {
+            let end = |seed: u8, listen| {
+                let name = n(&format!("/w/member/d{seed}/KEY/k"));
+                let signer = Arc::new(Ed25519Signer::from_seed(&[seed; 32], name));
+                let key: Arc<dyn LinkKeySource> = Arc::new(LinkKey::from_signer(signer).unwrap());
+                let at = "127.0.0.1:0".parse().unwrap();
+                LinkEndpoint::bind(at, key, &LinkTransportConfig::default(), listen).unwrap()
+            };
+            Self {
+                listener: end(1, true),
+                dialler: end(2, false),
+                others: Vec::new(),
+                faces: 0,
+            }
+        }
+
+        /// A path of `kind` to the phone, admitted by `identities`.
+        async fn path(&mut self, kind: PathKind, identities: Vec<Identity>) -> Registration {
+            self.faces += 1;
+            let face = FaceId(self.faces);
+            let end = async |hs: Result<ndn_face_quic::Handshaken, ndn_face_quic::LinkError>| {
+                let mut hs = hs.unwrap();
+                hs.exchange_hello(&LinkHello::default(), T).await.unwrap();
+                hs.admit(face, T, Admission::default()).await.unwrap()
+            };
+            let at = self.listener.local_addr().unwrap();
+            let (ours, theirs) = tokio::join!(
+                async { end(self.dialler.connect(at, None).await).await },
+                async {
+                    let incoming = self.listener.accept().await.unwrap();
+                    end(incoming.handshake().await).await
+                }
+            );
+            self.others.push(theirs);
+            let service = ndn_transport::default_link_service_for_kind(FaceKind::Quic);
+            let routes = identities.iter().map(|id| Route {
+                prefix: id.device.clone(),
+                cost: 1,
+            });
+            Registration {
+                fingerprint: PHONE,
+                peer: None,
+                devices: identities.iter().map(|id| id.device.clone()).collect(),
+                shown: Vec::new(),
+                told: None,
+                enrolling: Vec::new(),
+                path: LinkPath {
+                    face,
+                    handle: ours.handle,
+                    direction: Direction::Dialed,
+                    kind,
+                    gone: CancellationToken::new(),
+                    since: Instant::now(),
+                    sender: Arc::new(Face::from_parts(Arc::new(ours.face), service)),
+                    routes: routes.collect(),
+                    relay: None,
+                    full: kind == PathKind::Link,
+                    joined: Vec::new(),
+                },
+                terms: vec![Terms::default(); identities.len()],
+                identities,
+                grant: None,
+                ca: Vec::new(),
+            }
+        }
+    }
+
+    /// Register `path`; whether it is up, asked later.
+    fn put(table: &LinkTable, path: Registration) -> impl Fn() -> bool + use<> {
+        let handle = path.path.handle.clone();
+        let registered = table.register(path, None, || None, || ());
+        assert!(registered.is_ok(), "registered");
+        move || !handle.is_closed()
+    }
+
+    fn revoking(namespace: &str) -> Arc<SignedTrustContext> {
+        Arc::new(
+            SignedTrustContext::hierarchical(n(namespace))
+                .with_version(2)
+                .with_revocation(n(&format!("{namespace}/member/phone/KEY/k"))),
+        )
+    }
+
+    fn revoke(table: &LinkTable, namespace: &str) -> Vec<Dropped> {
+        table.close_revoked(&revoking(namespace))
+    }
+
+    /// The phone's direct path showed that it is of `/a`, and its link shows `/c` alone; whichever comes first, what
+    /// `end` ends of `/a` closes the direct path, and no more. `edit` says what else admitted the direct path.
+    async fn ends_the_direct_path(edit: impl Fn(&mut Registration), end: impl Fn(&LinkTable)) {
+        let mut wire = Wire::new();
+        for direct_first in [true, false] {
+            let table = LinkTable::default();
+            let mut a = wire.path(PathKind::Direct, vec![phone_of("/a")]).await;
+            edit(&mut a);
+            let mut c = wire.path(PathKind::Link, vec![phone_of("/c")]).await;
+            c.peer = Some(PeerId(2));
+            let (direct, link) = if direct_first {
+                let direct = put(&table, a);
+                (direct, put(&table, c))
+            } else {
+                let link = put(&table, c);
+                (put(&table, a), link)
+            };
+            end(&table);
+            assert!(!direct(), "it stays up (direct path first: {direct_first})");
+            assert!(
+                link(),
+                "/c admits the link (direct path first: {direct_first})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_revocation_ends_the_path_it_is_of_whatever_admits_the_other() {
+        ends_the_direct_path(|_| (), |table| drop(revoke(table, "/a"))).await;
+    }
+
+    #[tokio::test]
+    async fn a_lapse_ends_the_path_it_is_of_whatever_admits_the_other() {
+        let lapsed = |a: &mut Registration| {
+            let past = SystemTime::now() - Duration::from_secs(1);
+            a.identities[0].lapses = Some((n("/a/member/phone/KEY/k/CA/v=1"), past));
+        };
+        ends_the_direct_path(lapsed, |table| {
+            assert!(table.next_lapse().is_some(), "the lapse is waited for");
+            table.close_lapsed(SystemTime::now());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_grants_end_ends_the_path_it_admitted_whatever_admits_the_other() {
+        let granted = |a: &mut Registration| {
+            a.grant = Some(Grant {
+                key: PHONE,
+                namespaces: vec![n("/a")],
+                folder: n("/b/32=data/f"),
+                role: crate::grants::GrantRole::Reader,
+                until: None,
+            });
+        };
+        ends_the_direct_path(granted, |table| {
+            assert_eq!(table.granted_handles(&PHONE).len(), 1);
+            table.close_granted(&PHONE, CloseReason::NotServed, "it ended", |_| true);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_removed_peer_ends_the_path_it_admitted_whatever_admits_the_other() {
+        ends_the_direct_path(
+            |a| a.peer = Some(PeerId(1)),
+            |table| table.close_peer(PeerId(1), CloseReason::Released, "removed"),
+        )
+        .await;
+    }
+
+    /// A CA certificate's end takes the CA's routes from the path that showed it.
+    #[tokio::test]
+    async fn a_ca_certificates_end_takes_its_routes_after_another_path_came_up_without_it() {
+        let mut wire = Wire::new();
+        let table = LinkTable::default();
+        let mut a = wire.path(PathKind::Direct, vec![phone_of("/a")]).await;
+        a.path.routes.push(Route {
+            prefix: n("/a/CA"),
+            cost: 1,
+        });
+        a.ca = vec![CaHolding {
+            endpoint: n("/a/CA"),
+            certificates: vec![n("/a/CA/KEY/ca/NA/v=1")],
+            lapses: None,
+        }];
+        let face = a.path.face;
+        let _direct = put(&table, a);
+        let _link = put(
+            &table,
+            wire.path(PathKind::Link, vec![phone_of("/c")]).await,
+        );
+        let gone = table.end_ca_routes(|_| Some("it is revoked".into()));
+        assert_eq!(gone, [(face, vec![n("/a/CA")])]);
+    }
+
+    /// A closed link not yet out of the table is no other half of a simultaneous dial: the new one is taken.
+    #[tokio::test]
+    async fn a_closed_link_gives_way_to_a_new_one() {
+        let mut wire = Wire::new();
+        let table = LinkTable::default();
+        let mine = Some(KeyFingerprint([1; 32]));
+        let first = wire.path(PathKind::Link, vec![phone_of("/a")]).await;
+        let handle = first.path.handle.clone();
+        assert!(table.register(first, mine, || None, || ()).is_ok());
+        let accepted = |mut path: Registration| {
+            path.path.direction = Direction::Accepted;
+            path
+        };
+        let second = accepted(wire.path(PathKind::Link, vec![phone_of("/a")]).await);
+        assert!(
+            table.register(second, mine, || None, || ()).is_err(),
+            "ours stays"
+        );
+        handle.close(CloseReason::Released, "gone");
+        let third = accepted(wire.path(PathKind::Link, vec![phone_of("/a")]).await);
+        assert!(table.register(third, mine, || None, || ()).is_ok());
+    }
 
     #[tokio::test]
     async fn a_second_dial_of_one_device_waits_for_the_first_and_another_device_does_not() {

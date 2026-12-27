@@ -578,7 +578,7 @@ impl Judge<'_> {
         let mut identities: Vec<Identity> = Vec::new();
         let mut held_back: Option<Refusal> = None;
         let mut why = Unidentified::NoCertificate;
-        if let Some(refusal) = self.revoked_key(key) {
+        if let Some(refusal) = self.revoked_key(&key.fingerprint()) {
             held_back = Some(refusal);
         } else if let Some((leaf_wire, issuers)) = hello.certificates.split_first() {
             let (leaf_data, leaf) = decode_with_data(leaf_wire).map_err(|e| {
@@ -1106,8 +1106,8 @@ impl Judge<'_> {
     /// revoked device that sends no certificate gets no enrollment link
     /// either. A key this device knows no certificate of cannot be told
     /// from a new one; the CA refuses what it revoked.
-    fn revoked_key(&self, key: &PeerKey) -> Option<Refusal> {
-        let cert = self.trust.known_certificate_of_key(&key.fingerprint())?;
+    pub(crate) fn revoked_key(&self, key: &KeyFingerprint) -> Option<Refusal> {
+        let cert = self.trust.known_certificate_of_key(key)?;
         let ctx = self.keyring().context_for(&cert.name);
         if ctx.namespace().is_empty() || !ctx.is_revoked(&cert.name) {
             return None;

@@ -29,9 +29,9 @@
 //! task that sleeps until the earliest `until`, at most a minute at a time
 //! so that a suspend or a clock step is seen within a minute; a grant that
 //! ended closes the links it alone admitted and is named in the refusal of
-//! the next dial of its key. A link is checked against the table again once
-//! it is registered, so a grant that ended while its handshake was in flight
-//! closes it too.
+//! the next dial of its key. The table is asked again as the link is
+//! registered, under the lock those links are closed under, so a link whose
+//! grant ended while its handshake was in flight is not registered.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;

@@ -43,7 +43,7 @@ use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::Name;
 use parking_lot::Mutex;
 
-use crate::admission::{Identity, Judge, Refusal, list};
+use crate::admission::{Admitted, Identity, Judge, Refusal, list};
 use crate::policy::{
     GRANT_ANSWERED, GRANT_BYTES, GRANT_FRAMES, GRANT_INTERESTS, GRANTS_BYTES, GRANTS_FRAMES,
 };
@@ -220,6 +220,19 @@ pub(crate) struct Limits {
     pub(crate) channel: Option<FairShare>,
 }
 
+/// What a link is under when an identity decides it: when the identity that
+/// decided it ends and another still admits it, the link stays only if these
+/// are the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Terms {
+    /// The rates it takes, and whose links it shares them with; `None`: none.
+    limits: Option<(Serving, KeyFingerprint)>,
+    /// It carries channel frames under no limits (a guest's carries none).
+    channel: bool,
+    /// It is the device the link's peer entry expects.
+    expected: bool,
+}
+
 /// One served link's place among the quotas; dropping it gives it back.
 pub(crate) struct QuotaSlot {
     live: Arc<Mutex<Live>>,
@@ -368,6 +381,29 @@ impl QuotaState {
 }
 
 impl Judge<'_> {
+    /// The [`Terms`] each identity of `admitted` would put the link under, in
+    /// their order. Asked while the link's quota slots are still with it.
+    pub(crate) fn terms(&self, admitted: &Admitted) -> Vec<Terms> {
+        let expects = admitted
+            .peer
+            .and_then(|id| self.peers.get(id))
+            .and_then(|p| p.device.clone());
+        let slots = || admitted.quota.iter().chain(&admitted.quotas);
+        let ids = admitted.identities.iter();
+        ids.map(|id| {
+            // An identity has a slot of its own, and a link one identity of a namespace.
+            let limits = slots()
+                .find(|slot| slot.namespace == id.namespace)
+                .and_then(|slot| Some((slot.limits.as_ref()?.serving, slot.root)));
+            Terms {
+                limits,
+                channel: limits.is_none() && id.role != Role::Guest,
+                expected: expects.as_ref() == Some(&id.device),
+            }
+        })
+        .collect()
+    }
+
     /// The held namespaces this device holds a certificate in.
     pub(crate) fn own_namespaces(&self) -> Vec<Name> {
         self.trust
