@@ -88,13 +88,26 @@ fn a_locked_collection_is_locked_not_unreachable() {
     let _no_prompts =
         security_framework::os::macos::keychain::SecKeychain::disable_user_interaction().unwrap();
     lock_the_default_keychain();
-    let locked = |r: Result<(), KeeperError>| match r {
-        Err(KeeperError::Locked { .. }) => {}
-        other => panic!("expected Locked, got {other:?}"),
+    // A call that waits for an unlock is the failure this test is for: say
+    // which one, instead of waiting with it.
+    let locked = |what: &str, call: Box<dyn FnOnce() -> Result<(), KeeperError> + Send>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(call()));
+        match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(Err(KeeperError::Locked { .. })) => {}
+            Ok(other) => panic!("{what}: expected Locked, got {other:?}"),
+            Err(_) => panic!("{what}: still waiting after 30 s"),
+        }
     };
-    locked(keychain.probe());
-    locked(keychain.get(&at).map(drop));
-    locked(keychain.put(&entry("while locked"), &Zeroizing::new([2u8; 32])));
+    locked("probe", Box::new(|| OsKeychain::new().probe()));
+    locked(
+        "get",
+        Box::new(move || OsKeychain::new().get(&at).map(drop)),
+    );
+    locked(
+        "put",
+        Box::new(|| OsKeychain::new().put(&entry("while locked"), &Zeroizing::new([2u8; 32]))),
+    );
 }
 
 #[cfg(target_os = "linux")]
