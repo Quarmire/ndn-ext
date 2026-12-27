@@ -209,11 +209,8 @@ impl Links {
     /// The host changed which links it wants: a device it turned off keeps none, whoever made it, and the link memory
     /// looks again at whom it dials.
     pub(crate) fn wanted_changed(&self) {
-        for (key, devices, peer) in self.table.linked_devices() {
-            if let Some(off) = self.link_off(&key, &devices, peer) {
-                self.table.close(&key, CloseReason::Asleep, &off.text);
-            }
-        }
+        self.table
+            .close_off(|key, devices, peer| self.link_off(key, devices, peer));
         self.turn_away_sleepers();
         if let Some(memory) = self.memory.get() {
             memory.wake_all();

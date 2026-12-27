@@ -1211,15 +1211,18 @@ impl Links {
                 joined: Vec::new(),
             },
         };
-        let registered = self.table.register(registration, self.my_fingerprint());
+        // The device may have been turned off since it was admitted: the table takes no link of it then.
+        let registered = self
+            .table
+            .register(registration, self.my_fingerprint(), || {
+                self.link_off(&peer_fp, &admitted.proved, dialed)
+            });
         // The link is in the table: the next connection to this device may go on.
         drop(dial_turn);
-        let Some(generation) = registered else {
-            return Err(NotLinked::refused_here(
-                CloseReason::Replaced,
-                LinkDetail::new(code::LINK_EXISTS, ALREADY_LINKED),
-            ));
-        };
+        let generation = registered.map_err(|(reason, why)| {
+            tracing::info!(target: "face.quic", key = %peer_fp, "closed a link that was coming up: {}", why.text);
+            NotLinked::refused_here(reason, why)
+        })?;
         self.faces.add_face(face, self.cancel.child_token());
         self.faces.add_routes(face_id, &routes);
         // The joiner's routes, after the face is in the forwarder: the routes
@@ -1232,12 +1235,6 @@ impl Links {
         // then did not include this one.
         if !self.is_online() {
             handle.close(CloseReason::Shutdown, crate::online::WENT_OFFLINE);
-        }
-        // Turned off since it was admitted: the links closed then did not include this one, or this read finds the mode
-        // (the mode changes before the closing looks for links, and the link was registered before this).
-        if let Some(off) = self.link_off(&peer_fp, &admitted.proved, dialed) {
-            tracing::info!(target: "face.quic", key = %peer_fp, "closing a link just made: {}", off.text);
-            handle.close(CloseReason::Asleep, &off.text);
         }
         // The grant that admitted this link was read in `decide`, before the
         // handshake's verdicts (up to MESSAGE_DEADLINE) and before the link
@@ -2003,6 +2000,16 @@ pub(crate) async fn dial_loop(links: Weak<Links>, id: PeerId, ctl: Arc<PeerCtl>)
                 continue;
             }
             Err(e) => {
+                // An entry dialled once is over when that dial fails, but not when what refused it is that the device
+                // was turned off meanwhile.
+                let turned_off = matches!(
+                    e.error,
+                    LinkError::RefusedHere {
+                        reason: CloseReason::Asleep,
+                        ..
+                    }
+                );
+                let over = one_shot && !(turned_off && this.is_hosts(id));
                 let refused = !e.error.is_transient();
                 let wait = backoff.after_failure(refused);
                 tracing::warn!(
@@ -2017,7 +2024,7 @@ pub(crate) async fn dial_loop(links: Weak<Links>, id: PeerId, ctl: Arc<PeerCtl>)
                     id,
                     peer.key,
                     &e.detail,
-                    if one_shot {
+                    if over {
                         Next::Gone
                     } else {
                         Next::Redialling { within: wait }
@@ -2046,7 +2053,7 @@ pub(crate) async fn dial_loop(links: Weak<Links>, id: PeerId, ctl: Arc<PeerCtl>)
                         .drop_all(&WaitFor::Peer(id), ndn_packet::nack::NackReason::NoRoute)
                         .await;
                 }
-                if one_shot {
+                if over {
                     return;
                 }
                 wait

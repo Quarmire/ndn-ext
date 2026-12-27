@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
@@ -89,6 +89,8 @@ impl LinkTrust for Trust {
 /// the link table.
 struct Gate {
     faces: EngineFaces,
+    /// The faces given to the forwarder: a link gets its own once it is in the table, however soon it closes.
+    given: AtomicUsize,
     shut: AtomicBool,
     held: AtomicBool,
     open: AtomicBool,
@@ -104,6 +106,9 @@ impl Gate {
     fn open(&self) {
         self.open.store(true, Ordering::SeqCst);
     }
+    fn given(&self) -> usize {
+        self.given.load(Ordering::SeqCst)
+    }
 }
 
 impl FaceSink for Gate {
@@ -117,6 +122,7 @@ impl FaceSink for Gate {
         self.faces.alloc_face_id()
     }
     fn add_face(&self, face: Face, cancel: CancellationToken) {
+        self.given.fetch_add(1, Ordering::SeqCst);
         self.faces.add_face(face, cancel);
     }
     fn remove_face(&self, face: FaceId) {
@@ -196,6 +202,7 @@ async fn device(home: &Home, name: &str, listen: bool, peers: Vec<PeerSpec>) -> 
     let cancel = CancellationToken::new();
     let gate = Arc::new(Gate {
         faces: EngineFaces(engine),
+        given: AtomicUsize::new(0),
         shut: AtomicBool::new(false),
         held: AtomicBool::new(false),
         open: AtomicBool::new(false),
@@ -366,6 +373,19 @@ async fn stays_unlinked(on: &Device, whom: &Device) {
     }
 }
 
+/// `on` turns `whom` off with `off` while a link between them is held at `on`'s gate, admitted and not yet in the table:
+/// let through, it is never in the table, not even to be closed at once.
+async fn off_at_the_gate(on: &Device, whom: &Device, off: impl FnOnce()) {
+    until("a link is admitted", || on.gate.holds()).await;
+    let given = on.gate.given();
+    off();
+    assert!(!linked(on, whom));
+    on.gate.open();
+    stays_unlinked(on, whom).await;
+    assert_eq!(on.gate.given(), given, "linked while off");
+    until("the other device sees no link either", || !linked(whom, on)).await;
+}
+
 /// A slow way to a device: what one dialler sends there waits here until it is let through.
 struct Slow {
     addr: SocketAddr,
@@ -519,21 +539,40 @@ async fn a_memory_dial_in_its_handshake_when_the_device_is_turned_off_makes_no_l
 }
 
 /// Turned off once the memory's dial is admitted, before its link is in the table: the closing found no link yet, and
-/// the link finds the mode.
+/// the table takes none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_memory_dial_admitted_when_the_device_is_turned_off_is_closed() {
+async fn a_memory_dial_admitted_when_the_device_is_turned_off_makes_no_link() {
     let (ann, bob) = two().await;
     let id = bob.links.add_peer(entry(&ann, None, LinkMode::Always));
     bob.gate.shut();
     remembers(&bob, &ann, ann.addr);
-    until("the dial is admitted", || bob.gate.holds()).await;
-    bob.links.set_mode(id, LinkMode::Off);
-    bob.gate.open();
-    until("ann sees no link either", || {
-        !linked(&bob, &ann) && !linked(&ann, &bob)
-    })
-    .await;
-    stays_unlinked(&bob, &ann).await;
+    off_at_the_gate(&bob, &ann, || bob.links.set_mode(id, LinkMode::Off)).await;
+}
+
+/// The same of the dial of the host's own entry, dialled once: it is not over by that, and links when it is turned on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entrys_dial_admitted_when_it_is_turned_off_makes_no_link() {
+    let (ann, bob) = two().await;
+    bob.gate.shut();
+    let id = bob.links.add_peer(PeerSpec {
+        persistent: false,
+        ..entry(&ann, Some(ann.addr), LinkMode::Always)
+    });
+    off_at_the_gate(&bob, &ann, || bob.links.set_mode(id, LinkMode::Off)).await;
+    bob.links.set_mode(id, LinkMode::Always);
+    until("on, it links", || is_the_hosts(&bob, id)).await;
+}
+
+/// The same of an off link the host asked for and no longer asks for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dial_admitted_when_it_is_no_longer_asked_for_makes_no_link() {
+    let (ann, bob) = two().await;
+    bob.gate.shut();
+    let id = bob
+        .links
+        .add_peer(entry(&ann, Some(ann.addr), LinkMode::Off));
+    bob.links.connect(id);
+    off_at_the_gate(&bob, &ann, || bob.links.disconnect(id)).await;
 }
 
 /// An on-demand device is not dialled from memory while nothing needs it; its link is the host's entry's, which closes
@@ -753,6 +792,23 @@ async fn an_entry_dialled_once_links_again_when_it_is_turned_on() {
     until("on, it links", || is_the_hosts(&bob, id)).await;
 }
 
+/// Nor is it over because it was turned off during its handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_dialled_once_and_turned_off_in_its_handshake_links_when_it_is_turned_on() {
+    let (ann, bob) = two().await;
+    let slow = Slow::to(ann.addr).await;
+    let id = bob.links.add_peer(PeerSpec {
+        persistent: false,
+        ..entry(&ann, Some(slow.addr), LinkMode::Always)
+    });
+    slow.dialled().await;
+    bob.links.set_mode(id, LinkMode::Off);
+    slow.let_through();
+    stays_unlinked(&bob, &ann).await;
+    bob.links.set_mode(id, LinkMode::Always);
+    until("on, it links", || is_the_hosts(&bob, id)).await;
+}
+
 /// The review's M2: a relay holds nothing for a device it turned off, nor wakes it: asleep already, or linked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_turned_off_is_not_held_for() {
@@ -804,6 +860,41 @@ async fn a_device_that_is_off_is_refused_when_it_dials_in() {
     ann.links.set_mode(id, LinkMode::Always);
     bob.links.network_changed(None);
     until("on, he links", || linked(&ann, &bob)).await;
+}
+
+/// Turned off once its dial in is admitted, before its link is in the table, a device is not linked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dial_in_admitted_when_the_device_is_turned_off_makes_no_link() {
+    let (ann, bob) = two().await;
+    let id = ann.links.add_peer(entry(&bob, None, LinkMode::Always));
+    ann.gate.shut();
+    bob.links
+        .add_peer(entry(&ann, Some(ann.addr), LinkMode::Always));
+    off_at_the_gate(&ann, &bob, || ann.links.set_mode(id, LinkMode::Off)).await;
+}
+
+/// The same of a direct path a punch made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_direct_path_admitted_when_the_device_is_turned_off_is_not_made() {
+    let home = Home::new();
+    let relay = device(&home, "/node/relay", true, Vec::new()).await;
+    let to_relay = || {
+        vec![PeerSpec {
+            relay_use: Some(RelayUse {
+                source: RelaySource::User,
+                preference: 0,
+            }),
+            ..entry(&relay, Some(relay.addr), LinkMode::Always)
+        }]
+    };
+    let bob = device(&home, "/member/bob", false, to_relay()).await;
+    until("bob links to the relay", || linked(&bob, &relay)).await;
+    bob.gate.shut();
+    let ann = device(&home, "/member/ann", false, to_relay()).await;
+    off_at_the_gate(&bob, &ann, || {
+        bob.links.add_peer(entry(&ann, None, LinkMode::Off));
+    })
+    .await;
 }
 
 /// A direct path is a link too: it closes when the device is turned off, and none is punched while it is.

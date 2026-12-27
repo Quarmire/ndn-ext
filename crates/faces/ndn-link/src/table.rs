@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use ndn_face_quic::{CloseReason, Direction, KeyFingerprint, LinkHandle, SideStats};
+use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::Name;
 use ndn_security::{SignedTrustContext, sync_group};
 use ndn_transport::{Face, FaceId};
@@ -283,17 +284,33 @@ impl DialTurns {
 }
 
 impl LinkTable {
-    /// Record an admitted path and return its generation; `None` when the
-    /// path of its kind already in place stays and this one was closed
-    /// instead. A path of another kind joins the link: a direct path is a
+    /// Record an admitted path and return its generation; when none is to be,
+    /// the path was closed and the reason and words are returned: `off` says
+    /// the host turned the device off, or the path of its kind already in
+    /// place stays. A path of another kind joins the link: a direct path is a
     /// second path of the link to that device, not a link of its own.
-    pub(crate) fn register(&self, link: Registration, mine: Option<KeyFingerprint>) -> Option<u64> {
-        let generation = self.register_path(link, mine);
+    ///
+    /// `off` is asked with the table locked, as [`close_off`](Self::close_off)
+    /// asks it after a change of mode: whichever comes second sees what the
+    /// first did, so no path to a device that is off is recorded once that
+    /// change returned. It must not call back into the table.
+    pub(crate) fn register(
+        &self,
+        link: Registration,
+        mine: Option<KeyFingerprint>,
+        off: impl FnOnce() -> Option<LinkDetail>,
+    ) -> Result<u64, (CloseReason, LinkDetail)> {
+        let generation = self.register_path(link, mine, off);
         self.lapse_wake.notify_one();
         generation
     }
 
-    fn register_path(&self, link: Registration, mine: Option<KeyFingerprint>) -> Option<u64> {
+    fn register_path(
+        &self,
+        link: Registration,
+        mine: Option<KeyFingerprint>,
+        off: impl FnOnce() -> Option<LinkDetail>,
+    ) -> Result<u64, (CloseReason, LinkDetail)> {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let kind = link.path.kind;
         let text = match kind {
@@ -301,6 +318,10 @@ impl LinkTable {
             _ => ALREADY_LINKED,
         };
         let mut live = self.live.lock();
+        if let Some(off) = off() {
+            link.path.handle.close(CloseReason::Asleep, &off.text);
+            return Err((CloseReason::Asleep, off));
+        }
         let new = LivePath {
             path: link.path,
             generation,
@@ -320,7 +341,7 @@ impl LinkTable {
                     paths: vec![new],
                 },
             );
-            return Some(generation);
+            return Ok(generation);
         };
         // Only a link registered within `DIAL_RACE_WINDOW` can be the other
         // half of a simultaneous dial; an older one that the same device
@@ -334,7 +355,10 @@ impl LinkTable {
             .any(|p| keeps_existing(p.path.direction, new.path.direction, mine, link.fingerprint))
         {
             new.path.handle.close(CloseReason::Replaced, text);
-            return None;
+            return Err((
+                CloseReason::Replaced,
+                LinkDetail::new(code::LINK_EXISTS, ALREADY_LINKED),
+            ));
         }
         for p in existing.paths.iter().filter(|p| p.path.kind == kind) {
             p.path.handle.close(CloseReason::Replaced, text);
@@ -359,7 +383,7 @@ impl LinkTable {
             existing.told = link.told;
         }
         existing.paths.push(new);
-        Some(generation)
+        Ok(generation)
     }
 
     /// The path of `generation` to `fingerprint` ended; the link ends with
@@ -651,19 +675,18 @@ impl LinkTable {
         }
     }
 
-    /// Every device linked: its key, the names it proved ([`Registration::devices`]), and the peer its link is of.
-    pub(crate) fn linked_devices(&self) -> Vec<(KeyFingerprint, Vec<Name>, Option<PeerId>)> {
+    /// Close every path to each device that is `off`, told its key, the names it proved ([`Registration::devices`]) and
+    /// the peer its link is of. Called after the mode changed; `off` is asked with the table locked, as
+    /// [`register`](Self::register) asks it, and must not call back into the table.
+    pub(crate) fn close_off(
+        &self,
+        off: impl Fn(&KeyFingerprint, &[Name], Option<PeerId>) -> Option<LinkDetail>,
+    ) {
         let live = self.live.lock();
-        let links = live.iter();
-        links
-            .map(|(fp, l)| (*fp, l.devices.clone(), l.peer))
-            .collect()
-    }
-
-    /// Close every path to the device with key `fingerprint`, saying `text`.
-    pub(crate) fn close(&self, fingerprint: &KeyFingerprint, reason: CloseReason, text: &str) {
-        if let Some(link) = self.live.lock().get(fingerprint) {
-            link.close(reason, text);
+        for (key, link) in live.iter() {
+            if let Some(off) = off(key, &link.devices, link.peer) {
+                link.close(CloseReason::Asleep, &off.text);
+            }
         }
     }
 
