@@ -66,21 +66,31 @@ struct Person {
 
 impl Person {
     async fn new(ns: &str) -> Person {
-        Person::build(ns, Vec::new(), false).await
+        Person::build(ns, Vec::new(), false, None).await
+    }
+
+    /// A person whose trust context revokes the key `removed`.
+    async fn revoking(ns: &str, removed: Name) -> Person {
+        Person::build(ns, Vec::new(), false, Some(removed)).await
     }
 
     /// A person whose trust context names a CA to enroll at, so a device of
     /// the `node` role admits enrollment links.
     async fn enrolling(ns: &str) -> Person {
-        Person::build(ns, Vec::new(), true).await
+        Person::build(ns, Vec::new(), true, None).await
     }
 
     /// A person whose trust context advertises `relays`.
     async fn advertising(ns: &str, relays: Vec<AdvertisedRelay>) -> Person {
-        Person::build(ns, relays, false).await
+        Person::build(ns, relays, false, None).await
     }
 
-    async fn build(ns: &str, relays: Vec<AdvertisedRelay>, ca: bool) -> Person {
+    async fn build(
+        ns: &str,
+        relays: Vec<AdvertisedRelay>,
+        ca: bool,
+        revoked: Option<Name>,
+    ) -> Person {
         let ns = n(ns);
         let authority = SecurityManager::new();
         let issuer = authority
@@ -96,6 +106,9 @@ impl Person {
             .with_relays(relays);
         if ca {
             ctx = ctx.with_ca_endpoint(ns.clone().append("CA"));
+        }
+        if let Some(key) = revoked {
+            ctx = ctx.with_revocation(key);
         }
         assert!(ctx.add_anchor(anchor));
         let signed = ctx.sign_into_data(signer.as_ref()).unwrap().raw().clone();
@@ -184,6 +197,8 @@ struct Trust {
     keyring: Arc<Keyring>,
     chain: Vec<Bytes>,
     validator: Arc<Validator>,
+    /// The certificate it knows of another device's key.
+    known: Option<Certificate>,
 }
 
 impl LinkTrust for Trust {
@@ -196,8 +211,9 @@ impl LinkTrust for Trust {
     fn known_certificate(&self, name: &Name) -> Option<Certificate> {
         self.validator.cert_cache().get_valid(name)
     }
-    fn known_certificate_of_key(&self, _: &KeyFingerprint) -> Option<Certificate> {
-        None
+    fn known_certificate_of_key(&self, key: &KeyFingerprint) -> Option<Certificate> {
+        let of_key = |c: &Certificate| KeyFingerprint::of_ndn_key(&c.public_key) == *key;
+        self.known.clone().filter(of_key)
     }
 }
 
@@ -211,6 +227,7 @@ fn trust(person: &Person, cert: &Certificate) -> (Arc<Validator>, Arc<Trust>) {
         keyring: Arc::clone(validator.keyring()),
         chain: vec![cert.data_wire().unwrap()],
         validator: Arc::clone(&validator),
+        known: None,
     });
     (validator, trust)
 }
@@ -369,6 +386,8 @@ struct Setup {
     /// How many candidates of its hint its compact codes carry (`None`: the
     /// policy's default).
     code_candidates: Option<usize>,
+    /// The certificate it knows of another device's key.
+    known: Option<Certificate>,
 }
 
 impl Setup {
@@ -422,7 +441,8 @@ async fn embedded(person: &Person, device: &str, setup: Setup) -> Embedded {
 
 async fn embedded_of(person: &Person, parts: Parts, setup: Setup) -> Embedded {
     let cert = parts.certified(person).await;
-    let (validator, trust) = trust(person, &cert);
+    let (validator, mut trust) = trust(person, &cert);
+    Arc::get_mut(&mut trust).unwrap().known = setup.known;
     let (engine, shutdown) = forwarder(person).await;
     let cancel = CancellationToken::new();
 
@@ -803,6 +823,49 @@ async fn an_embedded_joiner_with_only_the_code_dials_the_inviter_by_key_and_join
         "alice's link to bob's key is a full link, by his certificate: {:#?}",
         laptop.links.report()
     );
+}
+
+/// Alice removed Bob's phone from her namespace: its key is revoked there, and her laptop knows its certificate. Invited
+/// again, as Bob's own, it joins with that same key: an introduction gives it no more than a stranger with a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_device_that_is_invited_again_joins_with_the_same_key() {
+    let removed = n("/alice/member/bobs-phone/KEY/1");
+    let alice = Person::revoking("/alice", removed.clone()).await;
+    let bob = Person::new("/bob").await;
+    let parts = Parts::new("/bob/member/phone", false);
+    let was = alice
+        .authority
+        .certify(&removed, parts.public.clone(), &alice.issuer, VALIDITY_MS)
+        .await
+        .unwrap();
+    let laptop = embedded(
+        &alice,
+        "/alice/member/laptop",
+        Setup {
+            known: Some(was),
+            ..Setup::listening()
+        },
+    )
+    .await;
+    let phone = embedded_of(&bob, parts, Setup::default()).await;
+    let code = offered(&laptop).await;
+    joins(&phone, &code.link, Duration::from_secs(30))
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "the join failed: {e} ({:?})\nbob: {:#?}\nalice: {:#?}",
+                e.next(),
+                phone.links.report(),
+                laptop.links.report()
+            )
+        });
+    let cover = n(&format!("{FOLDER}/cover"));
+    until(
+        "bob reads alice's cover",
+        Duration::from_secs(60),
+        async || reads(&phone, &cover, "cover by alice").await,
+    )
+    .await;
 }
 
 /// The compact link carries at most `IntroPolicy::code_candidates` candidates

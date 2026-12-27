@@ -412,7 +412,9 @@ impl Links {
     /// An introduction link for a device the decision `refusal` turned away,
     /// if this device takes them: only a device that dialled in (no peer
     /// entry expected it) whose key or certificates no namespace held here
-    /// vouches for — a device the policy, a revocation or a role refused
+    /// vouches for, or whose key one revokes: the link gives it no more than
+    /// a stranger with a new key gets, and a person who was removed and is
+    /// invited again joins with the key they have. A device a role refused
     /// stays refused.
     pub(crate) fn introduction_link(
         &self,
@@ -423,7 +425,7 @@ impl Links {
         if !matches!(origin, Origin::Accepted)
             || !matches!(
                 refusal.reason,
-                CloseReason::Unrecognized | CloseReason::NotServed
+                CloseReason::Unrecognized | CloseReason::NotServed | CloseReason::Revoked
             )
         {
             return None;

@@ -946,6 +946,80 @@ async fn a_device_turned_off_is_not_held_for() {
     assert!(!asleep(), "{:#?}", relay.links.report());
 }
 
+fn asleep(at: &Device) -> bool {
+    let links = at.links.report().links;
+    links.iter().any(|l| l.asleep.is_some())
+}
+
+/// A device admitted by its key, which asks a relay to hold for it: the relay's links with it, by the entry returned.
+async fn held_for_by_key(relay: &Device, bob: &Device) -> PeerId {
+    relay.knows.lock().push(bob.certificate.clone());
+    let id = relay.links.add_peer(PeerSpec {
+        key: Some(bob.key),
+        ..entry(bob, None, LinkMode::Always)
+    });
+    bob.links.add_peer(PeerSpec {
+        hold: true,
+        ..by_key(relay, Some(relay.addr))
+    });
+    until("bob links", || linked(relay, bob)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    id
+}
+
+/// A link this relay closes as revoked makes no sleeper: nothing is held for the device and it is not woken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_closed_as_revoked_is_not_held_for() {
+    let home = Home::new();
+    let relay = device(&home, "/node/relay", true, Vec::new()).await;
+    let bob = device(&Home::new(), "/member/bob", false, Vec::new()).await;
+    held_for_by_key(&relay, &bob).await;
+    relay.keyring.adopt_update(home.revoking(&bob)).unwrap();
+    until("his link closes", || !linked(&relay, &bob)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!asleep(&relay), "{:#?}", relay.links.report());
+}
+
+/// Nor does one it closes as its host removed the device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_the_host_removed_is_not_held_for() {
+    let relay = device(&Home::new(), "/node/relay", true, Vec::new()).await;
+    let bob = device(&Home::new(), "/member/bob", false, Vec::new()).await;
+    let id = held_for_by_key(&relay, &bob).await;
+    relay.links.remove_peer(id);
+    until("his link closes", || !linked(&relay, &bob)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!asleep(&relay), "{:#?}", relay.links.report());
+}
+
+/// Revoked while asleep, a device is held for no more: one known by its certificate, and one by its key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_revoked_while_it_sleeps_is_held_for_no_more() {
+    for by_certificate in [true, false] {
+        let home = Home::new();
+        let relay = device(&home, "/node/relay", true, Vec::new()).await;
+        let bob = if by_certificate {
+            let bob = device(&home, "/member/bob", false, Vec::new()).await;
+            bob.links.add_peer(PeerSpec {
+                hold: true,
+                ..entry(&relay, Some(relay.addr), LinkMode::Always)
+            });
+            until("bob links", || linked(&relay, &bob)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            bob
+        } else {
+            let bob = device(&Home::new(), "/member/bob", false, Vec::new()).await;
+            held_for_by_key(&relay, &bob).await;
+            bob
+        };
+        let to_relay = bob.links.report().links[0].peer.unwrap();
+        bob.links.set_mode(to_relay, LinkMode::Off);
+        until("bob sleeps", || asleep(&relay)).await;
+        relay.keyring.adopt_update(home.revoking(&bob)).unwrap();
+        until("revoked, he is held for no more", || !asleep(&relay)).await;
+    }
+}
+
 // ---- what the device does -----------------------------------------------------------------------
 
 /// A device turned off is refused when it dials in, dials again and comes from another address; turned on, it links.

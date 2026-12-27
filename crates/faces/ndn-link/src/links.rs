@@ -516,18 +516,24 @@ impl Links {
     }
 
     /// A newly adopted trust context revokes certificates: close the paths
-    /// it leaves with no identity, and those admitted with none whose key a
-    /// certificate this device knows says is revoked; a path another
-    /// membership still admits loses that membership's routes and presence.
+    /// it leaves with no identity, and those their key alone holds up when a
+    /// certificate this device knows says it is revoked; a path another
+    /// membership still admits loses that membership's routes and presence. A
+    /// revoked device asleep here is held for no more.
     fn revoked(&self, ctx: &Arc<ndn_security::SignedTrustContext>) {
         self.table
             .close_revoked_keys(|key| self.judge().revoked_key(key));
         self.dropped(self.table.close_revoked(ctx));
+        self.turn_away_sleepers();
     }
 
     /// What a link that stays loses with an identity taken from it (revoked or
     /// lapsed): the identity's routes and presence.
     fn dropped(&self, dropped: Vec<crate::table::Dropped>) {
+        if !dropped.is_empty() {
+            // The joiner's routes rest on an identity too.
+            self.reroute_joined(None);
+        }
         for dropped in dropped {
             let (face, prefixes) = &dropped.routes;
             if !prefixes.is_empty() {
@@ -1098,6 +1104,7 @@ impl Links {
             scope.counts = Some(Arc::clone(&self.scope_counts));
         }
         let terms = judge.terms(&admitted);
+        let by_key = judge.rests_on_key(&admitted);
         let quota = (admitted.quota.take(), std::mem::take(&mut admitted.quotas));
         let direction = hs.direction();
         let gone = CancellationToken::new();
@@ -1207,6 +1214,7 @@ impl Links {
             peer: admitted.peer,
             identities: admitted.identities.clone(),
             terms,
+            by_key,
             devices: admitted.proved.clone(),
             grant: admitted.grant.clone(),
             ca: admitted.ca.clone(),
@@ -1232,7 +1240,7 @@ impl Links {
         let registered = self.table.register(
             registration,
             self.my_fingerprint(),
-            || self.ended_meanwhile(&admitted, dialed),
+            || self.ended_meanwhile(&admitted, by_key, dialed),
             || {
                 self.faces.add_face(face, self.cancel.child_token());
                 self.faces.add_routes(face_id, &routes);
@@ -1441,13 +1449,15 @@ impl Links {
         Ok(handle)
     }
 
-    /// What ended since the link was `admitted` (dialled as peer `dialed`, when this device dialled it) that would have
-    /// closed it had it been in the table: this device went offline, the host removed its peer or turned the device off,
-    /// a certificate that admitted it was revoked, or its grant ended. Asked by the table as it takes the link
+    /// What ended since the link was `admitted` (`by_key`: by its key alone; dialled as peer `dialed`, when this device
+    /// dialled it) that would have closed it had it been in the table: this device went offline, the host removed its
+    /// peer or turned the device off, a certificate that admitted it, or one known of the key that alone did, was
+    /// revoked, or its grant ended. Asked by the table as it takes the link
     /// ([`LinkTable::register`]), with the table locked.
     fn ended_meanwhile(
         &self,
         admitted: &Admitted,
+        by_key: bool,
         dialed: Option<PeerId>,
     ) -> Option<(CloseReason, LinkDetail)> {
         if !self.is_online() {
@@ -1460,9 +1470,7 @@ impl Links {
         if let Some(off) = self.link_off(&admitted.fingerprint, &admitted.proved, dialed) {
             return Some((CloseReason::Asleep, off));
         }
-        if admitted.identities.is_empty()
-            && let Some(refusal) = self.judge().revoked_key(&admitted.fingerprint)
-        {
+        if by_key && let Some(refusal) = self.judge().revoked_key(&admitted.fingerprint) {
             return Some((refusal.reason, refusal.detail));
         }
         let keyring = self.trust.keyring();

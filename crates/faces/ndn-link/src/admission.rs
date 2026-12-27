@@ -76,6 +76,19 @@ impl Identity {
     }
 }
 
+/// Of `chain`, the issuers a certificate was verified through (`path`): a hello may
+/// carry any certificate beside them, an issuer's lapsed one too.
+fn verified_issuers(chain: &[Certificate], path: &TrustPath) -> Vec<Certificate> {
+    let TrustPath::CertChain(signers) = path else {
+        return Vec::new();
+    };
+    chain
+        .iter()
+        .filter(|c| c.is_valid_now() && signers.iter().any(|s| resolves_to(s, &c.name)))
+        .cloned()
+        .collect()
+}
+
 /// The certificate of `leaf` and the `chain` it was validated through that lapses
 /// first, with its NotAfter; `None` when none of them has one.
 fn first_lapse(leaf: &Certificate, chain: &[Certificate]) -> Option<(Name, SystemTime)> {
@@ -578,9 +591,22 @@ impl Judge<'_> {
         let mut identities: Vec<Identity> = Vec::new();
         let mut held_back: Option<Refusal> = None;
         let mut why = Unidentified::NoCertificate;
-        if let Some(refusal) = self.revoked_key(&key.fingerprint()) {
-            held_back = Some(refusal);
-        } else if let Some((leaf_wire, issuers)) = hello.certificates.split_first() {
+        // A key revoked in a namespace is no device of it, by whichever
+        // certificate; what it is in another namespace is judged there.
+        let revoked = self.known_revoked(&key.fingerprint());
+        let elsewhere = |leaf: &Bytes| {
+            revoked.as_ref().is_none_or(|(_, ctx)| {
+                decode_with_data(leaf).is_ok_and(|(_, leaf)| {
+                    self.keyring().context_for(&leaf.name).namespace() != ctx.namespace()
+                })
+            })
+        };
+        if revoked.is_some() {
+            held_back = self.revoked_key(&key.fingerprint());
+        }
+        if let Some((leaf_wire, issuers)) = hello.certificates.split_first()
+            && elsewhere(leaf_wire)
+        {
             let (leaf_data, leaf) = decode_with_data(leaf_wire).map_err(|e| {
                 Refusal::new(
                     CloseReason::Protocol,
@@ -611,7 +637,9 @@ impl Judge<'_> {
                 Ok(Identified::Device(id)) => identities.push(id),
                 Ok(Identified::Unknown(w)) => why = w,
                 Err(refusal) if refusal.reason == CloseReason::Protocol => return Err(refusal),
-                Err(refusal) => held_back = Some(refusal),
+                Err(refusal) => {
+                    held_back.get_or_insert(refusal);
+                }
             }
         }
         let link_key = key.fingerprint();
@@ -749,18 +777,20 @@ impl Judge<'_> {
         if !leaf.is_valid_now() {
             return Err(format!("{} is not valid now", leaf.name));
         }
-        match self.validate(leaf_data, &chain).await {
-            ValidationResult::Valid(safe) if safe.is_authenticated() => {}
+        let verified = match self.validate(leaf_data, &chain).await {
+            ValidationResult::Valid(safe) if safe.is_authenticated() => {
+                verified_issuers(&chain, safe.trust_path())
+            }
             ValidationResult::Valid(_) => return Err("it is not authenticated".into()),
             ValidationResult::Invalid(e) => return Err(format!("it does not validate: {e}")),
             ValidationResult::Pending => return Err("its issuer chain is not known".into()),
-        }
+        };
         let mut certificates = vec![(*leaf.name).clone()];
         certificates.extend(chain.iter().map(|c| (*c.name).clone()));
         Ok(CaHolding {
             endpoint,
             certificates,
-            lapses: first_lapse(leaf, &chain),
+            lapses: first_lapse(leaf, &verified),
         })
     }
 
@@ -840,8 +870,12 @@ impl Judge<'_> {
                 .with("version", version),
             ));
         }
+        let mut verified = Vec::new();
         let why = match self.validate(leaf_data, &chain).await {
-            ValidationResult::Valid(safe) if safe.is_authenticated() => None,
+            ValidationResult::Valid(safe) if safe.is_authenticated() => {
+                verified = verified_issuers(&chain, safe.trust_path());
+                None
+            }
             ValidationResult::Valid(_) => Some(certificate_unauthenticated(&leaf.name, &ns)),
             ValidationResult::Invalid(e) => Some(
                 LinkDetail::new(
@@ -907,7 +941,7 @@ impl Judge<'_> {
             role: device.role,
             certificates,
             served: None,
-            lapses: first_lapse(leaf, &chain),
+            lapses: first_lapse(leaf, &verified),
         }))
     }
 
@@ -1011,11 +1045,12 @@ impl Judge<'_> {
             cache.insert(cert.clone());
         }
         let validator = Validator::with_keyring(Arc::new(keyring), cache, None, MAX_CHAIN);
-        let verified = match validator.validate_chain_cached(leaf_data).await.0 {
-            ValidationResult::Valid(safe) if safe.is_authenticated() => match safe.trust_path() {
-                TrustPath::CertChain(signers) => signers.clone(),
-                _ => Vec::new(),
-            },
+        // Only the issuers the chain was verified through: their names are
+        // routed to the peer (`routes::issuer_routes`).
+        let issuers = match validator.validate_chain_cached(leaf_data).await.0 {
+            ValidationResult::Valid(safe) if safe.is_authenticated() => {
+                verified_issuers(chain, safe.trust_path())
+            }
             ValidationResult::Valid(_) => {
                 return unusable(certificate_unauthenticated(&leaf.name, &ns));
             }
@@ -1047,14 +1082,6 @@ impl Judge<'_> {
                 );
             }
         };
-        // Only the issuers the chain was verified through: a hello may carry any
-        // certificate beside them, under any name, and the issuers' names are
-        // routed to the peer (`routes::issuer_routes`).
-        let issuers: Vec<Certificate> = chain
-            .iter()
-            .filter(|c| verified.iter().any(|signer| resolves_to(signer, &c.name)))
-            .cloned()
-            .collect();
         let mut certificates = vec![(*leaf.name).clone()];
         certificates.extend(issuers.iter().map(|c| (*c.name).clone()));
         let device_name = ns
@@ -1101,17 +1128,32 @@ impl Judge<'_> {
         ValidationResult::Pending
     }
 
+    /// Whether nothing but the peer's key holds the link up: no identity
+    /// admitted it, and it is no introduction (one a stranger dialled, or one
+    /// this device dialled by a code) nor departure link, which give the peer
+    /// nothing that one with a new key would not get. Such a link is refused
+    /// and closed when the key is revoked ([`revoked_key`](Self::revoked_key)):
+    /// a person who was removed and is invited again joins with the key they
+    /// have.
+    pub(crate) fn rests_on_key(&self, admitted: &Admitted) -> bool {
+        admitted.identities.is_empty()
+            && !matches!(
+                admitted.enrollment,
+                Some(Enrollment::Introduction(_) | Enrollment::Departure(_))
+            )
+            && admitted
+                .peer
+                .and_then(|id| self.peers.get(id))
+                .is_none_or(|p| p.unidentified_routes.is_none())
+    }
+
     /// A refusal of `key` when this device knows a certificate of it that a
     /// held trust context revokes, whatever the peer's hello carries: a
     /// revoked device that sends no certificate gets no enrollment link
     /// either. A key this device knows no certificate of cannot be told
     /// from a new one; the CA refuses what it revoked.
     pub(crate) fn revoked_key(&self, key: &KeyFingerprint) -> Option<Refusal> {
-        let cert = self.trust.known_certificate_of_key(key)?;
-        let ctx = self.keyring().context_for(&cert.name);
-        if ctx.namespace().is_empty() || !ctx.is_revoked(&cert.name) {
-            return None;
-        }
+        let (cert, ctx) = self.known_revoked(key)?;
         Some(Refusal::new(
             CloseReason::Revoked,
             LinkDetail::new(
@@ -1127,6 +1169,17 @@ impl Judge<'_> {
             .with("namespace", ctx.namespace())
             .with("version", ctx.version()),
         ))
+    }
+
+    /// The certificate this device knows of `key`, when a held trust context
+    /// revokes it, and that context.
+    fn known_revoked(
+        &self,
+        key: &KeyFingerprint,
+    ) -> Option<(Certificate, Arc<SignedTrustContext>)> {
+        let cert = self.trust.known_certificate_of_key(key)?;
+        let ctx = self.keyring().context_for(&cert.name);
+        (!ctx.namespace().is_empty() && ctx.is_revoked(&cert.name)).then_some((cert, ctx))
     }
 
     /// Decide whether the link from `key` (which sent `hello` on the
@@ -1158,24 +1211,28 @@ impl Judge<'_> {
             Ok(proven.identities.clone())
         };
         let proved = devices.into_iter().cloned().collect();
-        decide_identified(self, fingerprint, identities, peer, dialed).map(|mut admitted| {
-            admitted.proved = proved;
-            admitted.follows.clone_from(&hello.follows);
-            // A CA endpoint is routed only over a full link a policy admitted
-            // a held device of its namespace by (never an enrollment,
-            // introduction, departure or grant link).
-            if admitted.enrollment.is_none() && admitted.grant.is_none() {
-                admitted.ca =
-                    ca.into_iter()
-                        .filter(|c| {
-                            admitted.identities.iter().any(|id| {
-                                id.served.is_none() && c.endpoint.has_prefix(&id.namespace)
-                            })
-                        })
-                        .collect();
-            }
-            admitted
-        })
+        let mut admitted = decide_identified(self, fingerprint, identities, peer, dialed)?;
+        // An identity the hello proved kept a revoked key from being refused
+        // above, and then admitted nothing: the key alone would.
+        if self.rests_on_key(&admitted)
+            && let Some(refusal) = self.revoked_key(&fingerprint)
+        {
+            return Err(refusal);
+        }
+        admitted.proved = proved;
+        admitted.follows.clone_from(&hello.follows);
+        // A CA endpoint is routed only over a full link a policy admitted
+        // a held device of its namespace by (never an enrollment,
+        // introduction, departure or grant link).
+        if admitted.enrollment.is_none() && admitted.grant.is_none() {
+            let ids = &admitted.identities;
+            let of_held = |c: &CaHolding| {
+                ids.iter()
+                    .any(|id| id.served.is_none() && c.endpoint.has_prefix(&id.namespace))
+            };
+            admitted.ca = ca.into_iter().filter(of_held).collect();
+        }
+        Ok(admitted)
     }
 
     /// What a link to a peer this device dialled from an introduction code
@@ -3575,6 +3632,66 @@ mod tests {
         let mut none = id.clone();
         none.lapses = None;
         assert!(none.lapse(at + day).is_none(), "no NotAfter, no lapse");
+    }
+
+    /// A key known to be revoked in `/a` is no device of `/a` by another certificate of it either, under a name the
+    /// revocation does not cover; and it is the device of `/b` it shows it is.
+    #[tokio::test]
+    async fn a_known_revoked_key_is_refused_in_its_namespace_by_any_name_and_judged_in_others() {
+        let (a, b) = (namespace("/a", 10).await, namespace("/b", 20).await);
+        let (phone, was) = a.device("member", "phone", 22).await;
+        let keyring = keyring_with(a.context().with_revocation(n("/a/member/phone/KEY/k")));
+        keyring.adopt(Arc::new(b.context())).unwrap();
+        let (_, own) = a.device("node", "relay", 90).await;
+        let known = Certificate::decode(&Data::decode(was[0].clone()).unwrap()).unwrap();
+        let bare = Bare(Arc::new(keyring), Some(known), own);
+        let world = World::new(bare, Vec::new(), ServePolicy::Own);
+        let judge = world.judge();
+        // The same key, certified anew by either CA under another name.
+        for (ns, taken) in [(&a, false), (&b, true)] {
+            let (same, chain) = ns.device("member", "tablet", 22).await;
+            assert_eq!(same.fingerprint(), phone.fingerprint());
+            match judge.identify(&same, &hello(chain), &CH).await {
+                Ok(proven) => {
+                    assert!(taken && proven.identities.len() == 1, "{}", ns.name);
+                    assert_eq!(proven.identities[0].device, n("/b/member/tablet"));
+                }
+                Err(refusal) => {
+                    assert!(!taken, "{refusal:?}");
+                    assert_eq!(refusal.reason, CloseReason::Revoked);
+                }
+            }
+        }
+    }
+
+    /// The hello may carry an issuer's old certificate, lapsed, beside its renewed one: the chain was not verified
+    /// through the old one, and the identity does not lapse by it, link after link.
+    #[tokio::test]
+    async fn an_identity_does_not_lapse_by_an_issuer_it_was_not_verified_through() {
+        let a = namespace("/a", 10).await;
+        let (member, mut chain) = a.device("member", "phone", 22).await;
+        let root = Ed25519Signer::from_seed(&[10; 32], n("/a/KEY/root"));
+        let hour = 3_600_000_000_000;
+        let old = encode_cert_data(
+            &ndn_security::cert_name::new_cert_name(a.ca.key_name(), "NA"),
+            &a.ca.public_key_bytes(),
+            &root,
+            now_ns() - 2 * hour,
+            now_ns() - hour,
+        )
+        .await
+        .unwrap();
+        chain.push(old);
+        let world = relay(&a, &[], ServePolicy::Own).await;
+        let admitted = world
+            .judge()
+            .decide(&member, &hello(chain), &CH, None)
+            .await
+            .unwrap();
+        let id = admitted
+            .identity()
+            .expect("the renewed certificate verifies it");
+        assert_eq!(id.lapse(std::time::SystemTime::now()), None);
     }
 
     /// A grant that ended is named in the refusal of the key's next link,

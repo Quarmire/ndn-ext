@@ -18,10 +18,10 @@ use ndn_face_quic::{
     Admission, CloseReason, KeyFingerprint, LinkEndpoint, LinkError, LinkHello, LinkKey,
     LinkKeySource, LinkTransportConfig, MEMBERSHIP, Membership, PeerKey,
 };
-use ndn_link::policy::VIA_RELAY_COST;
+use ndn_link::policy::{BACKOFF_REFUSED, VIA_RELAY_COST};
 use ndn_link::{
-    ConfiguredEndpoints, FaceSink, LinkSetup, LinkTrust, Links, OwnMembership, PeerId, PeerSpec,
-    RelaySource, RelayUse, Route,
+    ConfiguredEndpoints, FaceSink, JoinedRoutes, LinkSetup, LinkTrust, Links, OwnMembership,
+    PeerId, PeerSpec, RelaySource, RelayUse, Route,
 };
 use ndn_packet::{Data, Name};
 use ndn_security::{
@@ -259,6 +259,8 @@ struct Recorder {
     next: AtomicU64,
     /// Run when the next link asks for its face: admitted, and not yet in the link table.
     before_table: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The link faces given so far, those gone since too.
+    given: AtomicU64,
     live: Mutex<Vec<FaceId>>,
     /// The faces the links asked the forwarder to take its side routes from.
     side_removed: Mutex<Vec<FaceId>>,
@@ -327,6 +329,7 @@ impl FaceSink for Recorder {
     }
     fn add_face(&self, face: Face, _: CancellationToken) {
         if face.kind() == FaceKind::Quic {
+            self.given.fetch_add(1, Ordering::SeqCst);
             self.live.lock().push(face.id());
         }
         self.changed.notify_waiters();
@@ -871,6 +874,90 @@ async fn a_link_that_loses_its_first_identity_and_no_limit_changes_stays() {
         .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(*at_relay.live.lock(), link, "the same link");
+    cancel.cancel();
+}
+
+/// A folder's inviter whose identity in the folder's namespace goes, and whose link stays by another: the routes of the
+/// folder's other writers go at once, and not when a link comes up or the folders change next.
+#[tokio::test]
+async fn an_inviter_that_loses_its_namespace_and_stays_linked_loses_the_folders_routes() {
+    let cancel = CancellationToken::new();
+    let (relay, phone, at_relay, keyring, a) = linked_in_two("member", &cancel).await;
+    relay.set_joined_routes(vec![JoinedRoutes {
+        inviter: phone_key(&phone),
+        owner: n("/a"),
+        namespaces: vec![n("/w")],
+        push: false,
+    }]);
+    at_relay
+        .settles("the writer is routed", |r| r.routed().contains(&n("/w")))
+        .await;
+    keyring
+        .adopt_update(a.context_revoking(2, Some("/a/member/phone/KEY/k")))
+        .unwrap();
+    at_relay
+        .settles("no route of A or its folder is left", |r| {
+            r.sorted_routes() == sorted(&["/c/member/phone", "/c/32=sync"])
+        })
+        .await;
+    assert_eq!(at_relay.given.load(Ordering::SeqCst), 1, "the same link");
+    cancel.cancel();
+}
+
+/// The link key of the device whose links are `links`, as its own report gives it.
+fn phone_key(links: &Links) -> KeyFingerprint {
+    links.report().key.expect("a link key")
+}
+
+/// The relay expects the phone's key and knows its certificate, revoked; the phone also shows that it is of `/b`, which
+/// the relay does not hold and so does not count. What is left is the key: the phone is refused before the relay's
+/// verdict, so it has no face for a moment, and waits as long as after any refusal, and not half a second.
+#[tokio::test]
+async fn a_revoked_key_with_a_foreign_membership_is_refused_before_the_verdict() {
+    let cancel = CancellationToken::new();
+    let (a, b) = (namespace("/a", 10).await, namespace("/b", 30).await);
+    let relay_key = a.device("node", "relay", 91).await;
+    let (in_a, in_b) = (
+        a.device("member", "phone", 12).await,
+        b.device("member", "phone", 32).await,
+    );
+    let trust = Trust::new(&[&a], relay_key.chain.clone(), Vec::new()).knowing(&in_a);
+    trust
+        .keyring
+        .adopt_update(a.context_revoking(2, Some("/a/member/phone/KEY/k")))
+        .unwrap();
+    let expects = PeerSpec {
+        key: Some(in_a.link_key().fingerprint()),
+        ..PeerSpec::default()
+    };
+    let (_relay, at_relay, addr) = start(relay_key.link_key(), trust, vec![expects], true, &cancel);
+    let (phone, at_phone, _) = start(
+        in_a.link_key(),
+        Trust::new(&[&a, &b], in_a.chain.clone(), vec![in_b.membership(&b)]),
+        vec![PeerSpec {
+            persistent: true,
+            ..relay_peer("/a/node/relay", addr)
+        }],
+        false,
+        &cancel,
+    );
+    let waits = || {
+        let down = phone.report().links[0].down.clone()?;
+        down.param("retry_secs")?.parse::<f64>().ok()
+    };
+    until("the phone is refused", || waits().is_some()).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        at_phone.given.load(Ordering::SeqCst),
+        0,
+        "a face for a moment"
+    );
+    assert_eq!(at_relay.given.load(Ordering::SeqCst), 0);
+    assert!(
+        waits().unwrap() >= BACKOFF_REFUSED.as_secs_f64(),
+        "{:?}",
+        phone.report().links[0].down
+    );
     cancel.cancel();
 }
 

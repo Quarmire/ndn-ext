@@ -141,6 +141,8 @@ struct LivePath {
     identities: Vec<Identity>,
     /// [`Registration::terms`].
     terms: Vec<Terms>,
+    /// [`Registration::by_key`].
+    by_key: bool,
     /// The CA endpoints it routes toward the peer, by the CA key the peer
     /// proved: a revocation of their certificates ends those routes.
     ca: Vec<CaHolding>,
@@ -171,6 +173,25 @@ struct LiveLink {
     paths: Vec<LivePath>,
 }
 
+impl LivePath {
+    /// Take the CA endpoints that `ended` from the path with their routes;
+    /// the prefixes it routes no longer.
+    fn end_ca(&mut self, ended: impl Fn(&CaHolding) -> bool) -> Vec<Name> {
+        let gone: Vec<CaHolding> = self.ca.extract_if(.., |holding| ended(holding)).collect();
+        let routes = &mut self.path.routes;
+        let mut lost: Vec<Name> = routes
+            .extract_if(.., |r| {
+                let of = |c: &CaHolding| crate::routes::is_ca_holder_route(&c.endpoint, r);
+                gone.iter().any(of)
+            })
+            .map(|r| r.prefix)
+            .collect();
+        // A prefix another route of the path still has stays routed.
+        lost.retain(|prefix| !routes.iter().any(|r| r.prefix == *prefix));
+        lost
+    }
+}
+
 impl LiveLink {
     /// Its path of kind [`PathKind::Link`].
     fn link(&self) -> Option<&LivePath> {
@@ -198,6 +219,8 @@ pub(crate) struct Registration {
     pub(crate) identities: Vec<Identity>,
     /// What the link would be under if each of `identities` decided it, in their order.
     pub(crate) terms: Vec<Terms>,
+    /// Nothing but its key holds the link up ([`Judge::rests_on_key`](crate::admission::Judge::rests_on_key)).
+    pub(crate) by_key: bool,
     /// The devices it proved to be in namespaces held here, whether or not they admitted the link: what the host's word
     /// on a device is looked up by.
     pub(crate) devices: Vec<Name>,
@@ -355,6 +378,7 @@ impl LinkTable {
             peer: link.peer,
             identities: link.identities,
             terms: link.terms,
+            by_key: link.by_key,
             ca: link.ca,
             grant: link.grant,
         };
@@ -704,26 +728,26 @@ impl LinkTable {
         }
     }
 
-    /// Close each path no identity admitted (its device's key alone did, or
-    /// it is an enrollment, introduction or departure link) whose key
-    /// `revoked` says is revoked: its next dial is refused in the same words.
+    /// Close each path nothing but its key holds up
+    /// ([`Registration::by_key`]) whose key `revoked` says is revoked: its
+    /// next dial is refused in the same words.
     /// Asked, as `ended` of [`register`](Self::register) asks it, with the
     /// table locked.
     pub(crate) fn close_revoked_keys(&self, revoked: impl Fn(&KeyFingerprint) -> Option<Refusal>) {
         let live = self.live.lock();
         for (key, link) in live.iter() {
-            let mut unidentified = link
+            let mut by_key = link
                 .paths
                 .iter()
-                .filter(|p| p.identities.is_empty() && !p.path.handle.is_closed())
+                .filter(|p| p.by_key && !p.path.handle.is_closed())
                 .peekable();
-            if unidentified.peek().is_none() {
+            if by_key.peek().is_none() {
                 continue;
             }
             let Some(refusal) = revoked(key) else {
                 continue;
             };
-            for p in unidentified {
+            for p in by_key {
                 tracing::warn!(target: "face.quic", face = p.path.face.0, %key, "closing a link: {}", refusal.detail.text);
                 p.path.handle.close(refusal.reason, &refusal.detail.text);
             }
@@ -953,30 +977,14 @@ impl LinkTable {
         let mut gone: Vec<(FaceId, Vec<Name>)> = Vec::new();
         let mut live = self.live.lock();
         for p in live.values_mut().flat_map(|l| &mut l.paths) {
-            let mut endpoints = Vec::new();
-            p.ca.retain(|holding| match ended(holding) {
-                Some(text) => {
-                    tracing::warn!(target: "face.quic", face = p.path.face.0, "{text}");
-                    endpoints.push(holding.endpoint.clone());
-                    false
+            let face = p.path.face;
+            let lost = p.end_ca(|holding| {
+                let text = ended(holding);
+                if let Some(text) = &text {
+                    tracing::warn!(target: "face.quic", face = face.0, "{text}");
                 }
-                None => true,
+                text.is_some()
             });
-            if endpoints.is_empty() {
-                continue;
-            }
-            let mut lost = Vec::new();
-            p.path.routes.retain(|r| {
-                let ends = endpoints
-                    .iter()
-                    .any(|e| crate::routes::is_ca_holder_route(e, r));
-                if ends {
-                    lost.push(r.prefix.clone());
-                }
-                !ends
-            });
-            // A prefix another route of the path still has stays routed.
-            lost.retain(|prefix| !p.path.routes.iter().any(|r| r.prefix == *prefix));
             if !lost.is_empty() {
                 gone.push((p.path.face, lost));
             }
@@ -1080,7 +1088,7 @@ impl LinkTable {
                 ),
             }
             for (id, _) in lost {
-                // A link has one identity of a namespace: its sync group goes too.
+                // A link has one identity of a namespace: its sync group and its CA go too.
                 let prefixes = [
                     sync_group(&id.namespace),
                     id.device.clone(),
@@ -1094,6 +1102,11 @@ impl LinkTable {
                     }
                     !ends
                 });
+                gone.extend(p.end_ca(|c| c.endpoint.has_prefix(&id.namespace)));
+                if p.identities.is_empty() {
+                    // The path is over: nothing it routed is held for its device.
+                    p.path.routes.clear();
+                }
                 dropped.push(Dropped {
                     namespace: id.namespace,
                     routes: (face, gone),
@@ -1361,6 +1374,7 @@ mod tests {
                     joined: Vec::new(),
                 },
                 terms: vec![Terms::default(); identities.len()],
+                by_key: identities.is_empty(),
                 identities,
                 grant: None,
                 ca: Vec::new(),
@@ -1482,6 +1496,37 @@ mod tests {
         );
         let gone = table.end_ca_routes(|_| Some("it is revoked".into()));
         assert_eq!(gone, [(face, vec![n("/a/CA")])]);
+    }
+
+    /// A path that loses its identity in `/a` and stays by `/c` keeps no CA of `/a`, though that certificate stands.
+    #[tokio::test]
+    async fn an_identity_that_goes_takes_the_ca_routes_of_its_namespace() {
+        let mut wire = Wire::new();
+        let table = LinkTable::default();
+        let both = vec![phone_of("/a"), phone_of("/c")];
+        let mut path = wire.path(PathKind::Link, both).await;
+        path.path.routes.push(Route {
+            prefix: n("/a/CA"),
+            cost: 1,
+        });
+        path.ca = vec![CaHolding {
+            endpoint: n("/a/CA"),
+            certificates: vec![n("/a/CA/KEY/ca/NA/v=1")],
+            lapses: None,
+        }];
+        let up = put(&table, path);
+        let dropped = revoke(&table, "/a");
+        assert!(up(), "it stays by /c");
+        assert_eq!(dropped.len(), 1);
+        assert!(
+            dropped[0].routes.1.contains(&n("/a/CA")),
+            "{:?}",
+            dropped[0].routes.1
+        );
+        assert!(
+            table.end_ca_routes(|_| Some("it ended".into())).is_empty(),
+            "and holds none"
+        );
     }
 
     /// A closed link not yet out of the table is no other half of a simultaneous dial: the new one is taken.
