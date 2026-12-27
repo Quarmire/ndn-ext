@@ -1408,8 +1408,9 @@ async fn a_stranger_at_a_first_contact_address_gets_the_introduction_prefixes_an
 
 /// A first contact claiming a device of a namespace the dialler already
 /// holds steers none of that namespace's names to whoever answers: the link
-/// routes the introduction's prefixes it was dialled for, and the held
-/// namespace's own names have no route over it.
+/// routes at most the introduction's prefixes it was dialled for, never the
+/// held namespace's own names, and is taken down once its party is judged,
+/// which may be before the dial's caller looks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_first_contact_claiming_a_held_namespace_routes_none_of_its_names() {
     let alice = Person::new("/alice").await;
@@ -1431,18 +1432,26 @@ async fn a_first_contact_claiming_a_held_namespace_routes_none_of_its_names() {
         .unwrap_or_else(|e| panic!("{e:?}"))
         .key;
     assert_eq!(proved, laptop.key);
-    assert_eq!(
-        routed_over_any(&phone),
-        introduction_routes(&claimed),
-        "{:#?}",
-        phone.links.report()
-    );
-    for held in [claimed.clone(), n("/bob/member/tablet/anything"), n("/bob")] {
-        assert!(
-            !routes_over_a_link(&phone, &held),
-            "{held} of a held namespace is routed over a first-contact link"
-        );
-    }
+    let only = introduction_routes(&claimed);
+    until(
+        "the party that shows no device of the held namespace is taken down",
+        Duration::from_secs(10),
+        async || {
+            let routed = routed_over_any(&phone);
+            assert!(
+                routed.iter().all(|r| only.contains(r)),
+                "more than the introduction is routed over a first-contact link: {routed:?}"
+            );
+            for held in [claimed.clone(), n("/bob/member/tablet/anything"), n("/bob")] {
+                assert!(
+                    !routes_over_a_link(&phone, &held),
+                    "{held} of a held namespace is routed over a first-contact link"
+                );
+            }
+            routed.is_empty() && !linked_keys(&phone.links).contains(&laptop.key)
+        },
+    )
+    .await;
 }
 
 /// With no offer open a stranger gets no introduction link: it is refused as
