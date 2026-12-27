@@ -36,7 +36,7 @@ impl OsKeychain {
 }
 
 /// Where [`OsKeychain::probe`] looks; never written.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const PROBE_SERVICE: &str = "ndn keychain probe";
 
 impl SecretKeeper for OsKeychain {
@@ -65,7 +65,19 @@ impl SecretKeeper for OsKeychain {
         Ok(())
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    fn probe(&self) -> Result<(), KeeperError> {
+        // As on Linux: a search of a locked keychain with no matching item
+        // finds nothing rather than "locked", so ask the keychain itself.
+        if !default_keychain_unlocked().map_err(|e| platform_error(&e))? {
+            return Err(KeeperError::Locked {
+                reason: "the default keychain is locked".into(),
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn probe(&self) -> Result<(), KeeperError> {
         let at = KeeperEntry {
             service: PROBE_SERVICE.into(),
@@ -162,6 +174,25 @@ fn secret_service_error(e: &dbus_secret_service::Error) -> KeeperError {
         }
         // NoResult: no default collection; Unavailable/Dbus: no service.
         _ => KeeperError::Unreachable { reason },
+    }
+}
+
+/// Whether the user's default keychain is unlocked. It never prompts.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn default_keychain_unlocked() -> Result<bool, security_framework::base::Error> {
+    /// `kSecUnlockStateStatus`.
+    const UNLOCKED: u32 = 1;
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecKeychainGetStatus(keychain: *const std::ffi::c_void, status: *mut u32) -> i32;
+    }
+    let mut status = 0u32;
+    // SAFETY: a null keychain means the default one, and `status` outlives
+    // the call, which only writes it.
+    match unsafe { SecKeychainGetStatus(std::ptr::null(), &raw mut status) } {
+        0 => Ok(status & UNLOCKED != 0),
+        code => Err(security_framework::base::Error::from_code(code)),
     }
 }
 
