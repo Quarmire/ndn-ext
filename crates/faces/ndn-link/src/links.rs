@@ -21,11 +21,11 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::admission::{
-    Admitted, Enrollment, Judge, device_of, hello_chain, list, own_memberships,
+    Admitted, Enrollment, Identity, Judge, device_of, hello_chain, list, own_memberships,
 };
 use crate::asleep::{RelayService, Sleepers};
 use crate::candidates::CandidateSource;
-use crate::control::{PeerCtl, TURNED_OFF, activity, idle_check, release};
+use crate::control::{PeerCtl, REMOVED, TURNED_OFF, activity, idle_check, release};
 use crate::departures::Departures;
 use crate::direct::{Direct, Whom, direct_up};
 use crate::grants::Grants;
@@ -40,7 +40,9 @@ use crate::serving::QuotaState;
 use crate::signal::Signal;
 use crate::slots::EnrollmentSlots;
 use crate::status::{DirectState, DirectStatus, LinkReport, LinkStatus, PathKind, PathStatus};
-use crate::table::{ALREADY_LINKED, DialTurns, LinkPath, LinkTable, Registration};
+use crate::table::{
+    ALREADY_LINKED, DialTurns, LinkPath, LinkTable, NotRegistered, Registration, closed_text,
+};
 use crate::waiting::{WaitFor, Waiting};
 use crate::watch::{LinkStates, Next};
 
@@ -1102,8 +1104,18 @@ impl Links {
             PathKind::Link
         };
         let peer = admitted.peer.and_then(|i| self.peers.get(i));
+        // A direct path that does not come up from here on ends its punch: no other path of it is taken.
+        let lost = |e: NotLinked| {
+            if let Some(session) = &direct {
+                self.direct.path_lost(session, e.detail.clone());
+            }
+            e
+        };
         let face_id = self.faces.alloc_face_id();
-        let link = hs.admit(face_id, MESSAGE_DEADLINE, admission).await?;
+        let link = hs
+            .admit(face_id, MESSAGE_DEADLINE, admission)
+            .await
+            .map_err(|e| lost(e.into()))?;
         admitted.end.bind(link.handle.clone());
         let reliability = self.reliable(&admitted, peer.as_deref());
         let link_service: Arc<dyn ndn_transport::LinkService> = if reliability {
@@ -1211,51 +1223,33 @@ impl Links {
                 joined: Vec::new(),
             },
         };
-        // The device may have been turned off since it was admitted: the table takes no link of it then.
-        let registered = self
-            .table
-            .register(registration, self.my_fingerprint(), || {
-                self.link_off(&peer_fp, &admitted.proved, dialed)
-            });
+        // What admitted the link was read before the verdicts, which the other device may hold back up to
+        // MESSAGE_DEADLINE: the table asks it again as it takes the link.
+        let registered = self.table.register(
+            registration,
+            self.my_fingerprint(),
+            || self.ended_meanwhile(&admitted, dialed),
+            || {
+                self.faces.add_face(face, self.cancel.child_token());
+                self.faces.add_routes(face_id, &routes);
+            },
+        );
         // The link is in the table: the next connection to this device may go on.
         drop(dial_turn);
-        let generation = registered.map_err(|(reason, why)| {
-            tracing::info!(target: "face.quic", key = %peer_fp, "closed a link that was coming up: {}", why.text);
-            NotLinked::refused_here(reason, why)
-        })?;
-        self.faces.add_face(face, self.cancel.child_token());
-        self.faces.add_routes(face_id, &routes);
+        let generation = match registered {
+            Ok(generation) => generation,
+            Err(NotRegistered::Closed) => return Err(lost(handle.closed().await.into())),
+            Err(NotRegistered::Refused(reason, why)) => {
+                tracing::info!(target: "face.quic", key = %peer_fp, "closed a link that was coming up: {}", why.text);
+                return Err(lost(NotLinked::refused_here(reason, why)));
+            }
+        };
         // The joiner's routes, after the face is in the forwarder: the routes
         // the set owes this path now are decided and given under the table's
         // lock, so a change of the set that came before or during the
         // registration is the one this path gets, and none is lost or given
         // to a face already gone.
         self.reroute_joined(None);
-        // Offline began while this link's handshake ran: the links closed
-        // then did not include this one.
-        if !self.is_online() {
-            handle.close(CloseReason::Shutdown, crate::online::WENT_OFFLINE);
-        }
-        // The grant that admitted this link was read in `decide`, before the
-        // handshake's verdicts (up to MESSAGE_DEADLINE) and before the link
-        // was in the table: a revoke, a replacement or an expiry in between
-        // closed the links of the grant that were registered, and this one
-        // was not. Looked up again now it is: the grant leaves the table
-        // before the close looks for links, and the link entered the table
-        // before this lookup, so either that close sees this link or this
-        // lookup sees the grant gone. The same scope, still in force, or
-        // the link closes saying what ended.
-        if let Some(by) = &admitted.grant
-            && let Some(ended) = self.grants.ended_since(by, &admitted.identities)
-        {
-            tracing::warn!(
-                target: "face.quic",
-                key = %admitted.fingerprint,
-                "closing the link of a grant that ended during its handshake: {}",
-                ended.text
-            );
-            handle.close(CloseReason::NotServed, &ended.text);
-        }
         // A served device of a namespace not held here: its Data crosses this
         // forwarder unvalidated while it is linked, and the namespace's group
         // (routed over the link above) runs with multicast meanwhile.
@@ -1442,6 +1436,57 @@ impl Links {
         Ok(handle)
     }
 
+    /// What ended since the link was `admitted` (dialled as peer `dialed`, when this device dialled it) that would have
+    /// closed it had it been in the table: this device went offline, the host removed its peer or turned the device off,
+    /// a certificate that admitted it was revoked, or its grant ended. Asked by the table as it takes the link
+    /// ([`LinkTable::register`]), with the table locked.
+    fn ended_meanwhile(
+        &self,
+        admitted: &Admitted,
+        dialed: Option<PeerId>,
+    ) -> Option<(CloseReason, LinkDetail)> {
+        if !self.is_online() {
+            return Some((CloseReason::Shutdown, crate::online::offline_detail()));
+        }
+        if admitted.peer.is_some_and(|id| self.peers.get(id).is_none()) {
+            let removed = LinkDetail::new(code::LINK_CLOSED_HERE, REMOVED);
+            return Some((CloseReason::Released, removed));
+        }
+        if let Some(off) = self.link_off(&admitted.fingerprint, &admitted.proved, dialed) {
+            return Some((CloseReason::Asleep, off));
+        }
+        let keyring = self.trust.keyring();
+        let revoked = |id: &Identity| id.revoked_by(&keyring.context_for(&id.device));
+        if let Some((id, why)) = admitted
+            .identities
+            .iter()
+            .find_map(|id| Some((id, revoked(id)?)))
+        {
+            // Another identity may admit the link still, with other routes and another scope than it was given: it is
+            // made again, and judged by what holds now.
+            let reason = if admitted.identities.iter().all(|id| revoked(id).is_some()) {
+                CloseReason::Revoked
+            } else {
+                CloseReason::Enrolled
+            };
+            let detail = LinkDetail::new(code::KEY_REVOKED, closed_text(&why, None))
+                .with("key", &id.certificates[0])
+                .with("namespace", &id.namespace);
+            return Some((reason, detail));
+        }
+        if let Some(why) = admitted
+            .ca
+            .iter()
+            .find_map(|ca| ca.ended_by(&keyring.context_for(&ca.certificates[0])))
+        {
+            let detail = LinkDetail::new(code::LINK_CLOSED_HERE, closed_text(&why, None));
+            return Some((CloseReason::Enrolled, detail));
+        }
+        let by = admitted.grant.as_ref()?;
+        let ended = self.grants.ended_since(by, &admitted.identities)?;
+        Some((CloseReason::NotServed, ended))
+    }
+
     /// A full link is up: the device is awake if it slept here, what waited
     /// for the link goes over it, this device tells it how to reach it
     /// while asleep, follows its presence list when it is a relay, and tells
@@ -1600,8 +1645,8 @@ impl Links {
                 match attempt.await {
                     Ok(handle) => return Ok(handle),
                     // Another dial of this device reached the same device first: no other path
-                    // of it is tried for a second link.
-                    Err(e) if link_exists(&e.detail) => return Err(e),
+                    // of it is tried for a second link. Nor for a device turned off meanwhile.
+                    Err(e) if link_exists(&e.detail) || refused_as_off(&e.error) => return Err(e),
                     Err(e) => last = e,
                 }
             }
@@ -1655,11 +1700,7 @@ impl Links {
                 quiet_since = Instant::now();
             }
             let Some(peer) = self.peers.get(id) else {
-                release(
-                    handle,
-                    false,
-                    "this device no longer uses this link (the host removed it)",
-                );
+                release(handle, false, REMOVED);
                 return true;
             };
             if peer.relay_use.is_some() && !self.relay_wanted(id) {
@@ -1735,6 +1776,17 @@ fn hex(session: &PathSession) -> String {
 /// reaches the same device (the cause the detail of such a refusal carries).
 pub(crate) fn link_exists(detail: &LinkDetail) -> bool {
     detail.code == code::LINK_EXISTS || detail.causes.iter().any(|c| c.code == code::LINK_EXISTS)
+}
+
+/// Whether this device refused the link because it is off here.
+fn refused_as_off(error: &LinkError) -> bool {
+    matches!(
+        error,
+        LinkError::RefusedHere {
+            reason: CloseReason::Asleep,
+            ..
+        }
+    )
 }
 
 /// The close reason `reason` as details carry it: its code (§6.1), hex.
@@ -1830,11 +1882,7 @@ pub(crate) async fn dial_loop(links: Weak<Links>, id: PeerId, ctl: Arc<PeerCtl>)
         let cancel = this.cancel.clone();
         let Some(peer) = this.peers.get(id) else {
             if let Some(handle) = this.table.link_to(id) {
-                release(
-                    &handle,
-                    false,
-                    "this device no longer uses this link (the host removed it)",
-                );
+                release(&handle, false, REMOVED);
             }
             this.watch_next(id, Next::Gone);
             return;
@@ -2000,16 +2048,22 @@ pub(crate) async fn dial_loop(links: Weak<Links>, id: PeerId, ctl: Arc<PeerCtl>)
                 continue;
             }
             Err(e) => {
-                // An entry dialled once is over when that dial fails, but not when what refused it is that the device
-                // was turned off meanwhile.
-                let turned_off = matches!(
-                    e.error,
-                    LinkError::RefusedHere {
-                        reason: CloseReason::Asleep,
-                        ..
-                    }
-                );
-                let over = one_shot && !(turned_off && this.is_hosts(id));
+                // Offline or removed meanwhile: the top of the loop waits, or ends.
+                let Some(now) = this.peers.get(id).filter(|_| this.is_online()) else {
+                    continue;
+                };
+                // An entry dialled once is over when that dial fails, but not when it was turned off meanwhile, nor
+                // when what refused it is that the device was, or that the link is to be made again.
+                let again = refused_as_off(&e.error)
+                    || matches!(
+                        e.error,
+                        LinkError::RefusedHere {
+                            reason: CloseReason::Enrolled,
+                            ..
+                        }
+                    );
+                let over =
+                    one_shot && now.mode == LinkMode::Always && !(again && this.is_hosts(id));
                 let refused = !e.error.is_transient();
                 let wait = backoff.after_failure(refused);
                 tracing::warn!(

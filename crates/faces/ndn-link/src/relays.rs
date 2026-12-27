@@ -354,9 +354,7 @@ impl Links {
         if self.peers.remove(id).is_none() {
             return;
         }
-        if let Some(handle) = self.table.link_to(id) {
-            handle.close(CloseReason::Released, why);
-        }
+        self.table.close_peer(id, CloseReason::Released, why);
         self.unroute_demand(id);
         self.ctl(id).poke();
         self.reselect_relays();

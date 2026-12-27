@@ -246,6 +246,8 @@ impl LinkTrust for Trust {
 #[derive(Default)]
 struct Recorder {
     next: AtomicU64,
+    /// Run when the next link asks for its face: admitted, and not yet in the link table.
+    before_table: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     live: Mutex<Vec<FaceId>>,
     /// The faces the links asked the forwarder to take its side routes from.
     side_removed: Mutex<Vec<FaceId>>,
@@ -306,6 +308,10 @@ impl Recorder {
 
 impl FaceSink for Recorder {
     fn alloc_face_id(&self) -> FaceId {
+        let change = self.before_table.lock().take();
+        if let Some(change) = change {
+            change();
+        }
         FaceId(self.next.fetch_add(1, Ordering::SeqCst) + 1)
     }
     fn add_face(&self, face: Face, _: CancellationToken) {
@@ -773,6 +779,83 @@ async fn revoking_one_membership_keeps_the_link_by_another_and_the_last_closes_i
         .await;
     at_phone
         .settles("the device's side closes", |r| r.live.lock().is_empty())
+        .await;
+    cancel.cancel();
+}
+
+/// The same with C revoked once the link is admitted, before it is in the table: the closing found no link, and the link
+/// would have kept C. It is made again, by A alone.
+#[tokio::test]
+async fn a_membership_revoked_while_its_link_comes_up_is_no_part_of_the_link() {
+    let cancel = CancellationToken::new();
+    let (a, c) = (namespace("/a", 10).await, namespace("/c", 30).await);
+    let relay_c = c.device("node", "relay", 90).await;
+    let relay_a = a.device("node", "relay", 91).await;
+    let trust = Trust::new(
+        &[&a, &c],
+        relay_c.chain.clone(),
+        vec![relay_a.membership(&a)],
+    );
+    let keyring = Arc::clone(&trust.keyring);
+    let (_relay, at_relay, addr) = start(relay_c.link_key(), trust, Vec::new(), true, &cancel);
+    let revoking = c.context_revoking(2, Some("/c/member/phone/KEY/k"));
+    *at_relay.before_table.lock() = Some(Box::new(move || keyring.adopt_update(revoking).unwrap()));
+    let phone = phone(&a, &c).await;
+    let (_phone, _at_phone, _) = start(
+        phone.a.link_key(),
+        Trust::new(
+            &[&a, &c],
+            phone.a.chain.clone(),
+            vec![phone.c.membership(&c)],
+        ),
+        vec![PeerSpec {
+            persistent: true,
+            ..relay_peer("/c/node/relay", addr)
+        }],
+        false,
+        &cancel,
+    );
+    at_relay
+        .settles("the relay routes the phone in A alone", |r| {
+            r.sorted_routes() == sorted(&["/a/member/phone", "/a/32=sync"])
+        })
+        .await;
+    cancel.cancel();
+}
+
+/// The same of a CA certificate: the holding the link was admitted with is judged again too.
+#[tokio::test]
+async fn a_ca_certificate_revoked_while_its_link_comes_up_routes_no_ca() {
+    let cancel = CancellationToken::new();
+    let a = namespace("/a", 10).await;
+    let root = Ed25519Signer::from_seed(&[10; 32], n("/a/KEY/root"));
+    let ca = Ed25519Signer::from_seed(&[44; 32], n("/a/CA/KEY/ca2"));
+    let ca_cert = certificate(ca.key_name(), ca.public_key_bytes(), &root, "NA").await;
+    let ca_name = Certificate::decode(&Data::decode(ca_cert.clone()).unwrap())
+        .unwrap()
+        .name
+        .to_string();
+    let relay_key = a.device("node", "relay", 91).await;
+    let trust = Trust::new(&[&a], relay_key.chain.clone(), Vec::new());
+    let keyring = Arc::clone(&trust.keyring);
+    let (_relay, at_relay, addr) = start(relay_key.link_key(), trust, Vec::new(), true, &cancel);
+    let revoking = a.context_revoking(2, Some(&ca_name));
+    *at_relay.before_table.lock() = Some(Box::new(move || keyring.adopt_update(revoking).unwrap()));
+    let laptop = a.device("admin", "laptop", 14).await;
+    let (_laptop, _at_laptop, _) = start(
+        laptop.link_key(),
+        Trust::new(&[&a], laptop.chain.clone(), Vec::new()).running_ca(&a, ca, ca_cert),
+        vec![PeerSpec {
+            persistent: true,
+            ..relay_peer("/a/node/relay", addr)
+        }],
+        false,
+        &cancel,
+    );
+    at_relay
+        .settles("the relay routes the laptop, and no CA", |r| {
+            r.sorted_routes() == sorted(&["/a/32=sync", "/a/admin/laptop"])
+        })
         .await;
     cancel.cancel();
 }

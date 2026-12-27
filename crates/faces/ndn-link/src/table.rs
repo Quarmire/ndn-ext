@@ -175,6 +175,14 @@ impl LiveLink {
     }
 }
 
+/// Why [`LinkTable::register`] recorded no path.
+pub(crate) enum NotRegistered {
+    /// Its connection was closed already.
+    Closed,
+    /// It was closed here, for this reason and in these words.
+    Refused(CloseReason, LinkDetail),
+}
+
 /// What [`LinkTable::register`] records about an admitted link.
 pub(crate) struct Registration {
     pub(crate) fingerprint: KeyFingerprint,
@@ -284,23 +292,28 @@ impl DialTurns {
 }
 
 impl LinkTable {
-    /// Record an admitted path and return its generation; when none is to be,
-    /// the path was closed and the reason and words are returned: `off` says
-    /// the host turned the device off, or the path of its kind already in
-    /// place stays. A path of another kind joins the link: a direct path is a
-    /// second path of the link to that device, not a link of its own.
+    /// Record an admitted path, give it to the forwarder (`up`) and return its
+    /// generation; when none is to be recorded, the path is closed: `ended`
+    /// says what admitted it holds no longer, or the path of its kind already
+    /// in place stays. A path of another kind joins the link: a direct path is
+    /// a second path of the link to that device, not a link of its own.
     ///
-    /// `off` is asked with the table locked, as [`close_off`](Self::close_off)
-    /// asks it after a change of mode: whichever comes second sees what the
-    /// first did, so no path to a device that is off is recorded once that
-    /// change returned. It must not call back into the table.
+    /// `ended` is asked with the table locked. Whatever ends links (a mode, a
+    /// revocation, a grant, a removed peer, offline) changes first and closes
+    /// the links of the table after, under the same lock
+    /// ([`close_off`](Self::close_off), [`close_revoked`](Self::close_revoked),
+    /// [`close_granted`](Self::close_granted), [`close_peer`](Self::close_peer),
+    /// [`close_all`](Self::close_all)): whichever comes second sees what the
+    /// first did, so no path is recorded, nor its face given, once such a
+    /// change returned. Neither may call back into the table.
     pub(crate) fn register(
         &self,
         link: Registration,
         mine: Option<KeyFingerprint>,
-        off: impl FnOnce() -> Option<LinkDetail>,
-    ) -> Result<u64, (CloseReason, LinkDetail)> {
-        let generation = self.register_path(link, mine, off);
+        ended: impl FnOnce() -> Option<(CloseReason, LinkDetail)>,
+        up: impl FnOnce(),
+    ) -> Result<u64, NotRegistered> {
+        let generation = self.register_path(link, mine, ended, up);
         self.lapse_wake.notify_one();
         generation
     }
@@ -309,8 +322,9 @@ impl LinkTable {
         &self,
         link: Registration,
         mine: Option<KeyFingerprint>,
-        off: impl FnOnce() -> Option<LinkDetail>,
-    ) -> Result<u64, (CloseReason, LinkDetail)> {
+        ended: impl FnOnce() -> Option<(CloseReason, LinkDetail)>,
+        up: impl FnOnce(),
+    ) -> Result<u64, NotRegistered> {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let kind = link.path.kind;
         let text = match kind {
@@ -318,9 +332,12 @@ impl LinkTable {
             _ => ALREADY_LINKED,
         };
         let mut live = self.live.lock();
-        if let Some(off) = off() {
-            link.path.handle.close(CloseReason::Asleep, &off.text);
-            return Err((CloseReason::Asleep, off));
+        if link.path.handle.is_closed() {
+            return Err(NotRegistered::Closed);
+        }
+        if let Some((reason, why)) = ended() {
+            link.path.handle.close(reason, &why.text);
+            return Err(NotRegistered::Refused(reason, why));
         }
         let new = LivePath {
             path: link.path,
@@ -341,21 +358,23 @@ impl LinkTable {
                     paths: vec![new],
                 },
             );
+            up();
             return Ok(generation);
         };
         // Only a link registered within `DIAL_RACE_WINDOW` can be the other
         // half of a simultaneous dial; an older one that the same device
         // dials past has been lost on its side (it moved, §17D.3), and the
-        // newer link, proven by the same key, replaces it.
+        // newer link, proven by the same key, replaces it. A closed one is on
+        // its way out of the table, and stays for nobody.
         if existing
             .paths
             .iter()
-            .filter(|p| p.path.kind == kind)
+            .filter(|p| p.path.kind == kind && !p.path.handle.is_closed())
             .filter(|p| p.path.since.elapsed() < DIAL_RACE_WINDOW)
             .any(|p| keeps_existing(p.path.direction, new.path.direction, mine, link.fingerprint))
         {
             new.path.handle.close(CloseReason::Replaced, text);
-            return Err((
+            return Err(NotRegistered::Refused(
                 CloseReason::Replaced,
                 LinkDetail::new(code::LINK_EXISTS, ALREADY_LINKED),
             ));
@@ -383,6 +402,7 @@ impl LinkTable {
             existing.told = link.told;
         }
         existing.paths.push(new);
+        up();
         Ok(generation)
     }
 
@@ -690,6 +710,14 @@ impl LinkTable {
         }
     }
 
+    /// Close every path of the links of `peer`, which was removed, saying `text`.
+    pub(crate) fn close_peer(&self, peer: PeerId, reason: CloseReason, text: &str) {
+        let live = self.live.lock();
+        for link in live.values().filter(|l| l.peer == Some(peer)) {
+            link.close(reason, text);
+        }
+    }
+
     /// Close every path of every link (the device went offline), saying
     /// `text`.
     pub(crate) fn close_all(&self, reason: CloseReason, text: &str) {
@@ -908,25 +936,7 @@ impl LinkTable {
     /// membership still admits stays, losing the routes of that identity
     /// (returned, for the caller to take from the forwarder).
     pub(crate) fn close_revoked(&self, ctx: &Arc<SignedTrustContext>) -> Vec<Dropped> {
-        self.drop_identities(
-            CloseReason::Revoked,
-            |id| {
-                if !id.device.has_prefix(ctx.namespace()) {
-                    return None;
-                }
-                id.certificates
-                    .iter()
-                    .find(|c| ctx.is_revoked(c))
-                    .map(|revoked| {
-                        format!(
-                            "{revoked} is revoked in {} (trust context v{})",
-                            ctx.namespace(),
-                            ctx.version()
-                        )
-                    })
-            },
-            None,
-        )
+        self.drop_identities(CloseReason::Revoked, |id| id.revoked_by(ctx), None)
     }
 
     /// Take from each link the CA endpoints `ended` gives a reason for
@@ -1148,7 +1158,8 @@ impl LinkTable {
             let wanted = joined.wanted(fingerprint, &link.identities);
             for p in &mut link.paths {
                 let path = &mut p.path;
-                let now: Vec<Name> = if path.full && path.kind == PathKind::Link {
+                let routed = path.full && path.kind == PathKind::Link && !path.handle.is_closed();
+                let now: Vec<Name> = if routed {
                     wanted
                         .iter()
                         .filter(|ns| !path.routes.iter().any(|r| r.prefix == **ns))
@@ -1222,7 +1233,7 @@ impl LinkTable {
 
 /// The words a link closed for the loss of its last identity carries: why, that
 /// the link is closed, and (when there is something to do) what to do.
-fn closed_text(why: &str, advice: Option<&str>) -> String {
+pub(crate) fn closed_text(why: &str, advice: Option<&str>) -> String {
     match advice {
         Some(advice) => format!("{why}; this link is closed: {advice}"),
         None => format!("{why}; this link is closed"),

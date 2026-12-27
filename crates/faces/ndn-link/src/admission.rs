@@ -91,6 +91,27 @@ fn first_lapse(leaf: &Certificate, chain: &[Certificate]) -> Option<(Name, Syste
         })
 }
 
+/// The first of `certificates` that `ctx` revokes.
+fn first_revoked<'a>(certificates: &'a [Name], ctx: &SignedTrustContext) -> Option<&'a Name> {
+    certificates.iter().find(|c| ctx.is_revoked(c))
+}
+
+impl Identity {
+    /// Why this identity is none under `ctx`: it revokes the certificate, or an issuer of it.
+    pub(crate) fn revoked_by(&self, ctx: &SignedTrustContext) -> Option<String> {
+        if !self.device.has_prefix(ctx.namespace()) {
+            return None;
+        }
+        first_revoked(&self.certificates, ctx).map(|revoked| {
+            format!(
+                "{revoked} is revoked in {} (trust context v{})",
+                ctx.namespace(),
+                ctx.version()
+            )
+        })
+    }
+}
+
 /// What one certificate chain a peer sent establishes.
 pub(crate) enum Identified {
     /// A device of a namespace this device holds, or of one whose root
@@ -162,18 +183,15 @@ impl CaHolding {
                 self.endpoint
             ));
         }
-        self.certificates
-            .iter()
-            .find(|c| ctx.is_revoked(c))
-            .map(|revoked| {
-                format!(
-                    "the CA certificate {revoked} is revoked in {} (trust context v{}), so the \
-                     link routes {} no longer",
-                    ctx.namespace(),
-                    ctx.version(),
-                    self.endpoint
-                )
-            })
+        first_revoked(&self.certificates, ctx).map(|revoked| {
+            format!(
+                "the CA certificate {revoked} is revoked in {} (trust context v{}), so the \
+                 link routes {} no longer",
+                ctx.namespace(),
+                ctx.version(),
+                self.endpoint
+            )
+        })
     }
 }
 

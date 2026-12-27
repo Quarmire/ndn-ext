@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use bytes::Bytes;
@@ -109,8 +109,8 @@ impl Entry {
 struct Session {
     /// The other device's key.
     peer: KeyFingerprint,
-    /// Told when the direct path of the punch is admitted.
-    up: Option<oneshot::Sender<LinkHandle>>,
+    /// Told when the direct path of the punch is up, or why the one it took did not come up.
+    up: Option<oneshot::Sender<Result<LinkHandle, LinkDetail>>>,
     /// A path of the punch was admitted: further ones are closed.
     claimed: bool,
     /// When this device began it.
@@ -157,8 +157,8 @@ pub(crate) struct Direct {
     per_key: Mutex<HashMap<KeyFingerprint, Bucket>>,
     pub(crate) probes_sent: AtomicU64,
     pub(crate) refused: AtomicU64,
-    /// Punch again now (the network changed).
-    kicked: Arc<Notify>,
+    /// Counts the calls to punch again now (the network or a mode changed).
+    kicked: watch::Sender<u64>,
     /// The punches again after a network change that run, by the other
     /// device's key: how each ended, once it did.
     repunches: Mutex<HashMap<KeyFingerprint, watch::Receiver<Option<Repunched>>>>,
@@ -177,7 +177,7 @@ impl Default for Direct {
             per_key: Mutex::new(HashMap::new()),
             probes_sent: AtomicU64::new(0),
             refused: AtomicU64::new(0),
-            kicked: Arc::new(Notify::new()),
+            kicked: watch::channel(0).0,
             repunches: Mutex::new(HashMap::new()),
             traffic: Mutex::new(HashMap::new()),
         }
@@ -187,7 +187,7 @@ impl Default for Direct {
 impl Direct {
     /// Punch again now, whatever the backoff.
     pub(crate) fn kick(&self) {
-        self.kicked.notify_waiters();
+        self.kicked.send_modify(|kicks| *kicks += 1);
     }
 
     /// A direct path to `key` carried traffic until now.
@@ -229,15 +229,24 @@ impl Direct {
         }
     }
 
-    /// The direct path of `session` is admitted.
+    /// The direct path of `session` is up.
     pub(crate) fn path_up(&self, session: &PathSession, handle: &LinkHandle) {
-        if let Some(tx) = self
+        self.end(session, Ok(handle.clone()));
+    }
+
+    /// The direct path that claimed `session` did not come up, for `why`: the punch is over.
+    pub(crate) fn path_lost(&self, session: &PathSession, why: LinkDetail) {
+        self.end(session, Err(why));
+    }
+
+    fn end(&self, session: &PathSession, how: Result<LinkHandle, LinkDetail>) {
+        let up = self
             .sessions
             .lock()
             .get_mut(session)
-            .and_then(|s| s.up.take())
-        {
-            let _ = tx.send(handle.clone());
+            .and_then(|s| s.up.take());
+        if let Some(tx) = up {
+            let _ = tx.send(how);
         }
     }
 
@@ -522,13 +531,16 @@ impl Links {
 
     /// One round of the direct-path loop of `target`, punched through
     /// `relay`: wait while a direct path is up, or punch one; how long to
-    /// wait before the next round.
+    /// wait before the next round. `kicks` has seen the kicks this round
+    /// takes account of: one that comes later is of the next round.
     async fn direct_round(
         self: &Arc<Self>,
         target: &Target,
         relay: PeerId,
         backoff: &mut Backoff,
+        kicks: &mut watch::Receiver<u64>,
     ) -> Duration {
+        kicks.mark_unchanged();
         let whom = target.whom;
         let relay_label = self.peers.label(relay);
         if let Some(id) = target.peer {
@@ -559,6 +571,8 @@ impl Links {
                 () = self.cancel.cancelled() => return Duration::ZERO,
                 why = path.closed() => why,
             };
+            // The kicks while the path was up were not for a punch.
+            kicks.mark_unchanged();
             if path.datagrams() > 0 {
                 self.direct.carried(key);
             }
@@ -1526,7 +1540,7 @@ impl Links {
                     () = &mut probe, if probing => probing = false,
                     () = &mut listen => {}
                     up = &mut up_rx => match up {
-                        Ok(path) => return Ok(path),
+                        Ok(how) => return how,
                         Err(_) => return Err(last.unwrap_or_else(|| LinkDetail::new(code::PUNCH_ENDED, "the punch ended"))),
                     },
                     dialed = &mut dial, if dialing => match dialed {
@@ -1695,6 +1709,9 @@ async fn punch_loop(
     stop: CancellationToken,
 ) {
     let mut backoff = Backoff::direct();
+    let Some(mut kicks) = links.upgrade().map(|l| l.direct.kicked.subscribe()) else {
+        return;
+    };
     loop {
         let Some(this) = links.upgrade() else { return };
         let cancel = this.cancel.clone();
@@ -1715,10 +1732,8 @@ async fn punch_loop(
         let wait = tokio::select! {
             biased;
             () = stop.cancelled() => return,
-            wait = this.direct_round(&target, relay, &mut backoff) => wait,
+            wait = this.direct_round(&target, relay, &mut backoff, &mut kicks) => wait,
         };
-        let kick = Arc::clone(&this.direct.kicked);
-        let kicked = kick.notified();
         drop(this);
         if wait == Duration::MAX {
             return;
@@ -1727,7 +1742,7 @@ async fn punch_loop(
             biased;
             () = cancel.cancelled() => return,
             () = stop.cancelled() => return,
-            () = kicked => backoff.reset(),
+            Ok(()) = kicks.changed() => backoff.reset(),
             () = tokio::time::sleep(wait) => {}
         }
     }

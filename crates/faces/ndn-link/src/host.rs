@@ -96,7 +96,9 @@ pub trait FaceSink: Send + Sync + 'static {
 
     /// Run an admitted link's face until `cancel` (or until the link ends,
     /// when [`remove_face`](Self::remove_face) follows). A link face is
-    /// persistent: only its link's end removes it.
+    /// persistent: only its link's end removes it. Called, as
+    /// [`add_routes`](Self::add_routes) is, with the link table locked: it
+    /// must not call back into [`Links`](crate::Links).
     fn add_face(&self, face: Face, cancel: CancellationToken);
 
     /// The link of `face` ended.

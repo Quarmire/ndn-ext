@@ -144,10 +144,7 @@ impl Links {
         {
             self.dismissed.lock().insert(peer.label.clone());
         }
-        self.drop_peer(
-            id,
-            "this device no longer uses this link (the host removed it)",
-        );
+        self.drop_peer(id, REMOVED);
     }
 
     /// Change when peer `id`'s link is up. Turned [`Off`](LinkMode::Off), the device has no link, whoever made or makes
@@ -554,6 +551,9 @@ pub(crate) fn activity(handle: &ndn_face_quic::LinkHandle, side_routed: bool) ->
     let side = handle.side_stats();
     datagrams + side.stream_tx_bytes + side.stream_rx_bytes
 }
+
+/// What both devices are told of a link of a peer that was removed on this one.
+pub(crate) const REMOVED: &str = "this device no longer uses this link (the host removed it)";
 
 /// What both devices are told of a link that is off on this one.
 pub(crate) const TURNED_OFF: &str = "this device turned its link off; it links again when asked";
