@@ -301,6 +301,7 @@ jobs:
           security list-keychains -d user -s "$KC"
           security default-keychain -d user -s "$KC"
       - name: real keychain tests
+        timeout-minutes: 5
         env:
           NDN_KEYCHAIN_PRIVATE_KEYCHAIN: ${{ runner.temp }}/ndn-ci.keychain-db
         # A failure's last lines go into an annotation, which can be read

@@ -83,6 +83,10 @@ fn a_locked_collection_is_locked_not_unreachable() {
     let keychain = OsKeychain::new();
     let at = entry("locked");
     keychain.put(&at, &Zeroizing::new([1u8; 32])).unwrap();
+    // A locked keychain asks its user to unlock it; here nobody can answer.
+    #[cfg(target_os = "macos")]
+    let _no_prompts =
+        security_framework::os::macos::keychain::SecKeychain::disable_user_interaction().unwrap();
     lock_the_default_keychain();
     let locked = |r: Result<(), KeeperError>| match r {
         Err(KeeperError::Locked { .. }) => {}
