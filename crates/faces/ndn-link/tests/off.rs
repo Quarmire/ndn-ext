@@ -922,7 +922,17 @@ async fn a_device_turned_off_is_not_held_for() {
     until("bob links", || linked(&relay, &bob)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     bob.links.disconnect(to_relay);
-    until("bob sleeps", asleep).await;
+    // Fails about once in 2,000 runs of this file, for a reason not known: it says what each side sees then.
+    let start = Instant::now();
+    while !asleep() {
+        assert!(
+            start.elapsed() < LONG,
+            "bob does not sleep at the relay, which sees {:#?}\nand bob {:#?}",
+            relay.links.report(),
+            bob.links.report()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let id = relay.links.add_peer(entry(&bob, None, LinkMode::Off));
     until("turned off, he is held for no more", || !asleep()).await;
 
