@@ -440,10 +440,12 @@ mod linux {
                     Ok(got) => Ok(got.bytes),
                     Err(notice) => Err(format!("{notice:?}")),
                 },
-                Items::Core(items) => match items.next().await.expect("it goes on") {
-                    Ok(ndn_channel::Got::Live(m)) => Ok(m.bytes),
-                    Ok(_) => Err("kept".into()),
-                    Err(notice) => Err(format!("{notice:?}")),
+                Items::Core(items) => match items.next().await {
+                    Some(Ok(ndn_channel::Got::Live(m))) => Ok(m.bytes),
+                    Some(Ok(_)) => Err("kept".into()),
+                    Some(Err(notice)) => Err(format!("{notice:?}")),
+                    // The world is taken down, the forwarder first.
+                    None => std::process::exit(0),
                 },
             }
         }
