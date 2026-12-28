@@ -582,6 +582,7 @@ mod tests {
         let net = net().await;
         let public = net.router.public_key().unwrap();
         let wire = DataBuilder::new((*net.router_cert.name).clone(), &public)
+            .content_type(ndn_packet::meta_info::ContentType::Key)
             .sign_with_sync(&*net.root)
             .unwrap();
         let endless = Certificate::decode(&Data::decode(wire).unwrap()).unwrap();
