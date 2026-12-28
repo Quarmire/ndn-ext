@@ -14,6 +14,7 @@
 //! | `idle` | nothing is sent: sleeps a second of each process, with no channel and with ten |
 //! | `stop` | `Reliable`, 1 KiB each ms, two readers; one is stopped (`SIGSTOP`) for 15 s: how long the other hears nothing |
 //! | `slow` | `Reliable`, 64 KiB (a frame each) every 10 ms, two readers; one takes a message each 1.5 s for 30 s: what the other gets |
+//! | `memory` | 1 KiB as fast as it is taken, for 60 s, two readers, one of them stopped all the time: what that one shares with the forwarder, and each process's own memory every 5 s |
 //!
 //! Arguments are `key=value`: `rows`, `ways`, `readers` (`1,4`), `sizes` (`64,1024`), `gaps`
 //! (`1,8,16,100`), `scale` (1.0: the length of the paced runs). Times are one way, by
@@ -714,6 +715,46 @@ mod linux {
         }
     }
 
+    impl Kid {
+        fn proc(&self, file: &str) -> String {
+            let path = format!("/proc/{}/{file}", self.p.id());
+            std::fs::read_to_string(path).expect("it runs")
+        }
+
+        /// Its own memory (MiB): what it shares with nobody and is no file.
+        fn own(&self) -> f64 {
+            let text = self.proc("status");
+            let own = text.lines().find_map(|l| l.strip_prefix("RssAnon:"));
+            kib(own.expect("this kernel tells it")) / 1024.0
+        }
+
+        /// The shared memory it maps (MiB): all of it, and what of it was touched.
+        fn shares(&self) -> [f64; 2] {
+            let (mut all, mut shared) = ([0.0; 2], false);
+            for line in self.proc("smaps").lines() {
+                match line.split_once(':') {
+                    Some(("Size", n)) if shared => all[0] += kib(n) / 1024.0,
+                    Some(("Rss", n)) if shared => all[1] += kib(n) / 1024.0,
+                    // The first line of a mapping: its addresses, …, its file.
+                    _ if line.contains('-') => shared = line.contains("/memfd:"),
+                    _ => {}
+                }
+            }
+            all
+        }
+
+        fn signal(&self, signal: libc::c_int) {
+            // SAFETY: a child of this process that was not waited for.
+            unsafe { libc::kill(self.p.id() as libc::pid_t, signal) };
+        }
+    }
+
+    /// `n` of `  <n> kB`.
+    fn kib(text: &str) -> f64 {
+        let n = text.split_whitespace().next();
+        n.and_then(|n| n.parse().ok()).expect("a number")
+    }
+
     impl Drop for Kid {
         fn drop(&mut self) {
             let _ = self.p.kill();
@@ -898,6 +939,7 @@ mod linux {
                 "idle" => idle(&ways),
                 "stop" => stop(&ways),
                 "slow" => slow(&ways),
+                "memory" => memory(&ways),
                 other => panic!("no row {other}"),
             }
         }
@@ -1014,6 +1056,36 @@ mod linux {
                     part(1, 1),
                     part(2, 1),
                     cpu / 1e7,
+                    load()
+                );
+            }
+        }
+    }
+
+    fn memory(ways: &[String]) {
+        println!(
+            "\n| memory | mode | the stopped one shares MiB: mapped, touched | own MiB after 5, 10, … 60 s: forwarder | sender | the other reader | load |"
+        );
+        println!("|---|---|---|---|---|---|---|");
+        for way in ways {
+            for reliable in [false, true] {
+                let mut w = World::new(way, 2, 1);
+                w.kids[3].signal(libc::SIGSTOP);
+                w.kids[1].say(&format!("RUN 1 {} 1024 0 0 65000", u8::from(reliable)));
+                let mut own = [const { Vec::new() }; 3];
+                for _ in 0..12 {
+                    std::thread::sleep(Duration::from_secs(5));
+                    for (own, kid) in own.iter_mut().zip(&w.kids) {
+                        own.push(format!("{:.1}", kid.own()));
+                    }
+                }
+                let [mapped, touched] = w.kids[3].shares();
+                println!(
+                    "| {way} | {} | {mapped:.1}, {touched:.1} | {} | {} | {} | {} |",
+                    if reliable { "Reliable" } else { "Latest" },
+                    own[0].join(" "),
+                    own[1].join(" "),
+                    own[2].join(" "),
                     load()
                 );
             }
