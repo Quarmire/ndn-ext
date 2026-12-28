@@ -1,5 +1,5 @@
-//! jl1–jl7 and jl10–jl12 of ndn-rs join.md: collections over real links. Bob and Carol know only
-//! Alice's laptop, and link with nobody else.
+//! jl1–jl12 of ndn-rs join.md: collections over real links. Bob and Carol know only Alice's
+//! laptop, and link with nobody else.
 
 mod people;
 mod world;
@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use futures::StreamExt;
+use ndn_app::EngineAppExt;
+use ndn_channel::{Channels, Got, Items, Mode, Select};
 use ndn_join::{PolicyId, Role, folder_of, group_of};
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_packet::{Data, Name, NameComponent};
@@ -420,6 +423,167 @@ async fn jl7_copies_bring_everything_without_the_ways() {
         for v in of {
             d.gets(v, LONG).await;
         }
+    }
+}
+
+/// Everything live and kept in `p`, as a device's program is told of it.
+async fn listens(channels: &Arc<Channels>, p: &PolicyId) -> Items {
+    let all = Select::Prefix(Name::root());
+    channels.at(p).get(all).await.unwrap()
+}
+
+/// `sender` sends numbers, from 0 on, until `to` was given twenty: from the first on it is given
+/// every one, in order.
+async fn hear(sender: &Dev, channels: &Arc<Channels>, p: &PolicyId, to: &mut Items) {
+    const MORE: u32 = 20;
+    let path: Name = "/count".parse().unwrap();
+    let sends = async {
+        for i in 0u32.. {
+            let word = Bytes::copy_from_slice(&i.to_be_bytes());
+            let sent = channels.at(p).emit(&path, word, Mode::Reliable).await;
+            sent.unwrap();
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let hears = async {
+        let mut last = None;
+        let mut heard = 0;
+        while heard < MORE {
+            let Some(Ok(got)) = to.next().await else {
+                panic!("the stream ended or lagged");
+            };
+            let Got::Live(m) = got else { continue };
+            if m.device != sender.name() {
+                continue;
+            }
+            let i = u32::from_be_bytes(m.bytes[..].try_into().unwrap());
+            assert_eq!(last.map_or(i, |l: u32| l + 1), i, "none lost, none twice");
+            (last, heard) = (Some(i), heard + 1);
+        }
+    };
+    tokio::select! {
+        () = hears => {}
+        () = sends => {}
+        () = sleep(LONG) => panic!("{} isn't heard", sender.name()),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jl8_guests_hear_each_other_through_the_laptop() {
+    for validates in [false, true] {
+        let setup = Setup {
+            validates,
+            ..Setup::default()
+        };
+        let w = World::new().await;
+        let laptop = w.device_with("/alice", "laptop", setup).await;
+        let p = laptop.collection("photos", false).await;
+        let bob = lets_in_with(&laptop, &p, "/bob", "phone", Role::Write, setup).await;
+        let carol = lets_in_with(&laptop, &p, "/carol", "d", Role::Write, setup).await;
+        // Each knows the other is in.
+        let (his, hers) = (bob.write(&p, "his").await, carol.write(&p, "hers").await);
+        bob.gets(&hers, LONG).await;
+        carol.gets(&his, LONG).await;
+        let (b, c) = (bob.channels().await, carol.channels().await);
+        let (mut at_bob, mut at_carol) = (listens(&b, &p).await, listens(&c, &p).await);
+        hear(&bob, &b, &p, &mut at_carol).await;
+        hear(&carol, &c, &p, &mut at_bob).await;
+    }
+}
+
+/// The tablet made no code and used none, and links with the laptop alone, as Bob does.
+#[tokio::test(flavor = "multi_thread")]
+async fn jl9_the_owners_other_device_and_a_guest() {
+    let w = World::new().await;
+    let laptop = w.device("/alice", "laptop").await;
+    let tablet = w.device("/alice", "tablet").await;
+    tablet.dial(&laptop).await;
+    let p = laptop.collection("photos", false).await;
+    tablet.notices.join(&p).await.unwrap();
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Write).await;
+    let (his, hers) = (bob.write(&p, "his").await, tablet.write(&p, "hers").await);
+    bob.gets(&hers, LONG).await;
+    tablet.gets(&his, LONG).await;
+    let (b, t) = (bob.channels().await, tablet.channels().await);
+    let (mut at_bob, mut at_tablet) = (listens(&b, &p).await, listens(&t, &p).await);
+    hear(&bob, &b, &p, &mut at_tablet).await;
+    hear(&tablet, &t, &p, &mut at_bob).await;
+}
+
+/// Three of Alice's devices, each linked with the others, and Bob gone: what is asked of him comes
+/// to each of them once at most, and nobody answers. Her television, a guest device linked with all three, would
+/// answer for him, and isn't asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn jl9_asks_for_somebody_gone_end() {
+    let w = World::new().await;
+    let laptop = w.device("/alice", "laptop").await;
+    let tablet = w.device("/alice", "tablet").await;
+    let desktop = w.device("/alice", "desktop").await;
+    let tv = w.device("/alice", "tv").await;
+    let hers = [&laptop, &tablet, &desktop];
+    for (a, b) in [
+        (&tablet, &laptop),
+        (&desktop, &laptop),
+        (&desktop, &tablet),
+        (&tv, &laptop),
+        (&tv, &tablet),
+        (&tv, &desktop),
+    ] {
+        a.dial(b).await;
+    }
+    let p = laptop.collection("photos", false).await;
+    for d in [&tablet, &desktop] {
+        d.notices.join(&p).await.unwrap();
+    }
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Write).await;
+    let his = bob.write(&p, "his").await;
+    for d in hers {
+        d.gets(&his, LONG).await;
+    }
+    let object = made_up("/bob");
+    for (d, to) in [(&tablet, &laptop), (&desktop, &laptop)] {
+        let face = d.face(to.key).unwrap();
+        until("a way to Bob", LONG, async || {
+            let fib = d.engine.fib();
+            fib.lpm(&object)
+                .is_some_and(|e| e.nexthops.iter().any(|h| h.face_id == face))
+        })
+        .await;
+    }
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let mine = tv.name().encode_to_tlv();
+    tv.answer(n("/bob"), move |i| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Some(DataBuilder::new((*i.name).clone(), &mine).sign_digest_sha256())
+    })
+    .await;
+    bob.links.shutdown().await.unwrap();
+    until("Bob is gone", LONG, async || !laptop.linked(bob.key)).await;
+
+    let came = || hers.map(|d| d.interests_over_links());
+    let before = came();
+    const EACH: u64 = 5;
+    let asks = hers.iter().enumerate().flat_map(|(k, d)| {
+        let object = &object;
+        (0..EACH as u8).map(move |i| async move {
+            let ask = InterestBuilder::new(object.clone().append([k as u8, i]))
+                .lifetime(Duration::from_secs(2));
+            let mut consumer = d.engine.app_consumer(d.cancel.child_token());
+            let got = consumer.fetch_with(ask).await;
+            assert!(got.is_err(), "{} was given {got:?}", d.name());
+        })
+    });
+    futures::future::join_all(asks).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "a guest device is asked");
+    // Once each at most, beside what their groups say meanwhile.
+    for (b, a) in before.into_iter().zip(came()) {
+        assert!(
+            a - b < 2 * 3 * EACH,
+            "{} asks came {} times",
+            3 * EACH,
+            a - b
+        );
     }
 }
 

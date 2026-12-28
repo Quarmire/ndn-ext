@@ -4,12 +4,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use ndn_access::{Access, Admission, LocalOpener, PersonKeys, Sealed, ValidatorPersonKeys};
 use ndn_app::{EngineAppExt, Node, ServeGuard};
+use ndn_channel::{Channels, LocalCore};
 use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
 use ndn_face_quic::{KeyFingerprint, LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
 use ndn_join::{
@@ -80,7 +82,15 @@ impl World {
     pub async fn new() -> World {
         let mut all = BTreeMap::new();
         for (name, devices) in [
-            ("/alice", &[("admin", "laptop"), ("member", "tablet")][..]),
+            (
+                "/alice",
+                &[
+                    ("admin", "laptop"),
+                    ("member", "tablet"),
+                    ("member", "desktop"),
+                    ("guest", "tv"),
+                ][..],
+            ),
             ("/bob", &[("member", "phone")]),
             ("/carol", &[("member", "d")]),
             ("/mallory", &[("member", "d")]),
@@ -177,6 +187,8 @@ pub struct Dev {
     pub access: Arc<Access>,
     pub notices: Arc<Notices>,
     pub joins: Arc<Joins>,
+    signer: Arc<dyn PacketSigner>,
+    validator: Arc<Validator>,
     node: Node,
     serving: Mutex<Vec<ServeGuard>>,
     pub cancel: CancellationToken,
@@ -588,9 +600,9 @@ impl Dev {
             policy: Arc::clone(&policy),
             access: Arc::clone(&access),
             objects: Arc::clone(&objects),
-            signer,
+            signer: Arc::clone(&signer),
             notices: Arc::clone(&notices),
-            validator,
+            validator: Arc::clone(&validator),
             keys,
             app: engine.app_node(cancel.child_token()),
             records: disk(3),
@@ -617,6 +629,8 @@ impl Dev {
             access,
             notices,
             joins,
+            signer,
+            validator,
             node,
             serving: Mutex::default(),
             _stop: cancel.clone().drop_guard(),
@@ -650,6 +664,33 @@ impl Dev {
 
     pub fn name(&self) -> Name {
         self.kept.key.device()
+    }
+
+    /// How many Interests came to the device over its links.
+    pub fn interests_over_links(&self) -> u64 {
+        let faces: Vec<FaceId> = (self.links.report().links.iter())
+            .flat_map(|l| l.paths.iter().map(|p| p.face))
+            .collect();
+        let states = self.engine.face_states();
+        let of = faces.iter().filter_map(|f| states.get(f));
+        of.map(|s| s.counters.in_interests.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    /// The device's live channels: once for each device.
+    pub async fn channels(&self) -> Arc<Channels> {
+        let core = LocalCore::new(
+            Arc::clone(&self.policy),
+            Arc::clone(&self.access),
+            Arc::clone(&self.objects),
+            Arc::clone(&self.notices),
+            Arc::clone(&self.validator),
+            self.kept.key.name.clone(),
+        );
+        let face = self.engine.app_face(self.cancel.child_token()).connection;
+        let signer = Arc::clone(&self.signer);
+        let channels = Channels::open(core, signer, face, self.name(), clock).await;
+        channels.unwrap()
     }
 
     /// The device's programs and forwarder hold `person` already.

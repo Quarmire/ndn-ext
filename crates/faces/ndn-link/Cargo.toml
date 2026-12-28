@@ -83,6 +83,7 @@ ndn-invite = { workspace = true }
 # tests/collections.rs: what a device with collections runs beside its links.
 ndn-join    = { workspace = true }
 ndn-access  = { path = "../../../../ndn-rs/crates/app/ndn-access" }
+ndn-channel = { path = "../../../../ndn-rs/crates/app/ndn-channel" }
 ndn-notice  = { path = "../../../../ndn-rs/crates/app/ndn-notice" }
 ndn-object  = { path = "../../../../ndn-rs/crates/app/ndn-object" }
 ndn-policy  = { path = "../../../../ndn-rs/crates/app/ndn-policy" }
