@@ -106,9 +106,9 @@ pub use membership::{
 };
 pub use message::{
     CHANNEL_CAPS_V1, CloseReason, DEPARTURES_MAX, Departure, FOLLOW_DEPTH_MAX, FOLLOW_SPACE_MAX,
-    FOLLOWS_OCTETS_MAX, LINK_PROTOCOL_VERSION, LinkHello, LinkVerdict, PathSession, Presence,
-    PresentDevice, Reachability, WAKE_TOKEN_MAX, check_followed_group, decode_udp_address,
-    encode_udp_address,
+    GROUPS_BEFORE, LINK_PROTOCOL_VERSION, LinkHello, LinkVerdict, PathSession, Presence,
+    PresentDevice, ROUTES_MANY_GROUPS, Reachability, WAKE_TOKEN_MAX, check_followed_group,
+    decode_udp_address, encode_udp_address,
 };
 pub use probe::{PROBE_LEN, ProbeWatch, decode_probe, encode_probe};
 pub use scope::{

@@ -4079,6 +4079,12 @@ mod tests {
         // such relay, or one with `routes` of its own (it routes those and no
         // more), is told nothing.
         assert_eq!(judge.told_follows(&user), Some(Vec::new()));
+        // Its own first: an older relay takes only the first ones.
+        *world.followed_groups.lock() = vec![n("/B/32=sync/doc"), n("/a/32=sync/doc")];
+        assert_eq!(
+            judge.told_follows(&user),
+            Some(vec![n("/a/32=sync/doc"), n("/B/32=sync/doc")])
+        );
         *world.followed_groups.lock() = vec![n("/b/32=sync/doc")];
         assert_eq!(judge.told_follows(&user), Some(vec![n("/b/32=sync/doc")]));
         assert_eq!(
@@ -4099,6 +4105,20 @@ mod tests {
             }),
             None
         );
+    }
+
+    /// An older relay routes the first 32 groups without a word: the device
+    /// says so, naming how many are left out.
+    #[test]
+    fn a_relay_that_routes_fewer_groups_than_told_is_named() {
+        use crate::relays::routes_too_few;
+        use ndn_face_quic::{CHANNEL_CAPS_V1, LinkHello};
+        let told: Vec<Name> = (0..35).map(|i| n(&format!("/x/32=sync/{i}"))).collect();
+        let why = routes_too_few(&told, CHANNEL_CAPS_V1).unwrap();
+        assert!(why.contains(": 3 of") && why.contains("update"), "{why}");
+        assert_eq!(routes_too_few(&told[..32], CHANNEL_CAPS_V1), None);
+        let of_now = LinkHello::default().channel_caps;
+        assert_eq!(routes_too_few(&told, of_now), None);
     }
 
     /// A listed relay serves a namespace it does not hold by its root key:

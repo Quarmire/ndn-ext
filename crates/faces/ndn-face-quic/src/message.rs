@@ -22,7 +22,8 @@
 //! each of at most [`FOLLOW_DEPTH_MAX`] components, see
 //! [`check_followed_group`]); `ChannelCaps` is a bit set of what the sender
 //! can carry besides NDN packets (bit 0: channel frames, version 1, see
-//! [`CHANNEL_CAPS_V1`]), always sent; a sender that predates it sends none,
+//! [`CHANNEL_CAPS_V1`]; bit 1: it routes all the followed groups a hello
+//! names, see [`ROUTES_MANY_GROUPS`]), always sent; a sender that predates it sends none,
 //! which a receiver reads as no capability, and a side sends no channel frame
 //! to a peer that did not advertise it;
 //! `LinkVerdict = 0x0452 { EnrollmentLink 0x0454 { Name* }? }` — admitted;
@@ -55,7 +56,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use bytes::Bytes;
 use ndn_packet::Name;
-use ndn_security::FOLLOWED_GROUPS_MAX;
+use ndn_security::{FOLLOWED_GROUPS_MAX, FOLLOWED_OCTETS_MAX};
 use ndn_tlv::{TlvWriter, read_varu64};
 
 use crate::key::KeyFingerprint;
@@ -83,9 +84,15 @@ pub(crate) const CHANNEL_CAPS: u64 = 0x044E;
 /// per direction, version 1.
 pub const CHANNEL_CAPS_V1: u8 = 0x01;
 
-/// Most octets of the names in a hello's `Follows` (a sender names no more):
-/// the hello has to hold the certificates too, within one link message.
-pub const FOLLOWS_OCTETS_MAX: usize = MAX_MESSAGE / 2;
+/// Bit 1 of `ChannelCaps`: as a relay, the sender routes up to
+/// [`FOLLOWED_GROUPS_MAX`] of the groups a hello names. One without it
+/// routes the first [`GROUPS_BEFORE`] and says nothing of the rest.
+pub const ROUTES_MANY_GROUPS: u8 = 0x02;
+/// The followed groups a relay without [`ROUTES_MANY_GROUPS`] routes.
+pub const GROUPS_BEFORE: usize = 32;
+
+// A hello has to hold the certificates beside the groups.
+const _: () = assert!(FOLLOWED_OCTETS_MAX <= MAX_MESSAGE / 2);
 /// Most components of a followed group's name: a longer name is malformed in
 /// a hello. A group is `<owner>/32=sync/<space>`: an owner namespace of at
 /// most 8 components (the bound a followed namespace had), the keyword, and
@@ -137,7 +144,7 @@ pub struct LinkHello {
     /// the connection as that direct path).
     pub direct_path: Option<PathSession>,
     /// `ChannelCaps`: a bit set of what the sender carries besides NDN
-    /// packets ([`CHANNEL_CAPS_V1`]). The default hello claims what this
+    /// packets ([`CHANNEL_CAPS_V1`], [`ROUTES_MANY_GROUPS`]). The default hello claims what this
     /// implementation speaks; a decoded hello has no bit for a sender that
     /// predates the field. Only a link whose two hellos both have the bit
     /// carries channel frames.
@@ -151,7 +158,7 @@ impl Default for LinkHello {
             memberships: Vec::new(),
             follows: Vec::new(),
             direct_path: None,
-            channel_caps: CHANNEL_CAPS_V1,
+            channel_caps: CHANNEL_CAPS_V1 | ROUTES_MANY_GROUPS,
         }
     }
 }
@@ -219,7 +226,7 @@ pub fn check_followed_group(name: &Name) -> Result<(), String> {
 
 impl LinkHello {
     /// What a hello says: at most [`FOLLOWED_GROUPS_MAX`] of `follows` in at
-    /// most [`FOLLOWS_OCTETS_MAX`], the ones that are followable groups
+    /// most [`FOLLOWED_OCTETS_MAX`], the ones that are followable groups
     /// ([`check_followed_group`]; a sender never makes its own hello
     /// malformed).
     pub(crate) fn encode(&self) -> Bytes {
@@ -241,7 +248,7 @@ impl LinkHello {
                 .map(Name::encode_to_tlv)
                 .take_while(|wire| {
                     octets += wire.len();
-                    octets <= FOLLOWS_OCTETS_MAX
+                    octets <= FOLLOWED_OCTETS_MAX
                 })
                 .collect();
             if !follows.is_empty() {
@@ -908,14 +915,14 @@ mod tests {
         }
         .encode();
         // The vector of ndn-link.md §19.21: Follows 0x0456 { /a/32=sync/x,
-        // /b/c/32=sync/y/z } after the version, then ChannelCaps 0x044E 01.
+        // /b/c/32=sync/y/z } after the version, then ChannelCaps 0x044E 03.
         assert_eq!(
             wire.as_ref(),
             [
                 0xFD, 0x04, 0x50, 0x30, 0xFD, 0x04, 0x51, 0x01, 0x01, 0xFD, 0x04, 0x56, 0x22, 0x07,
                 0x0C, 0x08, 0x01, 0x61, 0x20, 0x04, 0x73, 0x79, 0x6E, 0x63, 0x08, 0x01, 0x78, 0x07,
                 0x12, 0x08, 0x01, 0x62, 0x08, 0x01, 0x63, 0x20, 0x04, 0x73, 0x79, 0x6E, 0x63, 0x08,
-                0x01, 0x79, 0x08, 0x01, 0x7A, 0xFD, 0x04, 0x4E, 0x01, 0x01
+                0x01, 0x79, 0x08, 0x01, 0x7A, 0xFD, 0x04, 0x4E, 0x01, 0x03
             ]
         );
         // 0x0456 is even and above 31: a receiver that does not know it skips it.
@@ -1050,7 +1057,7 @@ mod tests {
             wire.as_ref(),
             [
                 0xFD, 0x04, 0x50, 0x16, 0xFD, 0x04, 0x51, 0x01, 0x01, 0xFD, 0x04, 0x5A, 0x08, 1, 2,
-                3, 4, 5, 6, 7, 8, 0xFD, 0x04, 0x4E, 0x01, 0x01
+                3, 4, 5, 6, 7, 8, 0xFD, 0x04, 0x4E, 0x01, 0x03
             ]
         );
     }
@@ -1064,14 +1071,14 @@ mod tests {
         assert_eq!(
             wire.as_ref(),
             [
-                0xFD, 0x04, 0x50, 0x0A, 0xFD, 0x04, 0x51, 0x01, 0x01, 0xFD, 0x04, 0x4E, 0x01, 0x01
+                0xFD, 0x04, 0x50, 0x0A, 0xFD, 0x04, 0x51, 0x01, 0x01, 0xFD, 0x04, 0x4E, 0x01, 0x03
             ]
         );
         assert!(skippable(CHANNEL_CAPS));
         let (_, start, end) = split_tlv(&wire).unwrap();
         assert_eq!(
             LinkHello::decode(&wire[start..end]).unwrap().channel_caps,
-            CHANNEL_CAPS_V1
+            CHANNEL_CAPS_V1 | ROUTES_MANY_GROUPS
         );
         // Always encoded, even when it claims nothing.
         let none = LinkHello {
@@ -1084,8 +1091,8 @@ mod tests {
         let older = [0xFD, 0x04, 0x51, 0x01, 0x01];
         assert_eq!(LinkHello::decode(&older).unwrap().channel_caps, 0);
         // Bits beyond the ones this side knows are kept, not an error.
-        let future = [0xFD, 0x04, 0x51, 0x01, 0x01, 0xFD, 0x04, 0x4E, 0x01, 0x03];
-        assert_eq!(LinkHello::decode(&future).unwrap().channel_caps, 0x03);
+        let future = [0xFD, 0x04, 0x51, 0x01, 0x01, 0xFD, 0x04, 0x4E, 0x01, 0x07];
+        assert_eq!(LinkHello::decode(&future).unwrap().channel_caps, 0x07);
         // Not one octet: malformed.
         for bad in [
             &[0xFD, 0x04, 0x51, 0x01, 0x01, 0xFD, 0x04, 0x4E, 0x00][..],

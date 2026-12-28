@@ -31,10 +31,10 @@
 
 use std::sync::Arc;
 
-use ndn_face_quic::{CloseReason, FOLLOWS_OCTETS_MAX, KeyFingerprint};
+use ndn_face_quic::{CloseReason, GROUPS_BEFORE, KeyFingerprint, ROUTES_MANY_GROUPS};
 use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::Name;
-use ndn_security::FOLLOWED_GROUPS_MAX;
+use ndn_security::{FOLLOWED_GROUPS_MAX, FOLLOWED_OCTETS_MAX};
 
 use crate::admission::Judge;
 use crate::links::Links;
@@ -409,8 +409,9 @@ impl Judge<'_> {
     /// The space groups this device tells the peer `peer` in its hello, when
     /// it uses it as a relay that routes what it follows over its link (a
     /// relay with `routes` of its own routes those and no more): the groups
-    /// the host gave [`Links::set_followed_groups`], sorted (an empty list
-    /// when it follows none: the relay is still told so). `None` for a peer
+    /// the host gave [`Links::set_followed_groups`], sorted, those of this
+    /// device's own namespaces first (an older relay takes only the first
+    /// ones; an empty list when it follows none: the relay is still told so). `None` for a peer
     /// that is no such relay: it is told nothing. The holding of a trust
     /// context tells nothing here: a namespace names every space of it, and
     /// the relay is told only the spaces the host says this device follows.
@@ -418,8 +419,23 @@ impl Judge<'_> {
         if peer.relay_use.is_none() || peer.routes.is_some() {
             return None;
         }
-        Some(self.followed_groups.lock().clone())
+        let mut groups = self.followed_groups.lock().clone();
+        let own = self.own_namespaces();
+        groups.sort_by_key(|g| !own.iter().any(|ns| g.has_prefix(ns)));
+        Some(groups)
     }
+}
+
+/// Why a relay, told that this device follows `told`, does not route all of
+/// it, by the `caps` of its hello; `None` when it does.
+pub(crate) fn routes_too_few(told: &[Name], caps: u8) -> Option<String> {
+    let more = told.len().checked_sub(GROUPS_BEFORE).filter(|n| *n > 0)?;
+    (caps & ROUTES_MANY_GROUPS == 0).then(|| {
+        format!(
+            "this relay runs an older version, which routes {GROUPS_BEFORE} collections to a \
+             device: {more} of those kept here get nothing over it; update the relay"
+        )
+    })
 }
 
 /// Why [`Links::set_followed_groups`] refused a set of groups: nothing was
@@ -463,7 +479,7 @@ impl std::fmt::Display for FollowedGroupsError {
             Self::TooLong { octets } => write!(
                 f,
                 "the names of the space groups followed take {octets} bytes, and a link tells a \
-                 relay at most {FOLLOWS_OCTETS_MAX}: unfollow a space, or use shorter names"
+                 relay at most {FOLLOWED_OCTETS_MAX}: unfollow a space, or use shorter names"
             ),
         }
     }
@@ -487,7 +503,7 @@ impl Links {
     /// All or nothing: a name that is no space group (a namespace, or an
     /// owner's whole group `<owner>/32=sync`, which every space of the owner
     /// lies under), more than [`FOLLOWED_GROUPS_MAX`] distinct groups or
-    /// names of more than [`FOLLOWS_OCTETS_MAX`] in all is refused, saying
+    /// names of more than [`FOLLOWED_OCTETS_MAX`] in all is refused, saying
     /// why, and the set stays as it was.
     ///
     /// [`check_followed_group`]: ndn_face_quic::check_followed_group
@@ -506,7 +522,7 @@ impl Links {
             return Err(FollowedGroupsError::TooMany { given: set.len() });
         }
         let octets = set.iter().map(|g| g.encode_to_tlv().len()).sum();
-        if octets > FOLLOWS_OCTETS_MAX {
+        if octets > FOLLOWED_OCTETS_MAX {
             return Err(FollowedGroupsError::TooLong { octets });
         }
         let set: Vec<Name> = set.into_iter().collect();

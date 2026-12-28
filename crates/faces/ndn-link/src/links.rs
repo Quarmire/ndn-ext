@@ -1208,6 +1208,13 @@ impl Links {
         {
             enrolling.push(ns.clone());
         }
+        if let Some(why) = told
+            .as_deref()
+            .and_then(|t| crate::relays::routes_too_few(t, theirs.channel_caps))
+        {
+            let relay = peer.as_ref().map_or("", |p| p.label.as_str());
+            tracing::warn!(target: "face.quic", relay, %remote, key = %peer_fp, "{why}");
+        }
         // The namespace route goes to a relay this device dials, whichever
         // side's dial this link came from (when both dial, one link stays);
         // a relay this device uses routes its namespaces and the ones it
