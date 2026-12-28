@@ -574,6 +574,8 @@ impl Side {
     }
 }
 
+// There are two of them, and a pointer more on one side would be counted.
+#[allow(clippy::large_enum_variant)]
 enum Items {
     Heap(ndn_heap::Items),
     Core(ndn_channel::Items),
@@ -845,6 +847,10 @@ fn paths(n: usize) -> Vec<Name> {
 // ---- work per message ---------------------------------------------------------------------------
 
 /// The user-mode instructions of a message at the sender and at the receiver.
+///
+/// The frames are given one by one, each once the messages of the one before were read. A receiver
+/// that got no processor for 100 ms since the last checkpoint holds the next message until another
+/// comes, which stands behind it here: such a chunk is given to its end and not counted.
 fn work(rig: &Rig, how: How, size: usize, messages: usize) -> [f64; 2] {
     let per_frame = if size >= 1_024 { 1 } else { PATHS };
     const CHUNK: usize = 1_000;
@@ -880,21 +886,64 @@ fn work(rig: &Rig, how: How, size: usize, messages: usize) -> [f64; 2] {
             (cost, wire.take())
         });
         let (items, wire) = (Arc::clone(&rig.items), Arc::clone(&rig.wire[1]));
+        let layer = match &rig.tx {
+            Side::Heap(_) => "heap",
+            Side::Core(_) => "core",
+        };
         let (cost_read, got) = rig.r.run(move || async move {
             let mut items = items.lock().await;
+            let at = Arc::new(AtomicUsize::new(0));
+            let stands = Arc::new(Notify::new());
+            let (seen, says) = (Arc::clone(&at), Arc::clone(&stands));
+            let watch = tokio::spawn(async move {
+                loop {
+                    let before = seen.load(Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    if seen.load(Ordering::Relaxed) == before {
+                        says.notify_one();
+                    }
+                }
+            });
             let counter = Instructions::here();
             let before = counter.read();
             let (mut due, mut got) = (0, 0);
-            for frame in frames {
+            let mut frames = frames.into_iter();
+            let began = std::time::Instant::now();
+            let mut last;
+            'all: while let Some(frame) = frames.next() {
                 due += counted(&frame);
+                at.fetch_add(1, Ordering::Relaxed);
+                last = std::time::Instant::now();
                 wire.arrive(frame);
                 while got < due {
-                    got += usize::from(items.next().await);
+                    tokio::select! {
+                        biased;
+                        message = items.next() => got += usize::from(message),
+                        () = stands.notified() => {
+                            let (missing, after) = (due - got, last - began);
+                            for frame in frames.by_ref() {
+                                wire.arrive(frame);
+                            }
+                            let mut then = 0;
+                            while let Ok(message) =
+                                tokio::time::timeout(Duration::from_millis(500), items.next()).await
+                            {
+                                then += usize::from(message);
+                            }
+                            println!(
+                                "{layer} held {missing} messages {after:?} after the chunk began, \
+                                 and {then} came with the rest: not counted"
+                            );
+                            got = 0;
+                            break 'all;
+                        }
+                    }
                 }
             }
+            watch.abort();
             (counter.read() - before, got)
         });
-        if chunk > 0 {
+        if chunk > 0 && got > 0 {
             sent += cost;
             read += cost_read;
             done += got;
