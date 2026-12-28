@@ -39,7 +39,7 @@ jobs:
         with: { path: ndn-ext }
       # pinned sibling; bump deliberately when adopting newer ndn-rs (see workspace STATE.md)
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: dd6a952bc4eac1f8a725739c1091007e9cc648bd, path: ndn-rs }
+        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: bce6c78fa0535f98d36d2c16bc4c581c9dbf17d8, path: ndn-rs }
       # pinned sibling; bump deliberately when adopting newer ndn-radio-drivers (see workspace STATE.md)
       - uses: actions/checkout@v4
         with: { repository: "${{ github.repository_owner }}/ndn-radio-drivers", ref: 75944cb6d276bb2a47ae0062afa499fa8f1fc781, path: ndn-radio-drivers }
@@ -76,7 +76,7 @@ jobs:
         with: { path: ndn-ext }
       # pinned sibling; bump deliberately when adopting newer ndn-rs (see workspace STATE.md)
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: dd6a952bc4eac1f8a725739c1091007e9cc648bd, path: ndn-rs }
+        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: bce6c78fa0535f98d36d2c16bc4c581c9dbf17d8, path: ndn-rs }
       # pinned sibling; bump deliberately when adopting newer ndn-radio-drivers (see workspace STATE.md)
       - uses: actions/checkout@v4
         with: { repository: "${{ github.repository_owner }}/ndn-radio-drivers", ref: 75944cb6d276bb2a47ae0062afa499fa8f1fc781, path: ndn-radio-drivers }
@@ -103,6 +103,9 @@ jobs:
       # tests: they run here, with the feature.
       - name: nextest (ndn-link fault layer)
         run: cargo nextest run --profile ci -p ndn-link --features fault-injection
+      # The links of ndn-join's collections: off by default until a host uses them.
+      - name: nextest (ndn-link collections)
+        run: cargo nextest run --profile ci -p ndn-link --features engine,introductions,collections,pairing,memory --test collections
       - name: doctests (nextest does not run these)
         run: cargo test --doc
 
@@ -116,7 +119,7 @@ jobs:
         with: { path: ndn-ext }
       # pinned sibling; bump deliberately when adopting newer ndn-rs (see workspace STATE.md)
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: dd6a952bc4eac1f8a725739c1091007e9cc648bd, path: ndn-rs }
+        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: bce6c78fa0535f98d36d2c16bc4c581c9dbf17d8, path: ndn-rs }
       # pinned sibling; bump deliberately when adopting newer ndn-radio-drivers (see workspace STATE.md)
       - uses: actions/checkout@v4
         with: { repository: "${{ github.repository_owner }}/ndn-radio-drivers", ref: 75944cb6d276bb2a47ae0062afa499fa8f1fc781, path: ndn-radio-drivers }
@@ -142,7 +145,7 @@ jobs:
         with: { path: ndn-ext }
       # pinned sibling; bump deliberately when adopting newer ndn-rs (see workspace STATE.md)
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: dd6a952bc4eac1f8a725739c1091007e9cc648bd, path: ndn-rs }
+        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: bce6c78fa0535f98d36d2c16bc4c581c9dbf17d8, path: ndn-rs }
       # pinned sibling; bump deliberately when adopting newer ndn-radio-drivers (see workspace STATE.md)
       - uses: actions/checkout@v4
         with: { repository: "${{ github.repository_owner }}/ndn-radio-drivers", ref: 75944cb6d276bb2a47ae0062afa499fa8f1fc781, path: ndn-radio-drivers }
@@ -175,7 +178,7 @@ jobs:
         with: { path: ndn-ext }
       # pinned sibling; bump deliberately when adopting newer ndn-rs (see workspace STATE.md)
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: dd6a952bc4eac1f8a725739c1091007e9cc648bd, path: ndn-rs }
+        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: bce6c78fa0535f98d36d2c16bc4c581c9dbf17d8, path: ndn-rs }
       # pinned sibling; bump deliberately when adopting newer ndn-radio-drivers (see workspace STATE.md)
       - uses: actions/checkout@v4
         with: { repository: "${{ github.repository_owner }}/ndn-radio-drivers", ref: 75944cb6d276bb2a47ae0062afa499fa8f1fc781, path: ndn-radio-drivers }
@@ -204,7 +207,7 @@ jobs:
         with: { path: ndn-ext }
       # pinned sibling; bump deliberately when adopting newer ndn-rs (see workspace STATE.md)
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: dd6a952bc4eac1f8a725739c1091007e9cc648bd, path: ndn-rs }
+        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: bce6c78fa0535f98d36d2c16bc4c581c9dbf17d8, path: ndn-rs }
       # pinned sibling; bump deliberately when adopting newer ndn-radio-drivers (see workspace STATE.md)
       - uses: actions/checkout@v4
         with: { repository: "${{ github.repository_owner }}/ndn-radio-drivers", ref: 75944cb6d276bb2a47ae0062afa499fa8f1fc781, path: ndn-radio-drivers }
@@ -235,7 +238,7 @@ jobs:
         with: { path: ndn-ext }
       # pinned sibling; bump deliberately when adopting newer ndn-rs (see workspace STATE.md)
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: dd6a952bc4eac1f8a725739c1091007e9cc648bd, path: ndn-rs }
+        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: bce6c78fa0535f98d36d2c16bc4c581c9dbf17d8, path: ndn-rs }
       # pinned sibling; bump deliberately when adopting newer ndn-radio-drivers (see workspace STATE.md)
       - uses: actions/checkout@v4
         with: { repository: "${{ github.repository_owner }}/ndn-radio-drivers", ref: 75944cb6d276bb2a47ae0062afa499fa8f1fc781, path: ndn-radio-drivers }
@@ -278,7 +281,7 @@ jobs:
         with: { path: ndn-ext }
       # pinned sibling; bump deliberately when adopting newer ndn-rs (see workspace STATE.md)
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: dd6a952bc4eac1f8a725739c1091007e9cc648bd, path: ndn-rs }
+        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: bce6c78fa0535f98d36d2c16bc4c581c9dbf17d8, path: ndn-rs }
       # pinned sibling; bump deliberately when adopting newer ndn-radio-drivers (see workspace STATE.md)
       - uses: actions/checkout@v4
         with: { repository: "${{ github.repository_owner }}/ndn-radio-drivers", ref: 75944cb6d276bb2a47ae0062afa499fa8f1fc781, path: ndn-radio-drivers }
