@@ -2,6 +2,7 @@
 //! laptop, and link with nobody else.
 
 mod people;
+mod told;
 mod world;
 
 use std::sync::Arc;
@@ -12,9 +13,12 @@ use bytes::Bytes;
 use futures::StreamExt;
 use ndn_app::EngineAppExt;
 use ndn_channel::{Channels, Got, Items, Mode, Select};
-use ndn_join::{PolicyId, Role, folder_of, group_of};
+use ndn_join::Role;
+use ndn_notice::group_of;
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_packet::{Data, Name, NameComponent};
+use ndn_policy::PolicyId;
+use ndn_surface::Surfaced;
 use tokio::time::sleep;
 
 use people::n;
@@ -92,8 +96,25 @@ async fn jl1_a_reader_hears_at_once() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn jl2_guests_read_each_other_and_nothing_else() {
+    guests_read_each_other(Setup::default()).await;
+}
+
+/// The codes and joins answer the links themselves.
+#[tokio::test(flavor = "multi_thread")]
+async fn jl2_the_same_with_the_joins_beside_the_links() {
+    let setup = Setup {
+        beside: true,
+        ..Setup::default()
+    };
+    guests_read_each_other(setup).await;
+}
+
+async fn guests_read_each_other(setup: Setup) {
     let w = World::new().await;
-    let laptop = w.device("/alice", "laptop").await;
+    let lets_in = async |by: &Dev, p: &PolicyId, person: &str, label, role| {
+        lets_in_with(by, p, person, label, role, setup).await
+    };
+    let laptop = w.device_with("/alice", "laptop", setup).await;
     let p = laptop.collection("photos", false).await;
     let mallory = lets_in(&laptop, &p, "/mallory", "d", Role::Write).await;
     let old = mallory.write(&p, "before").await;
@@ -190,7 +211,7 @@ fn enc(person: &str) -> Name {
 }
 
 fn policy_of(p: &PolicyId) -> Name {
-    folder_of(p).append_component(NameComponent::new(162, Bytes::from_static(&[5; 32])))
+    (p.prefix()).append_component(NameComponent::new(162, Bytes::from_static(&[5; 32])))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -206,7 +227,7 @@ async fn jl4_writers_and_the_owner_answer_for_themselves() {
     laptop.join(&code).await;
     bob.admit(&q, "/carol").await;
     until("Alice sees Carol in it", LONG, async || {
-        let c = laptop.joins.surface().collection(&folder_of(&q));
+        let c = laptop.joins.surface().collection(&q.prefix());
         c.is_some_and(|c| c.writers.contains(&n("/carol")))
     })
     .await;

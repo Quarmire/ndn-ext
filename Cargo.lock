@@ -3319,6 +3319,7 @@ dependencies = [
  "ndn-refusal",
  "ndn-security",
  "ndn-signer",
+ "ndn-surface",
  "ndn-sync",
  "ndn-tlv",
  "parking_lot",
@@ -3384,6 +3385,7 @@ dependencies = [
  "ndn-refusal",
  "ndn-security",
  "ndn-signer",
+ "ndn-surface",
  "ndn-sync",
  "ndn-tlv",
  "ndn-transport",
@@ -4098,6 +4100,22 @@ dependencies = [
  "ndn-coding",
  "thiserror 2.0.18",
  "tracing",
+]
+
+[[package]]
+name = "ndn-surface"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "ndn-cert",
+ "ndn-packet",
+ "ndn-pair-code",
+ "ndn-refusal",
+ "ndn-security",
+ "ndn-tlv",
+ "parking_lot",
+ "tokio",
 ]
 
 [[package]]

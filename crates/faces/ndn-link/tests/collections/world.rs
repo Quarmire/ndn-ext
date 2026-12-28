@@ -14,10 +14,7 @@ use ndn_app::{EngineAppExt, Node, ServeGuard};
 use ndn_channel::{Channels, LocalCore};
 use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
 use ndn_face_quic::{KeyFingerprint, LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
-use ndn_join::{
-    Adoption, Anchor, Code, Config, Departure, Grant, Host, Joins, Offer, Parts, PolicyId, Refused,
-    Role,
-};
+use ndn_join::{Adoption, Anchor, Code, Config, Host, Joins, Offer, Parts, Role};
 use ndn_link::{
     ConfiguredEndpoints, EngineFaces, FaceSink, HostCandidates, LinkHints, LinkMemory,
     LinkReliability, LinkSetup, LinkTrust, Links, MemoryFuture, MemoryOptions, PeerRecord,
@@ -32,14 +29,15 @@ use ndn_packet::encode::InterestBuilder;
 use ndn_packet::{Name, NameComponent};
 use ndn_pair_code::{LinkHint, introduction_prefixes};
 use ndn_policy::{
-    ContextRevocations, MarkRevocations, Policy, PolicyBody, ValidatorTrust, Verdict,
+    ContextRevocations, MarkRevocations, Policy, PolicyBody, PolicyId, ValidatorTrust, Verdict,
 };
-use ndn_refusal::{NextStep, Reason};
+use ndn_refusal::{NextStep, Reason, Refused};
 use ndn_security::{
     CertCache, Certificate, EncKeys, FilePib, KeyStore, Keyring, MemorySuspectStore,
     SecurityProfile, SuspectMarks, SuspectStore, Validator,
 };
 use ndn_signer::{BoxFuture, Claim, LocalSigner, PacketSigner, StreamKey, StreamLedger};
+use ndn_surface::{Departure, Entry, Grant};
 use ndn_sync::{DataStore, MemoryStore};
 use ndn_transport::{Face, FaceId};
 use parking_lot::Mutex;
@@ -47,6 +45,7 @@ use tokio::time::sleep;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::people::{Key, Person, cert, n};
+use super::told::Teller;
 
 pub const LONG: Duration = Duration::from_secs(40);
 
@@ -76,6 +75,8 @@ pub struct Setup {
     pub open: bool,
     /// Its links are up this long, and its values served, before its joins are opened.
     pub joins_after: Duration,
+    /// Its codes and joins run beside its links, which else hear of them by commands alone.
+    pub beside: bool,
 }
 
 impl World {
@@ -278,12 +279,22 @@ struct TestHost {
     access: Arc<Access>,
     notices: OnceLock<Weak<Notices>>,
     hints: LinkHints,
+    teller: Option<Arc<Teller>>,
     /// The key that answered for each inviter dialled.
     reached: Mutex<BTreeMap<Name, [u8; 32]>>,
     /// Whose answer to an introduction the forwarder lets through.
     reaching: Mutex<BTreeSet<Name>>,
     carried: Mutex<BTreeSet<Name>>,
     carries: bool,
+}
+
+impl TestHost {
+    fn entry(&self, e: Entry) {
+        match &self.teller {
+            Some(t) => t.entry(e),
+            None => self.hints.collection_entry(&e),
+        }
+    }
 }
 
 fn later(why: impl Into<String>) -> Refused {
@@ -393,13 +404,14 @@ impl Host for TestHost {
     }
 
     fn grant(&self, g: &Grant) {
-        self.hints.grant_collection(g);
+        self.entry(Entry::Grant(g.clone()));
     }
-    fn revoke_grant(&self, key: &[u8; 32], p: &PolicyId) {
-        self.hints.revoke_collection(key, p);
+    fn revoke_grant(&self, key: &[u8; 32], folder: &Name) {
+        let (key, folder) = (*key, folder.clone());
+        self.entry(Entry::Revoke { key, folder });
     }
     fn departure(&self, d: &Departure) {
-        self.hints.depart_collection(d);
+        self.entry(Entry::Departure(d.clone()));
     }
 }
 
@@ -545,6 +557,8 @@ impl Dev {
         };
         hints.expect_joins();
         links.remember(Arc::clone(&kept.peers) as _, options);
+        let teller = (!setup.beside)
+            .then(|| Teller::new(kept.key.device(), kept.person.clone(), clock, hints.clone()));
         let host = Arc::new(TestHost {
             world: world.clone(),
             person: kept.person.clone(),
@@ -556,6 +570,7 @@ impl Dev {
             access: Arc::clone(&access),
             notices: OnceLock::new(),
             hints: hints.clone(),
+            teller: teller.clone(),
             reached: Mutex::default(),
             reaching: Mutex::default(),
             carried: Mutex::default(),
@@ -616,7 +631,10 @@ impl Dev {
             ..Config::default()
         };
         let joins = Joins::open(parts, cfg).await.unwrap();
-        hints.serve_joins(&joins);
+        match &teller {
+            Some(t) => t.follow(joins.surface(), &policy, &objects, &notices),
+            None => hints.serve_collections(Arc::new(joins.surface())),
+        }
         let dev = Dev {
             world,
             kept,

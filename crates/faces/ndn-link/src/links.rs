@@ -446,8 +446,8 @@ impl Links {
 
     /// The same for the collections of this device ([`CollectionPaths`],
     /// ndn-rs join.md §6), replaced whole: the paths to each inviter, and
-    /// those to this person's other devices. `LinkHints::serve_joins` (feature
-    /// `collections`) calls it at every change.
+    /// those to this person's other devices. `LinkHints::serve_collections`
+    /// (feature `collections`) calls it at every change.
     pub fn set_collection_paths(&self, paths: CollectionPaths) {
         self.reroute_joined(Some(JoinedSet::of_collections(paths)));
     }
