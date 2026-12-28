@@ -9,7 +9,9 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
-use ndn_access::{Access, Admission, LocalOpener, PersonKeys, Sealed, ValidatorPersonKeys};
+use ndn_access::{
+    Access, Admission, HeldPersonKeys, LocalOpener, PersonKeys, Sealed, ValidatorPersonKeys,
+};
 use ndn_app::{EngineAppExt, Node, ServeGuard};
 use ndn_channel::{Channels, LocalCore};
 use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
@@ -475,21 +477,22 @@ impl Dev {
             clock,
         ));
         let pib = FilePib::open(kept.dir.path().join("pib"), None).unwrap();
-        let opener = LocalOpener::new(
-            Arc::clone(&policy),
-            Arc::clone(&objects),
+        let held = HeldPersonKeys::new(
             Arc::new(EncKeys::open(Arc::new(pib))),
-            Arc::clone(&validator),
+            Arc::clone(&kept.keyring),
+            kept.person.clone(),
             kept.key.name.clone(),
         );
+        let opener = LocalOpener::new(Arc::clone(&policy), Arc::clone(&objects), Arc::new(held));
         let access = Access::open(
             Arc::clone(&policy),
             Arc::clone(&objects),
             Arc::clone(&signer),
             Arc::clone(&keys),
             Arc::new(opener),
+            [0xAC; 16],
         );
-        let access = Arc::new(access.unwrap());
+        let access = Arc::new(access);
 
         let engine = EngineBuilder::new(EngineConfig::default());
         let engine = match setup.validates {
