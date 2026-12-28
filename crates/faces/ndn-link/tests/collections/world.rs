@@ -623,7 +623,7 @@ impl Dev {
             notices: Arc::clone(&notices),
             validator: Arc::clone(&validator),
             keys,
-            app: engine.app_node(cancel.child_token()),
+            app: Arc::new(engine.app_node(cancel.child_token())),
             records: disk(3),
             host,
             device,
@@ -635,7 +635,7 @@ impl Dev {
         };
         let joins = Joins::open(parts, cfg).await.unwrap();
         match &teller {
-            Some(t) => t.follow(joins.surface(), &policy, &objects, &notices),
+            Some(t) => t.follow(joins.surface(), &notices),
             None => hints.serve_collections(Arc::new(joins.surface())),
         }
         let dev = Dev {
