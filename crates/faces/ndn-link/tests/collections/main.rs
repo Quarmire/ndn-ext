@@ -1,0 +1,450 @@
+//! jl1–jl7 and jl10–jl12 of ndn-rs join.md: collections over real links. Bob and Carol know only
+//! Alice's laptop, and link with nobody else.
+
+mod people;
+mod world;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use ndn_join::{PolicyId, Role, folder_of, group_of};
+use ndn_packet::encode::{DataBuilder, InterestBuilder};
+use ndn_packet::{Data, Name, NameComponent};
+use tokio::time::sleep;
+
+use people::n;
+use world::{Dev, LONG, Setup, World, keyword, until};
+
+const SOON: Duration = Duration::from_secs(5);
+
+async fn lets_in(by: &Dev, p: &PolicyId, person: &str, label: &'static str, role: Role) -> Dev {
+    lets_in_with(by, p, person, label, role, Setup::default()).await
+}
+
+async fn lets_in_with(
+    by: &Dev,
+    p: &PolicyId,
+    person: &str,
+    label: &'static str,
+    role: Role,
+    setup: Setup,
+) -> Dev {
+    let dev = by.world.device_with(person, label, setup).await;
+    dev.join(&by.code(p, role).await).await;
+    dev
+}
+
+/// A name no version has, under `prefix`.
+fn made_up(prefix: &str) -> Name {
+    let object = n(prefix).append_component(keyword("obj")).append([9; 16]);
+    object.append_component(NameComponent::new(162, Bytes::from_static(&[9; 32])))
+}
+
+fn newest(person: &str) -> Name {
+    n(&format!("{person}/32=trust-context/32=metadata"))
+}
+
+/// Answer everything under `prefix` with a Data of its own making, which says whose it is.
+async fn floods(dev: &Dev, prefix: &str) {
+    let mine = dev.name().encode_to_tlv();
+    dev.answer(n(prefix), move |i| {
+        Some(DataBuilder::new((*i.name).clone(), &mine).sign_digest_sha256())
+    })
+    .await;
+}
+
+/// Which of `names` `asker` gets as made by the device of `from`: another one it links with may
+/// answer too.
+async fn gets(asker: &Dev, from: &Dev, names: &[Name]) -> Vec<bool> {
+    let asks = names.iter().map(|x| {
+        let i = InterestBuilder::new(x.clone())
+            .must_be_fresh()
+            .lifetime(Duration::from_secs(2));
+        async move {
+            let got = asker.ask_with(from.key, i).await;
+            got.is_ok_and(|w| {
+                let made = Data::decode(w).unwrap();
+                made.content().unwrap()[..] == from.name().encode_to_tlv()[..]
+            })
+        }
+    });
+    futures::future::join_all(asks).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jl1_a_reader_hears_at_once() {
+    let w = World::new().await;
+    let laptop = w.device("/alice", "laptop").await;
+    let p = laptop.collection("photos", false).await;
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Read).await;
+    for i in 0..3 {
+        sleep(Duration::from_secs(1)).await;
+        let v = laptop.write(&p, &format!("{i}")).await;
+        // Well below the time after which a group repeats itself.
+        let took = bob.gets(&v, SOON).await;
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jl2_guests_read_each_other_and_nothing_else() {
+    let w = World::new().await;
+    let laptop = w.device("/alice", "laptop").await;
+    let p = laptop.collection("photos", false).await;
+    let mallory = lets_in(&laptop, &p, "/mallory", "d", Role::Write).await;
+    let old = mallory.write(&p, "before").await;
+    laptop.gets(&old, LONG).await;
+    laptop.let_go(&p, "/mallory").await;
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Write).await;
+    let carol = lets_in(&laptop, &p, "/carol", "d", Role::Write).await;
+    let (his, hers) = (bob.write(&p, "his").await, carol.write(&p, "hers").await);
+    bob.gets(&hers, LONG).await;
+    carol.gets(&his, LONG).await;
+    bob.gets(&old, LONG).await;
+    carol.gets(&old, LONG).await;
+    // One whose name proves nothing, beside those whose names do.
+    let erin = lets_in(&laptop, &p, "/erin", "d", Role::Write).await;
+    let v = erin.write(&p, "Erin's").await;
+    bob.gets(&v, LONG).await;
+    erin.gets(&hers, LONG).await;
+    laptop.gets(&v, LONG).await;
+
+    let diary = carol.collection("diary", true).await;
+    let secret = carol.write(&diary, "dear diary").await;
+    assert!(carol.has(&secret).await);
+    // By its exact name, over each of the two links on the way.
+    assert!(
+        laptop.ask(carol.key, secret.name()).await.is_ok(),
+        "her link lets Alice ask"
+    );
+    assert!(bob.ask(laptop.key, secret.name()).await.is_err());
+    assert!(bob.ask(laptop.key, hers.name()).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jl3_what_he_does_elsewhere_is_not_heard() {
+    let w = World::new().await;
+    let laptop = w.device("/alice", "laptop").await;
+    let p = laptop.collection("photos", false).await;
+    let heard = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&heard);
+    laptop
+        .answer(n("/bob/32=sync"), move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            None
+        })
+        .await;
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Write).await;
+    let own = bob.collection("own", true).await;
+    for i in 0..3 {
+        bob.write(&own, &format!("{i}")).await;
+        sleep(Duration::from_millis(300)).await;
+    }
+    let group = group_of(&own).append_version(2).append("x");
+    assert_eq!(heard.load(Ordering::SeqCst), 0, "by itself");
+    assert!(bob.ask(laptop.key, &group).await.is_err());
+    assert_eq!(heard.load(Ordering::SeqCst), 0);
+    // What is theirs together is heard as before.
+    let v = bob.write(&p, "ours").await;
+    laptop.gets(&v, SOON).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jl4_a_reader_answers_for_herself() {
+    let w = World::new().await;
+    let laptop = w.device("/alice", "laptop").await;
+    let p = laptop.collection("photos", false).await;
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Write).await;
+    let carol = lets_in(&laptop, &p, "/carol", "d", Role::Read).await;
+    bob.serve_nothing();
+    carol.serve_nothing();
+    for prefix in ["/alice", "/bob", "/carol"] {
+        floods(&bob, prefix).await;
+        floods(&carol, prefix).await;
+    }
+    let names = [
+        newest("/carol"),
+        enc("/carol"),
+        newest("/alice"),
+        newest("/bob"),
+        enc("/bob"),
+        made_up("/carol"),
+        made_up("/bob"),
+        made_up("/alice"),
+        policy_of(&p),
+    ];
+    let got = gets(&laptop, &carol, &names).await;
+    let mut only = [false; 9];
+    only[..2].fill(true);
+    assert_eq!(got, only, "{names:?}");
+}
+
+/// The certificate of a key no person has.
+fn enc(person: &str) -> Name {
+    n(&format!("{person}/32=enc/KEY/0000000000000009/NDNCERT")).append_version(1)
+}
+
+fn policy_of(p: &PolicyId) -> Name {
+    folder_of(p).append_component(NameComponent::new(162, Bytes::from_static(&[5; 32])))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jl4_writers_and_the_owner_answer_for_themselves() {
+    let w = World::new().await;
+    let laptop = w.device("/alice", "laptop").await;
+    let p = laptop.collection("photos", false).await;
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Write).await;
+    let _carol = lets_in(&laptop, &p, "/carol", "d", Role::Read).await;
+    // And Bob has a collection of his own, which Alice joined and Carol is in.
+    let q = bob.collection("his", false).await;
+    let code = bob.code(&q, Role::Write).await;
+    laptop.join(&code).await;
+    bob.admit(&q, "/carol").await;
+    until("Alice sees Carol in it", LONG, async || {
+        let c = laptop.joins.surface().collection(&folder_of(&q));
+        c.is_some_and(|c| c.writers.contains(&n("/carol")))
+    })
+    .await;
+
+    bob.serve_nothing();
+    for prefix in ["/alice", "/bob", "/carol"] {
+        floods(&bob, prefix).await;
+    }
+    // She asks Bob, who writes in hers and owns the other.
+    let names = [
+        newest("/bob"),
+        enc("/bob"),
+        made_up("/bob"),
+        newest("/alice"),
+        newest("/carol"),
+        made_up("/alice"),
+        policy_of(&p),
+    ];
+    let got = gets(&laptop, &bob, &names).await;
+    assert_eq!(
+        got,
+        [true, true, true, false, false, false, false],
+        "{names:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jl4_the_owner_says_nothing_of_a_guest_s() {
+    let w = World::new().await;
+    let laptop = w.device("/alice", "laptop").await;
+    let p = laptop.collection("photos", false).await;
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Write).await;
+    laptop.serve_nothing();
+    for prefix in ["/alice/32=trust-context", "/bob", "/carol/32=trust-context"] {
+        floods(&laptop, prefix).await;
+    }
+    let names = [
+        newest("/alice"),
+        newest("/carol"),
+        newest("/bob"),
+        enc("/bob"),
+    ];
+    let got = gets(&bob, &laptop, &names).await;
+    assert_eq!(got, [true, false, false, false], "{names:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jl5_let_go() {
+    let w = World::new().await;
+    let laptop = w.device("/alice", "laptop").await;
+    let p = laptop.collection("photos", false).await;
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Write).await;
+    let carol = lets_in(&laptop, &p, "/carol", "d", Role::Write).await;
+    let knows = async |d: &Dev| {
+        let gone = d.policy.removed(&p).await.unwrap();
+        gone.iter().any(|x| d.name().has_prefix(x))
+    };
+    laptop.let_go(&p, "/bob").await;
+    until("Bob knows", LONG, async || knows(&bob).await).await;
+    until("his link closes", LONG, async || !laptop.linked(bob.key)).await;
+    let v = laptop.write(&p, "without him").await;
+    carol.gets(&v, LONG).await;
+    assert!(!bob.has(&v).await);
+
+    // Carol is away meanwhile.
+    carol.links.set_online(false);
+    until("away", LONG, async || !laptop.linked(carol.key)).await;
+    laptop.let_go(&p, "/carol").await;
+    carol.links.set_online(true);
+    until("Carol knows", LONG, async || {
+        if !laptop.linked(carol.key) {
+            carol.dial_quietly(&laptop).await;
+        }
+        knows(&carol).await
+    })
+    .await;
+    until("her link closes", LONG, async || !laptop.linked(carol.key)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jl6_a_reader_made_a_writer_needs_no_new_link() {
+    let w = World::new().await;
+    let laptop = w.device("/alice", "laptop").await;
+    let p = laptop.collection("photos", false).await;
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Read).await;
+    let v = laptop.write(&p, "one").await;
+    bob.gets(&v, LONG).await;
+    let face = laptop.face(bob.key).unwrap();
+    laptop.admit(&p, "/bob").await;
+    until("he may write", LONG, async || {
+        let m = bob.policy.members(&p).await.unwrap();
+        m.writers.contains(&n("/bob"))
+    })
+    .await;
+    let v = bob.write(&p, "his").await;
+    laptop.gets(&v, SOON).await;
+    assert!(laptop.ask(bob.key, v.name()).await.is_ok(), "by its name");
+    assert_eq!(laptop.face(bob.key), Some(face));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jl7_copies_bring_everything_without_the_ways() {
+    let w = World::new().await;
+    let setup = Setup {
+        no_ways: true,
+        ..Setup::default()
+    };
+    let laptop = w.device_with("/alice", "laptop", setup).await;
+    let p = laptop.collection("photos", false).await;
+    let bob = lets_in_with(&laptop, &p, "/bob", "phone", Role::Write, setup).await;
+    let carol = lets_in_with(&laptop, &p, "/carol", "d", Role::Write, setup).await;
+    let face = bob.face(laptop.key).unwrap();
+    for x in ["/alice", "/carol", "/bob"] {
+        let v = n(x).append_component(keyword("obj")).append("x");
+        let fib = bob.engine.fib();
+        let to = fib
+            .lpm(&v)
+            .map(|e| e.nexthops.iter().any(|h| h.face_id == face));
+        assert_ne!(to, Some(true), "{x} is routed");
+    }
+    let (his, hers) = (bob.write(&p, "his").await, carol.write(&p, "hers").await);
+    let alices = laptop.write(&p, "mine").await;
+    for (d, of) in [
+        (&bob, [&hers, &alices]),
+        (&carol, [&his, &alices]),
+        (&laptop, [&his, &hers]),
+    ] {
+        for v in of {
+            d.gets(v, LONG).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jl10_what_is_not_his_tells_him_nothing() {
+    let w = World::new().await;
+    let laptop = w.device("/alice", "laptop").await;
+    let tablet = w.device("/alice", "tablet").await;
+    tablet.dial(&laptop).await;
+    let p = laptop.collection("photos", false).await;
+    let diary = tablet.collection("diary", true).await;
+    laptop.notices.join(&diary).await.unwrap();
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Read).await;
+
+    // A prefix, which would collect whatever passes under it.
+    let all = InterestBuilder::new(n("/alice").append_component(keyword("obj")))
+        .can_be_prefix()
+        .lifetime(Duration::from_secs(8));
+    let trap = async { bob.ask_with(laptop.key, all).await };
+    let writes = async {
+        sleep(Duration::from_millis(500)).await;
+        let v = tablet.write(&diary, "dear diary").await;
+        laptop.gets(&v, LONG).await;
+        v
+    };
+    let (caught, v) = tokio::join!(trap, writes);
+    assert!(caught.is_err(), "{caught:?}");
+
+    let time = async |name: &Name| {
+        let mut all = Vec::new();
+        let mut said = String::new();
+        for _ in 0..20 {
+            let began = Instant::now();
+            said = bob.ask(laptop.key, name).await.unwrap_err();
+            all.push(began.elapsed());
+        }
+        all.sort();
+        (said, all[all.len() / 2])
+    };
+    let real = time(v.name()).await;
+    let none = time(&made_up("/alice")).await;
+    assert_eq!(real.0, none.0);
+    let apart = real.1.abs_diff(none.1);
+    assert!(apart < Duration::from_millis(5), "{real:?} {none:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jl11_refused_until_the_laptop_has_it() {
+    let w = World::new().await;
+    let laptop = w.device("/alice", "laptop").await;
+    let tablet = w.device("/alice", "tablet").await;
+    let p = laptop.collection("photos", true).await;
+    tablet.dial(&laptop).await;
+    tablet.notices.join(&p).await.unwrap();
+    until("the tablet has it", LONG, async || {
+        !tablet.policy.policy_heads(&p).await.unwrap().is_empty()
+    })
+    .await;
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Write).await;
+    tablet.links.set_online(false);
+    until("apart", LONG, async || !laptop.linked(tablet.key)).await;
+    let v = tablet.write(&p, "from the tablet").await;
+    bob.notices.want(&p, &[v.name().clone()]);
+    assert!(bob.ask(laptop.key, v.name()).await.is_err());
+    sleep(Duration::from_secs(1)).await;
+    assert!(!bob.has(&v).await);
+
+    tablet.links.set_online(true);
+    until("the laptop has it", LONG, async || {
+        if !laptop.linked(tablet.key) {
+            tablet.dial_quietly(&laptop).await;
+        }
+        laptop.has(&v).await
+    })
+    .await;
+    bob.gets(&v, Duration::from_secs(15)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jl12_forwarders_that_validate() {
+    let checks = Setup {
+        validates: true,
+        ..Setup::default()
+    };
+    for carries in [true, false] {
+        let setup = Setup {
+            no_carry: !carries,
+            ..checks
+        };
+        let w = World::new().await;
+        let laptop = w.device_with("/alice", "laptop", checks).await;
+        let tablet = w.device_with("/alice", "tablet", setup).await;
+        tablet.dial(&laptop).await;
+        let p = laptop.collection("photos", true).await;
+        tablet.notices.join(&p).await.unwrap();
+        let mut bob = lets_in_with(&laptop, &p, "/bob", "phone", Role::Write, setup).await;
+        let carol = lets_in_with(&laptop, &p, "/carol", "d", Role::Write, setup).await;
+        for restarted in [false, true] {
+            if restarted {
+                bob = bob.restart(setup).await;
+                bob.dial(&laptop).await;
+            }
+            let hers = carol.write(&p, &format!("hers {restarted}")).await;
+            let his = bob.write(&p, &format!("his {restarted}")).await;
+            // It comes in any case; by its own name only where the forwarder carries the writer.
+            bob.gets(&hers, LONG).await;
+            tablet.gets(&his, LONG).await;
+            for (d, v) in [(&bob, &hers), (&tablet, &his)] {
+                let by_name = d.ask(laptop.key, v.name()).await;
+                assert_eq!(by_name.is_ok(), carries, "{} {by_name:?}", d.name());
+            }
+        }
+    }
+}

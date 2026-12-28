@@ -37,7 +37,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ndn_face_quic::{CloseReason, KeyFingerprint, NameFilter};
+use ndn_face_quic::{CloseReason, InterestsIn, KeyFingerprint, NameFilter};
 use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::{Name, NameComponent};
 use ndn_security::sync_group;
@@ -754,7 +754,15 @@ impl Judge<'_> {
 /// of the folder's owner namespace and their answers (`<device>/32=chan/…`,
 /// [`is_chan_name_of`]). A device with no data layer carries the first kind
 /// and the channel names only.
+///
+/// A collection's entry (`<O>/32=pol/…`) carries what the data layer says
+/// ([`Introductions::grant_carries`], ndn-rs join.md §6) and the key and
+/// context names of its person, and no sync group of theirs.
 fn entry_carries(surface: Option<&Arc<dyn Introductions>>, entry: &Grant, name: &Name) -> bool {
+    if is_collection(&entry.folder) {
+        return names_the_person(entry, name)
+            || surface.is_some_and(|s| s.grant_carries(&entry.folder, name));
+    }
     entry
         .namespaces
         .iter()
@@ -785,6 +793,34 @@ fn entry_carries(surface: Option<&Arc<dyn Introductions>>, entry: &Grant, name: 
             s.held_original(name)
                 .is_some_and(|original| certificate_carried(Some(s), entry, &original))
         })
+}
+
+/// Whether `name` is of the key material of a person `entry` is for.
+fn names_the_person(entry: &Grant, name: &Name) -> bool {
+    entry
+        .namespaces
+        .iter()
+        .any(|ns| public_key_material(ns, name))
+}
+
+/// Whether the peer may ask for `name`, which `entry` carries.
+fn entry_answers(surface: Option<&Arc<dyn Introductions>>, entry: &Grant, name: &Name) -> bool {
+    if !is_collection(&entry.folder) {
+        return entry_carries(surface, entry, name);
+    }
+    names_the_person(entry, name) || surface.is_some_and(|s| s.peer_may_ask(&entry.folder, name))
+}
+
+/// Whether Data named `name` is taken from the peer for `entry`: of a
+/// collection, what each of its persons may answer for; else what the entry
+/// carries, of a writer.
+fn entry_takes(surface: Option<&Arc<dyn Introductions>>, entry: &Grant, name: &Name) -> bool {
+    if !is_collection(&entry.folder) {
+        return entry.role == GrantRole::Writer && entry_carries(surface, entry, name);
+    }
+    surface.is_some_and(|s| {
+        (entry.namespaces.iter()).any(|person| s.peer_may_answer(&entry.folder, person, name))
+    })
 }
 
 /// Whether `name` is a key or certificate name of a namespace whose such
@@ -884,22 +920,54 @@ impl Judge<'_> {
         let surface = self.introductions.clone();
         Box::new(move |name: &Name| {
             own.iter().any(|d| name.has_prefix(d))
-                || table.live_entries(&key, SystemTime::now()).iter().any(|e| {
-                    e.role == GrantRole::Writer && entry_carries(surface.as_ref(), e, name)
-                })
+                || table
+                    .live_entries(&key, SystemTime::now())
+                    .iter()
+                    .any(|e| entry_takes(surface.as_ref(), e, name))
         })
+    }
+
+    /// What the person holding `key` may **ask** of this device, among what
+    /// the link carries ([`Self::grant_names`]): less for a collection
+    /// ([`Introductions::peer_may_ask`]), and all of it otherwise.
+    pub(crate) fn grant_asks(&self, key: KeyFingerprint, own: Vec<Name>) -> InterestsIn {
+        let table = self.grants.clone();
+        let departures = self.departures.clone();
+        let surface = self.introductions.clone();
+        InterestsIn {
+            names: Box::new(move |name: &Name| {
+                let now = SystemTime::now();
+                let entries = table.live_entries(&key, now);
+                // Nothing narrower than what the link carries.
+                entries.iter().all(|e| !is_collection(&e.folder))
+                    || own.iter().any(|d| name.has_prefix(d))
+                    || entries
+                        .iter()
+                        .any(|e| entry_answers(surface.as_ref(), e, name))
+                    || departures.tells(&key, name, surface.as_ref(), now)
+            }),
+            by_hint: false,
+        }
     }
 }
 
-/// The namespace of a folder name `<O>/32=data[/<path>]`: the components
-/// before its `32=data` marker (heap.md §2.5); `None` for a name with
-/// none or nothing before it.
+/// The namespace of a folder name `<O>/32=data[/<path>]` (heap.md §2.5) or of a
+/// collection's `<O>/32=pol/<pid>` (ndn-rs join.md §6): the components before the
+/// marker; `None` for a name with none or nothing before it.
 pub(crate) fn folder_namespace(folder: &Name) -> Option<Name> {
-    let at = folder
-        .components()
-        .iter()
-        .position(|c| c.typ == ndn_packet::tlv_type::KEYWORD && c.value.as_ref() == b"data")?;
+    let (at, _) = folder_marker(folder)?;
     (at > 0).then(|| Name::from_components(folder.components()[..at].iter().cloned()))
+}
+
+/// Whether `folder` is a collection's: `<O>/32=pol/<pid>`.
+pub(crate) fn is_collection(folder: &Name) -> bool {
+    folder_marker(folder).is_some_and(|(_, c)| c.value.as_ref() == b"pol")
+}
+
+fn folder_marker(folder: &Name) -> Option<(usize, &NameComponent)> {
+    folder.components().iter().enumerate().find(|(_, c)| {
+        c.typ == ndn_packet::tlv_type::KEYWORD && matches!(c.value.as_ref(), b"data" | b"pol")
+    })
 }
 
 /// Whether `name` is of the sync group `group` and of no other group below it:

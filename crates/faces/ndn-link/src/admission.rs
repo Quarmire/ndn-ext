@@ -1504,8 +1504,11 @@ impl Judge<'_> {
                             answers_in: admitted
                                 .grant
                                 .as_ref()
-                                .map(|grant| self.grant_pushes(grant.key, own)),
-                            interests_in: None,
+                                .map(|grant| self.grant_pushes(grant.key, own.clone())),
+                            interests_in: admitted
+                                .grant
+                                .as_ref()
+                                .map(|grant| self.grant_asks(grant.key, own)),
                             counts: None,
                             narrowing: admitted.grant.as_ref().map(|grant| {
                                 let table = self.grants.clone();

@@ -52,6 +52,7 @@ use std::time::Duration;
 use ndn_face_quic::{ChannelBinding, CloseReason, KeyFingerprint, LinkHandle, LinkHello, PeerKey};
 use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::Name;
+use parking_lot::RwLock;
 use tokio::task::JoinSet;
 
 use crate::admission::{Admitted, Enrollment, Refusal};
@@ -153,6 +154,24 @@ pub trait Introductions: Send + Sync {
     fn writer_namespaces(&self, folder: &Name) -> Vec<Name> {
         let _ = folder;
         Vec::new()
+    }
+
+    /// Whether the peer of that link may **ask** for `name`, which
+    /// [`grant_carries`](Introductions::grant_carries) carries: a collection
+    /// (a folder `/<O>/32=pol/…`, ndn-rs join.md §6) lets a peer ask for fewer
+    /// values than this device's own Interests may cross for. Asked at every
+    /// packet, for a collection only. By default whatever is carried.
+    fn peer_may_ask(&self, folder: &Name, name: &Name) -> bool {
+        self.grant_carries(folder, name)
+    }
+
+    /// Whether Data named `name` is taken from a device of `person` over that
+    /// link, beside what lies under the device's own name: for a collection
+    /// only, whose peers answer for themselves (ndn-rs join.md §6). By default
+    /// nothing.
+    fn peer_may_answer(&self, folder: &Name, person: &Name, name: &Name) -> bool {
+        let _ = (folder, person, name);
+        false
     }
 
     /// The sync group the data layer gives the space `folder` (the name its
@@ -263,10 +282,63 @@ impl PairingCodes for ndn_namespace::pair::ca::Pairing {
     }
 }
 
+/// What the host serves now: the surface of the links, whatever it was when
+/// each was made. With none, nothing is open and nothing carried.
+#[derive(Default)]
+pub(crate) struct Served(RwLock<Option<Arc<dyn Introductions>>>);
+
+impl Served {
+    fn now(&self) -> Option<Arc<dyn Introductions>> {
+        self.0.read().clone()
+    }
+}
+
+impl Introductions for Served {
+    fn open(&self) -> bool {
+        self.now().is_some_and(|s| s.open())
+    }
+
+    fn carries(&self, name: &Name) -> bool {
+        self.now().is_some_and(|s| s.carries(name))
+    }
+
+    fn grant_carries(&self, folder: &Name, name: &Name) -> bool {
+        self.now().is_some_and(|s| s.grant_carries(folder, name))
+    }
+
+    fn peer_may_ask(&self, folder: &Name, name: &Name) -> bool {
+        self.now().is_some_and(|s| s.peer_may_ask(folder, name))
+    }
+
+    fn peer_may_answer(&self, folder: &Name, person: &Name, name: &Name) -> bool {
+        self.now()
+            .is_some_and(|s| s.peer_may_answer(folder, person, name))
+    }
+
+    fn departure_carries(&self, record: &Name, name: &Name) -> bool {
+        self.now()
+            .is_some_and(|s| s.departure_carries(record, name))
+    }
+
+    fn writer_namespaces(&self, folder: &Name) -> Vec<Name> {
+        self.now()
+            .map(|s| s.writer_namespaces(folder))
+            .unwrap_or_default()
+    }
+
+    fn sync_group(&self, folder: &Name) -> Option<Name> {
+        self.now().and_then(|s| s.sync_group(folder))
+    }
+
+    fn held_original(&self, name: &Name) -> Option<Name> {
+        self.now().and_then(|s| s.held_original(name))
+    }
+}
+
 /// The introduction surface open while an offer is open **or** a code is listed: it carries
 /// what the offers carry and the exact record names of the listed codes, nothing more (§8.6).
 struct OffersOrCodes {
-    offers: Option<Arc<dyn Introductions>>,
+    offers: Arc<dyn Introductions>,
     codes: Arc<dyn PairingCodes>,
 }
 
@@ -278,38 +350,39 @@ impl OffersOrCodes {
 
 impl Introductions for OffersOrCodes {
     fn open(&self) -> bool {
-        self.offers.as_ref().is_some_and(|o| o.open()) || self.codes.any_listed()
+        self.offers.open() || self.codes.any_listed()
     }
 
     fn carries(&self, name: &Name) -> bool {
-        self.offers.as_ref().is_some_and(|o| o.carries(name)) || self.code_carries(name)
+        self.offers.carries(name) || self.code_carries(name)
     }
 
     fn grant_carries(&self, folder: &Name, name: &Name) -> bool {
-        self.offers
-            .as_ref()
-            .is_some_and(|o| o.grant_carries(folder, name))
+        self.offers.grant_carries(folder, name)
+    }
+
+    fn peer_may_ask(&self, folder: &Name, name: &Name) -> bool {
+        self.offers.peer_may_ask(folder, name)
+    }
+
+    fn peer_may_answer(&self, folder: &Name, person: &Name, name: &Name) -> bool {
+        self.offers.peer_may_answer(folder, person, name)
     }
 
     fn departure_carries(&self, record: &Name, name: &Name) -> bool {
-        self.offers
-            .as_ref()
-            .is_some_and(|o| o.departure_carries(record, name))
+        self.offers.departure_carries(record, name)
     }
 
     fn writer_namespaces(&self, folder: &Name) -> Vec<Name> {
-        self.offers
-            .as_ref()
-            .map(|o| o.writer_namespaces(folder))
-            .unwrap_or_default()
+        self.offers.writer_namespaces(folder)
     }
 
     fn sync_group(&self, folder: &Name) -> Option<Name> {
-        self.offers.as_ref().and_then(|o| o.sync_group(folder))
+        self.offers.sync_group(folder)
     }
 
     fn held_original(&self, name: &Name) -> Option<Name> {
-        self.offers.as_ref().and_then(|o| o.held_original(name))
+        self.offers.held_original(name)
     }
 }
 
@@ -340,7 +413,7 @@ impl Links {
     /// this device's; links already up stay until they end. Call it once, on
     /// the device that makes offers.
     pub fn set_introductions(&self, surface: Arc<dyn Introductions>) {
-        *self.introductions.lock() = Some(surface);
+        *self.introductions.0.write() = Some(surface);
     }
 
     /// This device runs its namespace's CA and makes pairing codes: while one is listed
@@ -356,10 +429,10 @@ impl Links {
     /// the union with the pairing codes' records when the host gives codes; `None` while
     /// neither an offer nor a code is open.
     pub(crate) fn introduction_surface(&self) -> Option<Arc<dyn Introductions>> {
-        let offers = self.introductions.lock().clone();
+        let offers: Arc<dyn Introductions> = Arc::clone(&self.introductions) as _;
         let surface: Arc<dyn Introductions> = match self.pairing_codes.lock().clone() {
             Some(codes) => Arc::new(OffersOrCodes { offers, codes }),
-            None => offers?,
+            None => offers,
         };
         surface.open().then_some(surface)
     }

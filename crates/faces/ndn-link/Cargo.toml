@@ -41,6 +41,9 @@ ndn-pair-code = { workspace = true, optional = true }
 # `ndn-heap` names the `Timestamp` of their API.
 ndn-invite    = { workspace = true, optional = true }
 ndn-heap      = { workspace = true, optional = true }
+# `LinkHints::serve_joins` (feature `collections`): the codes and joins of a device whose
+# collections are policies (ndn-rs join.md). No data layer under it.
+ndn-join      = { workspace = true, optional = true }
 # `DeviceMemory` (feature `memory`): the link memory over any `DataStore` the
 # host gives (`ndn_sync::DataStore`, `StoreOp`), a data-layer node's or a file
 # store (`ndn_sync::store::BackendStore`, whose store feature the host turns on).
@@ -57,6 +60,8 @@ memory = ["dep:ndn-sync"]
 # `LinkHints::serve`, grants and departures for `ndn-invite`'s introductions,
 # over a data layer; it implies `pairing` and `memory`.
 introductions = ["pairing", "memory", "dep:ndn-invite", "dep:ndn-heap"]
+# `LinkHints::serve_joins`, grants and departures for `ndn-join`'s collections. No `ndn-heap`.
+collections = ["pairing", "dep:ndn-join"]
 # The test-only fault layer (ndn-rs ndn-link.md §17B): the seeded profile of the
 # conformance's `--faulty` runs on a real link's face. NEVER enable in a shipped
 # binary; `tools/check-shipped-features.sh` fails when one does.
@@ -70,11 +75,19 @@ nix = { version = "0.29", default-features = false, features = ["net"] }
 tokio = { workspace = true, features = ["full"] }
 # tests/direct.rs: devices on real forwarders (`EngineFaces`); tests/introductions.rs:
 # real data-layer devices on them, joining by a code's link hint.
-ndn-link   = { path = ".", features = ["engine", "introductions"] }
+ndn-link   = { path = ".", features = ["engine", "introductions", "collections"] }
 ndn-engine = { workspace = true }
 # examples/ladder.rs: the data layer (`ndn-heap`) and its introductions (`ndn-invite`).
 ndn-heap   = { workspace = true }
 ndn-invite = { workspace = true }
+# tests/collections.rs: what a device with collections runs beside its links.
+ndn-join    = { workspace = true }
+ndn-access  = { path = "../../../../ndn-rs/crates/app/ndn-access" }
+ndn-notice  = { path = "../../../../ndn-rs/crates/app/ndn-notice" }
+ndn-object  = { path = "../../../../ndn-rs/crates/app/ndn-object" }
+ndn-policy  = { path = "../../../../ndn-rs/crates/app/ndn-policy" }
+ndn-refusal = { path = "../../../../ndn-rs/crates/core/ndn-refusal" }
+ndn-signer  = { path = "../../../../ndn-rs/crates/security/ndn-signer" }
 # The moved hint and name items the tests use (`LinkHint`, `introduction_prefixes`, …).
 ndn-pair-code = { workspace = true }
 ndn-app    = { workspace = true }

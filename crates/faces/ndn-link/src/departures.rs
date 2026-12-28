@@ -381,10 +381,7 @@ impl Departures {
                 .filter(|m| m.departure.key == *key && m.departure.until > now)
             {
                 let d = &mark.departure;
-                if surface.is_some_and(|s| s.departure_carries(&d.record, name))
-                    || names_a_key_of(&folder_namespace(&d.folder), name)
-                    || names_a_key_of(&signer_device(&d.record), name)
-                {
+                if carries(d, name, surface) {
                     carried = true;
                     if undigested(name) == undigested(&d.record) {
                         mark.sightings = mark.sightings.saturating_add(1);
@@ -398,6 +395,20 @@ impl Departures {
             self.inner.sighted.send_modify(|n| *n += 1);
         }
         carried
+    }
+
+    /// [`carried_by`](Self::carried_by), counting nothing.
+    pub(crate) fn tells(
+        &self,
+        key: &KeyFingerprint,
+        name: &Name,
+        surface: Option<&Arc<dyn Introductions>>,
+        now: SystemTime,
+    ) -> bool {
+        let state = self.inner.state.lock();
+        state
+            .live(key, now)
+            .any(|m| carries(&m.departure, name, surface))
     }
 
     /// Whether the record of every mark of `key` in force has crossed the
@@ -428,6 +439,14 @@ impl Departures {
     fn sink(&self) -> Option<Arc<dyn DepartureSink>> {
         self.inner.state.lock().sink.clone()
     }
+}
+
+/// Whether a packet named `name` may cross for `d`: its record, as the data
+/// layer names it, and the keys that validate it.
+fn carries(d: &Departure, name: &Name, surface: Option<&Arc<dyn Introductions>>) -> bool {
+    surface.is_some_and(|s| s.departure_carries(&d.record, name))
+        || names_a_key_of(&folder_namespace(&d.folder), name)
+        || names_a_key_of(&signer_device(&d.record), name)
 }
 
 /// `name` without a trailing implicit digest.

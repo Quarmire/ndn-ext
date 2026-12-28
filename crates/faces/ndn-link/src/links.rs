@@ -30,12 +30,13 @@ use crate::departures::Departures;
 use crate::direct::{Direct, Whom, direct_up};
 use crate::grants::Grants;
 use crate::host::{FaceSink, LinkTrust, PathCandidate, PathSource};
-use crate::joined::{JoinedRoutes, JoinedSet};
+use crate::introduce::Introductions;
+use crate::joined::{CollectionPaths, JoinedRoutes, JoinedSet};
 use crate::peer::{LinkMode, LinkReliability, PeerId, PeerSpec, Peers};
 use crate::policy::{Backoff, ENROLLMENT_IDLE, MESSAGE_DEADLINE};
 use crate::presence::{DirectOptions, MemberEntry};
 use crate::relays::RelayOptions;
-use crate::routes::{RelayRoutes, grant_group_routes, routes_for};
+use crate::routes::{RelayRoutes, collection_grant_routes, grant_group_routes, routes_for};
 use crate::serving::QuotaState;
 use crate::signal::Signal;
 use crate::slots::EnrollmentSlots;
@@ -143,7 +144,7 @@ pub struct Links {
     pub(crate) present: Mutex<HashMap<PeerId, HashSet<KeyFingerprint>>>,
     /// What strangers' introduction links may carry
     /// ([`Links::set_introductions`]); `None`: this device takes none.
-    pub(crate) introductions: Mutex<Option<Arc<dyn crate::introduce::Introductions>>>,
+    pub(crate) introductions: Arc<crate::introduce::Served>,
     /// The pairing codes this device's CAs have open ([`Links::set_pairing_codes`]): while
     /// one is, a stranger's introduction link is taken too; `None`: it makes no codes.
     pub(crate) pairing_codes: Mutex<Option<Arc<dyn crate::introduce::PairingCodes>>>,
@@ -179,7 +180,7 @@ pub struct Links {
     pub(crate) address_watch: Mutex<Option<CancellationToken>>,
     /// What stops the task that follows a device's joined folders
     /// ([`LinkHints::serve`](crate::LinkHints::serve)): there is one at most.
-    #[cfg(feature = "introductions")]
+    #[cfg(any(feature = "introductions", feature = "collections"))]
     pub(crate) joined_follow: Mutex<Option<CancellationToken>>,
     pub(crate) cancel: CancellationToken,
     /// Every task these links run ([`Tasks::spawn`](crate::tasks::Tasks::spawn)).
@@ -234,7 +235,7 @@ impl Links {
             sleepers: Sleepers::default(),
             members: Mutex::new(HashMap::new()),
             present: Mutex::new(HashMap::new()),
-            introductions: Mutex::new(None),
+            introductions: Arc::default(),
             pairing_codes: Mutex::new(None),
             followed_groups: Mutex::new(Vec::new()),
             introduced: Mutex::new(HashMap::new()),
@@ -244,7 +245,7 @@ impl Links {
             memory: OnceLock::new(),
             online: crate::online::Online::default(),
             address_watch: Mutex::new(None),
-            #[cfg(feature = "introductions")]
+            #[cfg(any(feature = "introductions", feature = "collections"))]
             joined_follow: Mutex::new(None),
             cancel,
             tasks,
@@ -443,6 +444,23 @@ impl Links {
         self.reroute_joined(Some(JoinedSet::bounded(routes)));
     }
 
+    /// The same for the collections of this device ([`CollectionPaths`],
+    /// ndn-rs join.md §6), replaced whole: the paths to each inviter, and
+    /// those to this person's other devices. `LinkHints::serve_joins` (feature
+    /// `collections`) calls it at every change.
+    pub fn set_collection_paths(&self, paths: CollectionPaths) {
+        self.reroute_joined(Some(JoinedSet::of_collections(paths)));
+    }
+
+    /// Every grant's routes again, for the links up now: which of them a
+    /// grant has depends on what the host serves.
+    #[cfg(feature = "collections")]
+    pub(crate) fn route_grants(&self) {
+        for grant in self.grants() {
+            self.route_grant_groups(&grant.key);
+        }
+    }
+
     /// Install and remove the joiner's routes each full link path is owed now
     /// (`set`, when given, replaces the set). The forwarder is told while the
     /// table is locked ([`LinkTable::reroute_joined`]).
@@ -467,9 +485,7 @@ impl Links {
     /// The namespaces owning the spaces the live entries of `key` grant, for
     /// those the data layer gives a sync group ([`Introductions::sync_group`]).
     fn granted_owners(&self, key: &KeyFingerprint) -> Vec<Name> {
-        let Some(surface) = self.introductions.lock().clone() else {
-            return Vec::new();
-        };
+        let surface = &self.introductions;
         self.grants
             .live_entries(key, SystemTime::now())
             .iter()
@@ -478,12 +494,27 @@ impl Links {
             .collect()
     }
 
+    /// What the live entries of `key` route over its link beside what `have`
+    /// does: the sync group of each owner, and what a collection asks its
+    /// people for ([`collection_grant_routes`]).
+    fn grant_routes(
+        &self,
+        key: &KeyFingerprint,
+        have: &[crate::host::Route],
+    ) -> Vec<crate::host::Route> {
+        let mut routes = grant_group_routes(&self.granted_owners(key), have);
+        let entries = self.grants.live_entries(key, SystemTime::now());
+        let more = collection_grant_routes(&entries, &[have, &routes].concat());
+        routes.extend(more);
+        routes
+    }
+
     /// An entry was added for `key` while its link may be up: the link a
     /// grant admitted routes the group of the new entry's owner at once (two
     /// people who invited each other share one link, made for the first
     /// entry). The forwarder is told while the link table is locked.
     pub(crate) fn route_grant_groups(&self, key: &KeyFingerprint) {
-        let routes = grant_group_routes(&self.granted_owners(key), &[]);
+        let routes = self.grant_routes(key, &[]);
         if routes.is_empty() {
             return;
         }
@@ -806,7 +837,7 @@ impl Links {
             quotas: &self.quotas,
             grants: &self.grants,
             departures: &self.departures,
-            introductions: self.introductions.lock().clone(),
+            introductions: Some(Arc::clone(&self.introductions) as _),
             pairing_codes: self.pairing_codes.lock().clone(),
             followed_groups: &self.followed_groups,
         }
@@ -1212,7 +1243,7 @@ impl Links {
         // layer gives the space a group (the filter carries only that
         // group's names): whichever side dialled it, whatever admitted it.
         if admitted.enrollment.is_none() {
-            let more = grant_group_routes(&self.granted_owners(&admitted.fingerprint), &routes);
+            let more = self.grant_routes(&admitted.fingerprint, &routes);
             routes.extend(more);
         }
         // A person is told of a departure by a full link only: what a peer says

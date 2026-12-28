@@ -387,7 +387,7 @@ pub use host::{
     ConfiguredEndpoints, FaceSink, LinkTrust, OwnMembership, PathCandidate, PathSource, Route,
 };
 pub use introduce::{CodePoll, CodeRequest, FirstContact, Introductions, PairingCodes};
-pub use joined::JoinedRoutes;
+pub use joined::{CollectionPaths, InviterPaths, JoinedRoutes};
 pub use links::{LinkSetup, Links, ShutdownRefused};
 pub use memory::{
     LinkMemory, MemoryFuture, MemoryOptions, MemoryReport, PeerRecord, RememberedPeer,

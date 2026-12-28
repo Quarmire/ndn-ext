@@ -2568,6 +2568,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndn-access"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "getrandom 0.2.17",
+ "ndn-object",
+ "ndn-packet",
+ "ndn-policy",
+ "ndn-refusal",
+ "ndn-security",
+ "ndn-signer",
+ "ndn-tlv",
+ "parking_lot",
+ "sha2 0.11.0",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "ndn-app"
 version = "0.1.0"
 dependencies = [
@@ -3238,6 +3258,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndn-join"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "getrandom 0.2.17",
+ "hkdf 0.13.0",
+ "ndn-access",
+ "ndn-app",
+ "ndn-cert",
+ "ndn-notice",
+ "ndn-object",
+ "ndn-packet",
+ "ndn-pair-code",
+ "ndn-policy",
+ "ndn-refusal",
+ "ndn-security",
+ "ndn-signer",
+ "ndn-sync",
+ "ndn-tlv",
+ "parking_lot",
+ "sha2 0.11.0",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "web-time",
+ "zeroize",
+]
+
+[[package]]
 name = "ndn-keychain"
 version = "0.1.0"
 dependencies = [
@@ -3268,6 +3318,7 @@ dependencies = [
  "bytes",
  "futures",
  "getrandom 0.2.17",
+ "ndn-access",
  "ndn-app",
  "ndn-cert",
  "ndn-engine",
@@ -3277,12 +3328,18 @@ dependencies = [
  "ndn-heap",
  "ndn-identity",
  "ndn-invite",
+ "ndn-join",
  "ndn-link",
  "ndn-mgmt-wire",
  "ndn-namespace",
+ "ndn-notice",
+ "ndn-object",
  "ndn-packet",
  "ndn-pair-code",
+ "ndn-policy",
+ "ndn-refusal",
  "ndn-security",
+ "ndn-signer",
  "ndn-sync",
  "ndn-tlv",
  "ndn-transport",
@@ -3420,6 +3477,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndn-notice"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "fastrand",
+ "futures",
+ "ndn-app",
+ "ndn-object",
+ "ndn-packet",
+ "ndn-policy",
+ "ndn-refusal",
+ "ndn-security",
+ "ndn-signer",
+ "ndn-sync",
+ "ndn-tlv",
+ "parking_lot",
+ "sha2 0.11.0",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "web-time",
+]
+
+[[package]]
+name = "ndn-object"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "getrandom 0.2.17",
+ "ndn-app",
+ "ndn-crypto-core",
+ "ndn-packet",
+ "ndn-refusal",
+ "ndn-signer",
+ "ndn-sync",
+ "ndn-tlv",
+ "parking_lot",
+ "sha2 0.11.0",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "web-time",
+]
+
+[[package]]
 name = "ndn-observability"
 version = "0.1.0"
 dependencies = [
@@ -3530,6 +3632,24 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "ndn-policy"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ndn-object",
+ "ndn-packet",
+ "ndn-refusal",
+ "ndn-security",
+ "ndn-signer",
+ "ndn-sync",
+ "ndn-tlv",
+ "parking_lot",
+ "sha2 0.11.0",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -3836,6 +3956,16 @@ dependencies = [
 [[package]]
 name = "ndn-signals-core"
 version = "0.1.0"
+
+[[package]]
+name = "ndn-signer"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ndn-packet",
+ "ndn-refusal",
+ "ndn-security",
+]
 
 [[package]]
 name = "ndn-storage"

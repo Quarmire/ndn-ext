@@ -19,6 +19,8 @@ use ndn_pair_code::{HintCandidate, HintKind, LinkHint, introduction_prefixes};
 
 use crate::links::Links;
 
+#[cfg(feature = "collections")]
+mod collections;
 #[cfg(feature = "introductions")]
 mod serve;
 

@@ -54,10 +54,42 @@ pub struct JoinedRoutes {
     pub push: bool,
 }
 
+/// The paths of a device's collections
+/// ([`Links::set_collection_paths`](crate::Links::set_collection_paths);
+/// ndn-rs join.md §6).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CollectionPaths {
+    /// Over the link to the device that let this one in, for each collection.
+    pub joined: Vec<InviterPaths>,
+    /// Over the link to each other device of the person: who that person is,
+    /// and the other writers of all their collections.
+    pub own: Option<(Name, Vec<Name>)>,
+}
+
+/// The paths of one collection this device joined. As for [`JoinedRoutes`],
+/// the link must have proved the inviter's key and been admitted by an
+/// identity that validates in the owner's namespace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InviterPaths {
+    pub inviter: KeyFingerprint,
+    pub owner: Name,
+    /// The owner, and names under them that need a path of their own.
+    pub owned: Vec<Name>,
+    /// Other persons, each whole, within the bounds of the joiner's routes.
+    pub persons: Vec<Name>,
+}
+
+/// What a set of collections routes beside the persons of each.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Paths {
+    owned: Vec<(KeyFingerprint, Name, Vec<Name>)>,
+    own: Option<(Name, Vec<Name>)>,
+}
+
 /// The set as [`Links::set_joined_routes`](crate::Links::set_joined_routes)
 /// holds it: within its bounds, replaced whole.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct JoinedSet(Vec<JoinedRoutes>);
+pub(crate) struct JoinedSet(Vec<JoinedRoutes>, Paths);
 
 /// Whether `ns` is the root or overlaps `/localhost` or `/localhop` (equal, under
 /// or above): a route for it over a peer's link would divert this host's own
@@ -151,7 +183,41 @@ impl JoinedSet {
                  they are not routed over a peer's link"
             );
         }
-        Self(kept)
+        Self(kept, Paths::default())
+    }
+
+    /// The set of a device's collections: the persons of the joined ones
+    /// within [`bounded`](Self::bounded)'s bounds, and at most
+    /// [`JOINED_ROUTES_MAX`] for the person's own devices, the first in the
+    /// order given. What the inviters list takes nothing from those.
+    pub(crate) fn of_collections(paths: CollectionPaths) -> Self {
+        let mut owned = Vec::new();
+        let mut persons = Vec::new();
+        for p in paths.joined {
+            let of = p.owned.into_iter().filter(|x| !overlaps_local_scope(x));
+            owned.push((p.inviter, p.owner.clone(), of.collect()));
+            persons.push(JoinedRoutes {
+                inviter: p.inviter,
+                owner: p.owner,
+                namespaces: p.persons,
+                push: false,
+            });
+        }
+        let own = paths.own.map(|(me, mut of)| {
+            of.retain(|x| !overlaps_local_scope(x));
+            if of.len() > JOINED_ROUTES_MAX {
+                tracing::warn!(
+                    target: "face.quic",
+                    writers = of.len(),
+                    "this person's collections have more writers than are routed to their other \
+                     devices ({JOINED_ROUTES_MAX}): those devices reach the rest only by what \
+                     this device keeps; end the collections you no longer use"
+                );
+                of.truncate(JOINED_ROUTES_MAX);
+            }
+            (me, of)
+        });
+        Self(Self::bounded(persons).0, Paths { owned, own })
     }
 
     /// The prefixes to route over the link to `fingerprint`, whose identities
@@ -171,20 +237,28 @@ impl JoinedSet {
         fingerprint: &KeyFingerprint,
         identities: &[Identity],
     ) -> BTreeSet<Name> {
+        let of = |owner: &Name| {
+            identities
+                .iter()
+                .any(|id| id.served.is_none() && id.namespace == *owner)
+        };
+        let Paths { owned, own } = &self.1;
+        let owned = owned
+            .iter()
+            .filter(|(key, owner, _)| key == fingerprint && of(owner))
+            .flat_map(|(_, _, names)| names);
+        let own = own.iter().filter(|(me, _)| of(me)).flat_map(|(_, of)| of);
         self.0
             .iter()
             .filter(|f| f.inviter == *fingerprint)
-            .filter(|f| {
-                identities
-                    .iter()
-                    .any(|id| id.served.is_none() && id.namespace == f.owner)
-            })
+            .filter(|f| of(&f.owner))
             .flat_map(|f| {
                 f.namespaces.iter().flat_map(move |ns| {
                     let group = f.push.then(|| sync_group(ns));
                     std::iter::once(ns.clone()).chain(group)
                 })
             })
+            .chain(owned.chain(own).cloned())
             .collect()
     }
 }

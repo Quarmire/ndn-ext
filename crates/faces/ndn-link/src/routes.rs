@@ -1,13 +1,14 @@
 //! The routes an admitted link gets.
 
+use bytes::Bytes;
 use ndn_cert::onboarding::rdr_prefix;
 use ndn_cert::roles::Role;
-use ndn_packet::Name;
+use ndn_packet::{Name, NameComponent};
 use ndn_security::cert_name::key_name_of;
 use ndn_security::sync_group;
 
 use crate::admission::{Admitted, Enrollment, Identity};
-use crate::grants::Grant;
+use crate::grants::{Grant, GrantRole, is_collection};
 use crate::host::Route;
 use crate::peer::{PeerSpec, Peers};
 use crate::policy::{JOINED_ROUTE_COST, VIA_RELAY_COST};
@@ -132,6 +133,28 @@ pub(crate) fn routes_for(
 pub(crate) fn grant_group_routes(owners: &[Name], have: &[Route]) -> Vec<Route> {
     let groups: Vec<Name> = owners.iter().map(sync_group).collect();
     unrouted(&groups, have, 0)
+}
+
+/// The routes the entries for collections (ndn-rs join.md §6) add, unless
+/// `have` routes them: toward each person let in, the certificates of their
+/// encryption key, which a list is wrapped to, and of a writer their values.
+/// Above every real path's cost: what a longer or cheaper path reaches, it
+/// keeps.
+pub(crate) fn collection_grant_routes(entries: &[Grant], have: &[Route]) -> Vec<Route> {
+    let mut prefixes = Vec::new();
+    for e in entries.iter().filter(|e| is_collection(&e.folder)) {
+        for ns in &e.namespaces {
+            let under = |word: &'static [u8]| {
+                ns.clone()
+                    .append_component(NameComponent::keyword(Bytes::from_static(word)))
+            };
+            prefixes.push(under(b"enc").append("KEY"));
+            if e.role == GrantRole::Writer {
+                prefixes.push(under(b"obj"));
+            }
+        }
+    }
+    unrouted(&prefixes, have, JOINED_ROUTE_COST)
 }
 
 /// The routes at `cost` for `prefixes`, once each, that `have` does not route

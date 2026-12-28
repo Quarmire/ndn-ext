@@ -1,0 +1,844 @@
+//! Devices of several persons, each with a forwarder of its own, real QUIC links on loopback, and
+//! the whole of what a device with collections runs. A forwarder and the programs on it trust
+//! apart, as a daemon and a service do: the first holds only who was taken in by a code.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant, SystemTime};
+
+use bytes::Bytes;
+use ndn_access::{Access, Admission, LocalOpener, PersonKeys, Sealed, ValidatorPersonKeys};
+use ndn_app::{EngineAppExt, Node, ServeGuard};
+use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
+use ndn_face_quic::{KeyFingerprint, LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
+use ndn_join::{
+    Adoption, Anchor, Code, Config, Departure, Grant, Host, Joins, Offer, Parts, PolicyId, Refused,
+    Role,
+};
+use ndn_link::{
+    ConfiguredEndpoints, EngineFaces, FaceSink, HostCandidates, LinkHints, LinkReliability,
+    LinkSetup, LinkTrust, Links, RelayService, Route, ServePolicy,
+};
+use ndn_notice::{Contexts, Notices};
+use ndn_object::{
+    Draft, KIND_DATA_MIN, LocalLedger, Net, ObjectRoot, Objects, Oid, Store, Value, VersionName,
+    key_digest,
+};
+use ndn_packet::encode::InterestBuilder;
+use ndn_packet::{Name, NameComponent};
+use ndn_pair_code::{LinkHint, introduction_prefixes};
+use ndn_policy::{
+    ContextRevocations, MarkRevocations, Policy, PolicyBody, ValidatorTrust, Verdict,
+};
+use ndn_refusal::{NextStep, Reason};
+use ndn_security::{
+    CertCache, Certificate, EncKeys, FilePib, KeyStore, Keyring, MemorySuspectStore,
+    SecurityProfile, SuspectMarks, SuspectStore, Validator,
+};
+use ndn_signer::{BoxFuture, Claim, LocalSigner, PacketSigner, StreamKey, StreamLedger};
+use ndn_sync::{DataStore, MemoryStore};
+use ndn_transport::{Face, FaceId};
+use parking_lot::Mutex;
+use tokio::time::sleep;
+use tokio_util::sync::{CancellationToken, DropGuard};
+
+use super::people::{Key, Person, cert, n};
+
+pub const LONG: Duration = Duration::from_secs(40);
+
+fn clock() -> u64 {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    now.unwrap().as_millis() as u64
+}
+
+fn is_kw(c: &NameComponent, word: &str) -> bool {
+    c.typ == ndn_packet::tlv_type::KEYWORD && c.value.as_ref() == word.as_bytes()
+}
+
+/// The persons, and what is known of them to whoever asks for their context.
+#[derive(Clone)]
+pub struct World(Arc<BTreeMap<Name, Person>>);
+
+/// How a device differs from the plain one.
+#[derive(Clone, Copy, Default)]
+pub struct Setup {
+    /// Its links lay no way to any value by its writer's name, only to devices and groups.
+    pub no_ways: bool,
+    /// Its forwarder validates what comes over links.
+    pub validates: bool,
+    /// Its host doesn't have the forwarder carry anyone.
+    pub no_carry: bool,
+}
+
+impl World {
+    pub async fn new() -> World {
+        let mut all = BTreeMap::new();
+        for (name, devices) in [
+            ("/alice", &[("admin", "laptop"), ("member", "tablet")][..]),
+            ("/bob", &[("member", "phone")]),
+            ("/carol", &[("member", "d")]),
+            ("/mallory", &[("member", "d")]),
+            ("/erin", &[("member", "d")]),
+        ] {
+            let p = Person::new(name, devices).await;
+            all.insert(p.ns.clone(), p);
+        }
+        World(Arc::new(all))
+    }
+
+    pub fn p(&self, name: &str) -> &Person {
+        &self.0[&n(name)]
+    }
+
+    pub async fn device(&self, person: &str, label: &'static str) -> Dev {
+        self.device_with(person, label, Setup::default()).await
+    }
+
+    pub async fn device_with(&self, person: &str, label: &'static str, setup: Setup) -> Dev {
+        let dir = Arc::new(tempfile::tempdir().unwrap());
+        let p = self.p(person);
+        let own = async || {
+            let k = Arc::new(Keyring::new());
+            p.put_in(&k).await;
+            k
+        };
+        let kept = Kept {
+            key: p.devices[label].0.clone(),
+            person: p.ns.clone(),
+            stores: std::array::from_fn(|_| Arc::new(MemoryStore::new())),
+            keyring: own().await,
+            forwarder: own().await,
+            certs: Arc::new(CertCache::new()),
+            dir,
+        };
+        kept.certs.insert(cert(&p.devices[label].1));
+        let pib = kept.dir.path().join("pib");
+        let pib = FilePib::create(pib, None, KeyStore::File).unwrap();
+        pib.store_secret(&p.enc.0, &p.enc.1).unwrap();
+        Dev::open(self.clone(), kept, 1, setup).await
+    }
+}
+
+/// What a device keeps when it stops.
+#[derive(Clone)]
+struct Kept {
+    key: Key,
+    person: Name,
+    /// Versions, the policy's, the notices', the codes'.
+    stores: [Arc<MemoryStore>; 4],
+    keyring: Arc<Keyring>,
+    forwarder: Arc<Keyring>,
+    certs: Arc<CertCache>,
+    dir: Arc<tempfile::TempDir>,
+}
+
+pub struct Dev {
+    pub world: World,
+    kept: Kept,
+    run: u8,
+    pub engine: ForwarderEngine,
+    pub links: Arc<Links>,
+    pub key: KeyFingerprint,
+    addr: SocketAddr,
+    pub objects: Arc<Objects>,
+    pub policy: Arc<Policy>,
+    pub access: Arc<Access>,
+    pub notices: Arc<Notices>,
+    pub joins: Arc<Joins>,
+    node: Node,
+    serving: Mutex<Vec<ServeGuard>>,
+    pub cancel: CancellationToken,
+    _shutdown: ShutdownHandle,
+    _stop: DropGuard,
+}
+
+/// What the link library trusts: who the forwarder holds.
+struct Trust {
+    keyring: Arc<Keyring>,
+    certs: Arc<CertCache>,
+    own: Bytes,
+}
+
+impl LinkTrust for Trust {
+    fn keyring(&self) -> &Arc<Keyring> {
+        &self.keyring
+    }
+    fn own_chain(&self) -> Vec<Bytes> {
+        vec![self.own.clone()]
+    }
+    fn known_certificate(&self, name: &Name) -> Option<Certificate> {
+        self.certs.get_valid(name)
+    }
+    fn known_certificate_of_key(&self, _: &KeyFingerprint) -> Option<Certificate> {
+        None
+    }
+}
+
+/// The forwarder, without the routes a device set up so doesn't get.
+struct Faces {
+    engine: EngineFaces,
+    no_ways: bool,
+    world: World,
+}
+
+impl FaceSink for Faces {
+    fn alloc_face_id(&self) -> FaceId {
+        self.engine.alloc_face_id()
+    }
+    fn add_face(&self, face: Face, cancel: CancellationToken) {
+        self.engine.add_face(face, cancel);
+    }
+    fn remove_face(&self, face: FaceId) {
+        self.engine.remove_face(face);
+    }
+    fn add_routes(&self, face: FaceId, routes: &[Route]) {
+        let by_name = |p: &Name| {
+            let last = p.components().last();
+            self.world.0.contains_key(p)
+                || last.is_some_and(|c| is_kw(c, "obj"))
+                || p.components()
+                    .iter()
+                    .any(|c| is_kw(c, "acl") || is_kw(c, "key"))
+        };
+        let kept: Vec<Route> = (routes.iter())
+            .filter(|r| !self.no_ways || !by_name(&r.prefix))
+            .cloned()
+            .collect();
+        self.engine.add_routes(face, &kept);
+    }
+    fn remove_routes(&self, face: FaceId, prefixes: &[Name]) {
+        self.engine.remove_routes(face, prefixes);
+    }
+    fn routes_to(&self, face: FaceId) -> bool {
+        self.engine.routes_to(face)
+    }
+    fn side_routes(&self, face: FaceId) -> usize {
+        self.engine.side_routes(face)
+    }
+    fn side_remove_face(&self, face: FaceId) {
+        self.engine.side_remove_face(face);
+    }
+    fn transit(&self, namespace: &Name, served: bool) {
+        self.engine.transit(namespace, served);
+    }
+}
+
+struct TestHost {
+    world: World,
+    person: Name,
+    engine: ForwarderEngine,
+    keyring: Arc<Keyring>,
+    forwarder: Arc<Keyring>,
+    store: Store,
+    policy: Arc<Policy>,
+    access: Arc<Access>,
+    notices: OnceLock<Weak<Notices>>,
+    hints: LinkHints,
+    /// The key that answered for each inviter dialled.
+    reached: Mutex<BTreeMap<Name, [u8; 32]>>,
+    /// Whose answer to an introduction the forwarder lets through.
+    reaching: Mutex<BTreeSet<Name>>,
+    carried: Mutex<BTreeSet<Name>>,
+    carries: bool,
+}
+
+fn later(why: impl Into<String>) -> Refused {
+    Refused {
+        reason: Reason::new(NextStep::RetryLater, 9),
+        why: why.into(),
+        retry_after_ms: None,
+    }
+}
+
+impl Host for TestHost {
+    fn anchor(&self) -> Option<Anchor> {
+        Some(Anchor {
+            context: self.world.0[&self.person].context.clone(),
+            lineage: self.world.0[&self.person].lineage(),
+        })
+    }
+
+    fn adopt<'a>(&'a self, a: &'a Adoption) -> BoxFuture<'a, Result<(), Refused>> {
+        Box::pin(async move {
+            for keyring in [&self.keyring, &self.forwarder] {
+                if keyring.held(&a.link().namespace).is_none() {
+                    let r = ndn_cert::adopt_introduced(keyring, a.link(), a.lineage(), |_| Ok(()));
+                    r.await.map_err(|e| later(e.to_string()))?;
+                }
+            }
+            ndn_namespace::sync_group::carry(&self.engine, &a.link().namespace);
+            Ok(())
+        })
+    }
+
+    fn refresh<'a>(&'a self, person: &'a Name) -> BoxFuture<'a, Result<(), Refused>> {
+        Box::pin(async move {
+            let of = self.world.0.get(person).ok_or_else(|| later("nobody"))?;
+            let (policy, access) = (self.policy.fetching(), self.policy.fetching());
+            of.put_in(&self.keyring).await;
+            self.store.insert(of.enc.2.clone())?;
+            self.policy.refresh().await?;
+            self.policy.refreshed(person, &policy, 1);
+            self.access.refreshed(person, &access, 1);
+            Ok(())
+        })
+    }
+
+    fn follow<'a>(
+        &'a self,
+        p: &'a PolicyId,
+        want: &'a [Name],
+    ) -> BoxFuture<'a, Result<(), Refused>> {
+        Box::pin(async move {
+            ndn_namespace::sync_group::carry(&self.engine, &p.owner);
+            let notices = self.notices.get().and_then(Weak::upgrade);
+            let notices = notices.ok_or_else(|| later("closed"))?;
+            notices.join(p).await?;
+            notices.want(p, want);
+            Ok(())
+        })
+    }
+
+    fn carry(&self, persons: &BTreeSet<Name>) {
+        if !self.carries {
+            return;
+        }
+        let transit = self.engine.transit();
+        let mut now = self.carried.lock();
+        let carry = || ();
+        persons.difference(&now).for_each(|p| transit.add(p, carry));
+        now.difference(persons)
+            .for_each(|p| transit.remove(p, carry));
+        now.clone_from(persons);
+    }
+
+    fn addresses(&self) -> Option<LinkHint> {
+        self.hints.hint()
+    }
+
+    fn reach<'a>(
+        &'a self,
+        inviter: &'a Name,
+        at: Option<SocketAddr>,
+        within: Duration,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if self.reaching.lock().insert(inviter.clone()) {
+                for x in introduction_prefixes(inviter) {
+                    self.engine.transit().add(&x, || ());
+                }
+            }
+            let at = at.ok_or("no address")?;
+            let key = self.hints.dial_first(inviter, at, within).await?;
+            self.reached.lock().insert(inviter.clone(), key);
+            Ok(())
+        })
+    }
+
+    fn release(&self, inviter: &Name) {
+        if self.reaching.lock().remove(inviter) {
+            for x in introduction_prefixes(inviter) {
+                self.engine.transit().remove(&x, || ());
+            }
+        }
+        if let Some(key) = self.reached.lock().remove(inviter) {
+            let candidates = Vec::new();
+            self.hints.undial(&LinkHint { key, candidates }, inviter);
+        }
+    }
+
+    fn grant(&self, g: &Grant) {
+        self.hints.grant_collection(g);
+    }
+    fn revoke_grant(&self, key: &[u8; 32], p: &PolicyId) {
+        self.hints.revoke_collection(key, p);
+    }
+    fn departure(&self, d: &Departure) {
+        self.hints.depart_collection(d);
+    }
+}
+
+/// A context wanted comes to the programs of the device, not to its forwarder.
+struct Fetching {
+    world: World,
+    keyring: Arc<Keyring>,
+}
+
+impl Contexts for Fetching {
+    fn want(&self, name: &Name, _: Vec<Name>) {
+        let known = self.world.0.keys().find(|ns| name.has_prefix(ns)).cloned();
+        if let Some(ns) = known {
+            let (world, keyring) = (self.world.clone(), Arc::clone(&self.keyring));
+            tokio::spawn(async move { world.0[&ns].put_in(&keyring).await });
+        }
+    }
+    fn held(&self, _: &Name) -> Vec<Bytes> {
+        Vec::new()
+    }
+}
+
+impl Dev {
+    async fn open(world: World, kept: Kept, run: u8, setup: Setup) -> Dev {
+        let raw = kept.key.signer().public_key_bytes();
+        let validator = Arc::new(Validator::with_keyring(
+            Arc::clone(&kept.keyring),
+            Arc::clone(&kept.certs),
+            None,
+            9,
+        ));
+        let suspects: Arc<dyn SuspectStore> = Arc::new(MemorySuspectStore::new());
+        let marks = SuspectMarks::open(suspects, vec![kept.person.clone()], clock).unwrap();
+        validator.attach_suspect_marks(Arc::clone(&marks)).unwrap();
+        let disk = |i: usize| Arc::clone(&kept.stores[i]) as Arc<dyn DataStore>;
+        let store = Store::open(disk(0)).unwrap();
+        // Its person's encryption certificate, as an enrolled device has it.
+        store.insert(world.0[&kept.person].enc.2.clone()).unwrap();
+        let signer: Arc<dyn PacketSigner> = Arc::new(LocalSigner::new(Arc::new(kept.key.signer())));
+        let ledger = Arc::new(LocalLedger::open(store.clone(), &[raw]).unwrap());
+        let objects = Objects::open_unreplayed(ledger, kept.person.clone(), signer.clone(), raw);
+        let objects = Arc::new(objects.unwrap());
+        let trust = ValidatorTrust::new(Arc::clone(&validator), kept.key.name.clone(), clock);
+        let policy = Policy::open(
+            Arc::clone(&objects),
+            disk(1),
+            Arc::new(trust),
+            vec![
+                Arc::new(MarkRevocations::new(
+                    marks,
+                    Arc::clone(&kept.keyring),
+                    Arc::clone(&objects),
+                )),
+                Arc::new(ContextRevocations::new(Arc::clone(&kept.keyring))),
+            ],
+        );
+        let policy = Arc::new(policy.await.unwrap());
+        let keys: Arc<dyn PersonKeys> = Arc::new(ValidatorPersonKeys::new(
+            Arc::clone(&validator),
+            Arc::clone(&objects),
+            clock,
+        ));
+        let pib = FilePib::open(kept.dir.path().join("pib"), None).unwrap();
+        let opener = LocalOpener::new(
+            Arc::clone(&policy),
+            Arc::clone(&objects),
+            Arc::new(EncKeys::open(Arc::new(pib))),
+            Arc::clone(&validator),
+            kept.key.name.clone(),
+        );
+        let access = Access::open(
+            Arc::clone(&policy),
+            Arc::clone(&objects),
+            Arc::clone(&signer),
+            Arc::clone(&keys),
+            Arc::new(opener),
+        );
+        let access = Arc::new(access.unwrap());
+
+        let engine = EngineBuilder::new(EngineConfig::default());
+        let engine = match setup.validates {
+            false => engine.security_profile(SecurityProfile::Disabled),
+            true => engine.validator(Arc::new(Validator::with_keyring(
+                Arc::clone(&kept.forwarder),
+                Arc::clone(&kept.certs),
+                None,
+                9,
+            ))),
+        };
+        let (engine, shutdown) = engine.build().await.unwrap();
+        ndn_namespace::sync_group::carry(&engine, &kept.person);
+        let cancel = CancellationToken::new();
+        let link_key = LinkKey::from_signer(Arc::new(kept.key.signer())).unwrap();
+        let key = link_key.fingerprint();
+        let link_key: Arc<dyn LinkKeySource> = Arc::new(link_key);
+        let transport = LinkTransportConfig::default();
+        let at = "127.0.0.1:0".parse().unwrap();
+        let socket = LinkEndpoint::bind(at, Arc::clone(&link_key), &transport, true).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let person = &world.0[&kept.person];
+        let own = (person.devices.values()).find(|(k, _)| k.name == kept.key.name);
+        let links = Links::start(
+            LinkSetup {
+                peers: Vec::new(),
+                key: link_key,
+                trust: Arc::new(Trust {
+                    keyring: Arc::clone(&kept.forwarder),
+                    certs: Arc::clone(&kept.certs),
+                    own: own.unwrap().1.clone(),
+                }),
+                faces: Arc::new(Faces {
+                    engine: EngineFaces(engine.clone()),
+                    no_ways: setup.no_ways,
+                    world: world.clone(),
+                }),
+                paths: Arc::new(ConfiguredEndpoints),
+                candidates: vec![Arc::new(HostCandidates {
+                    include_local: true,
+                })],
+                socket: Some(Arc::new(socket)),
+                transport,
+                relays: Default::default(),
+                service: RelayService {
+                    serve: ServePolicy::Own,
+                    ..RelayService::default()
+                },
+                direct: Default::default(),
+                reliability: LinkReliability::default(),
+            },
+            cancel.clone(),
+            &tokio_util::task::TaskTracker::new(),
+        );
+        let hints = LinkHints::new(Arc::clone(&links));
+        let host = Arc::new(TestHost {
+            world: world.clone(),
+            person: kept.person.clone(),
+            engine: engine.clone(),
+            keyring: Arc::clone(&kept.keyring),
+            forwarder: Arc::clone(&kept.forwarder),
+            store,
+            policy: Arc::clone(&policy),
+            access: Arc::clone(&access),
+            notices: OnceLock::new(),
+            hints: hints.clone(),
+            reached: Mutex::default(),
+            reaching: Mutex::default(),
+            carried: Mutex::default(),
+            carries: !setup.no_carry,
+        });
+        let device = kept.key.device();
+        let notices = Notices::open(
+            Arc::clone(&policy),
+            Arc::clone(&objects),
+            Arc::clone(&signer),
+            Arc::clone(&validator),
+            Net::new(
+                engine.app_node(cancel.child_token()),
+                Duration::from_secs(4),
+            ),
+            engine.app_face(cancel.child_token()).connection,
+            disk(2),
+            Arc::new(Fetching {
+                world: world.clone(),
+                keyring: Arc::clone(&kept.keyring),
+            }),
+            device.clone(),
+            ndn_notice::Config::default(),
+        );
+        let notices = notices.await.unwrap();
+        host.notices.set(Arc::downgrade(&notices)).unwrap();
+        let node = engine.app_node(cancel.child_token());
+        let parts = Parts {
+            policy: Arc::clone(&policy),
+            access: Arc::clone(&access),
+            objects: Arc::clone(&objects),
+            signer,
+            notices: Arc::clone(&notices),
+            validator,
+            keys,
+            app: engine.app_node(cancel.child_token()),
+            records: disk(3),
+            host,
+            device,
+            clock,
+        };
+        let cfg = Config {
+            local_addresses: true,
+            ..Config::default()
+        };
+        let joins = Joins::open(parts, cfg).await.unwrap();
+        hints.serve_joins(&joins);
+        let dev = Dev {
+            world,
+            kept,
+            run,
+            engine,
+            links,
+            key,
+            addr,
+            objects,
+            policy,
+            access,
+            notices,
+            joins,
+            node,
+            serving: Mutex::default(),
+            _stop: cancel.clone().drop_guard(),
+            cancel,
+            _shutdown: shutdown,
+        };
+        dev.serve_own().await;
+        dev
+    }
+
+    /// Stopped, and started again with what it keeps, at another address.
+    pub async fn restart(self, setup: Setup) -> Dev {
+        let joined: Vec<PolicyId> = (self.joins.joined().into_iter())
+            .map(|j| j.joined.collection)
+            .chain(self.policy.policies())
+            .collect();
+        self.links.shutdown().await.unwrap();
+        self.joins.close().await.unwrap();
+        self.notices.close().await.unwrap();
+        let (world, kept, run) = (self.world.clone(), self.kept.clone(), self.run + 1);
+        drop(self);
+        let dev = Dev::open(world, kept, run, setup).await;
+        for p in joined {
+            ndn_namespace::sync_group::carry(&dev.engine, &p.owner);
+            dev.notices.join(&p).await.unwrap();
+        }
+        dev
+    }
+
+    pub fn name(&self) -> Name {
+        self.kept.key.device()
+    }
+
+    /// Answer what lies in the store under `prefix`.
+    pub async fn serve(&self, prefix: Name) {
+        let store = self.objects.store().clone();
+        self.answer(prefix, move |i| store.fetch(&i.name).ok().flatten())
+            .await;
+    }
+
+    pub async fn answer(
+        &self,
+        prefix: Name,
+        give: impl Fn(&ndn_packet::Interest) -> Option<Bytes> + Send + Sync + 'static,
+    ) {
+        let guard = self.node.serve(prefix, move |i, reply| {
+            let wire = give(&i);
+            async move {
+                let _ = match wire {
+                    Some(w) => reply.respond_bytes(w).await,
+                    None => reply.nack(ndn_packet::NackReason::NoRoute).await,
+                };
+            }
+        });
+        let guard = guard.await.unwrap();
+        self.serving.lock().push(guard);
+    }
+
+    /// What every device answers: the values, policies, lists and keys of its person that it
+    /// holds, its notices, and copies of what it holds of others.
+    async fn serve_own(&self) {
+        let of = |word: &str| self.kept.person.clone().append_component(keyword(word));
+        for word in ["obj", "pol", "acl", "key", "enc"] {
+            self.serve(of(word)).await;
+        }
+        for word in ["ntc", "held"] {
+            let notices = Arc::downgrade(&self.notices);
+            let prefix = self.name().append_component(keyword(word));
+            self.answer(prefix, move |i| notices.upgrade()?.answer(i))
+                .await;
+        }
+    }
+
+    /// Give up everything served so far.
+    pub fn serve_nothing(&self) {
+        self.serving.lock().clear();
+    }
+
+    async fn claim(&self, pid: &Name) -> Claim {
+        let ledger = self.objects.ledger();
+        let key = key_digest(&self.kept.key.signer().public_key_bytes());
+        ledger.claim(key, pid, [self.run; 16]).await.unwrap()
+    }
+
+    /// A collection of this person's; with a list naming nobody unless `plain`.
+    pub async fn collection(&self, id: &str, plain: bool) -> PolicyId {
+        let oid = Oid {
+            root: ObjectRoot::derived(&self.kept.person, id.as_bytes()),
+            readable: vec![NameComponent::generic(Bytes::copy_from_slice(
+                id.as_bytes(),
+            ))],
+        };
+        let claim = self.claim(&oid.pid()).await;
+        let body = PolicyBody {
+            scope: vec![Name::root()],
+            ..PolicyBody::default()
+        };
+        let p = self.policy.create(&claim, oid, body).await.unwrap();
+        self.notices.join(&p).await.unwrap();
+        if !plain {
+            self.access.create_list(&p, Vec::new()).await.unwrap();
+        }
+        p
+    }
+
+    pub async fn code(&self, p: &PolicyId, role: Role) -> Code {
+        let offer = Offer {
+            role,
+            ..Offer::default()
+        };
+        self.joins.invite(p, offer).await.unwrap()
+    }
+
+    pub async fn join(&self, code: &Code) {
+        let r = self.joins.join(&code.text).await;
+        if let Err(e) = r {
+            panic!("{}: {e}\n{:#?}", self.name(), self.links.report());
+        }
+    }
+
+    pub async fn admit(&self, p: &PolicyId, person: &str) {
+        let a = Admission {
+            person: n(person),
+            write: true,
+            readmit: Vec::new(),
+        };
+        let who = self.world.p(person);
+        who.put_in(&self.kept.keyring).await;
+        self.objects.store().insert(who.enc.2.clone()).unwrap();
+        self.access.admit(p, &a).await.unwrap();
+    }
+
+    pub async fn let_go(&self, p: &PolicyId, person: &str) {
+        // What they wrote stays.
+        let upto = (self.policy.positions(p, &n(person)).into_iter()).collect::<Vec<_>>();
+        let none = StreamKey {
+            key_digest: [1; 32],
+            pid: p.pid.clone(),
+            lane: 0,
+        };
+        let bound = ndn_policy::CutBound {
+            held_before_ms: None,
+            upto: upto.into_iter().chain([(none, 0)]).collect(),
+        };
+        self.access.let_go(p, &n(person), bound, &[]).await.unwrap();
+    }
+
+    /// Write `text` in `p`, sealed if `p` is, as soon as it can be.
+    pub async fn write(&self, p: &PolicyId, text: &str) -> VersionName {
+        let began = Instant::now();
+        loop {
+            match self.try_write(p, text).await {
+                Ok(v) => return v,
+                Err(e) if began.elapsed() < LONG => {
+                    tracing::debug!(why = %e, "not written yet");
+                    sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("{} can't write {text}: {e}", self.name()),
+            }
+        }
+    }
+
+    async fn try_write(&self, p: &PolicyId, text: &str) -> Result<VersionName, Refused> {
+        let head = self.policy.policy_heads(p).await?.remove(0);
+        let claim = self.claim(&p.pid).await;
+        let sealed = self.policy.acl_of(&head).is_some();
+        let root = match sealed {
+            true => self.objects.reserve_sealed_root()?,
+            false => ObjectRoot::derived(&self.kept.person, text.as_bytes()),
+        };
+        let value = match sealed {
+            false => Value::Plain(Bytes::copy_from_slice(text.as_bytes())),
+            true => match self.access.seal(&head, root, text.as_bytes()).await? {
+                Sealed::Value(v) => v,
+                Sealed::Unproven { want } => {
+                    self.notices.want(p, &want);
+                    return Err(later(format!("wants {want:?}")));
+                }
+            },
+        };
+        let draft = Draft {
+            oid: Some(Oid {
+                root,
+                readable: Vec::new(),
+            }),
+            kind: KIND_DATA_MIN,
+            parents: Vec::new(),
+            policy: Some(head),
+            claim,
+            value,
+            path: None,
+        };
+        self.objects.put(draft).await
+    }
+
+    /// Whether `v` is here and counts.
+    pub async fn has(&self, v: &VersionName) -> bool {
+        matches!(self.policy.judge(v).await, Verdict::Valid)
+    }
+
+    /// Until `v` is here and counts, `within` at most.
+    pub async fn gets(&self, v: &VersionName, within: Duration) -> Duration {
+        let what = format!("{} gets {}", self.name(), v.name());
+        until(&what, within, async || self.has(v).await).await
+    }
+
+    /// A link up to the device of `key`.
+    pub fn linked(&self, key: KeyFingerprint) -> bool {
+        self.face(key).is_some()
+    }
+
+    pub fn face(&self, key: KeyFingerprint) -> Option<FaceId> {
+        let report = self.links.report();
+        let link = report.links.iter().find(|l| l.key == Some(key))?;
+        link.paths.first().map(|p| p.face)
+    }
+
+    /// Link to `other`, known by its key.
+    pub async fn dial(&self, other: &Dev) {
+        let within = Duration::from_secs(10);
+        let (name, at) = (Some(other.name()), vec![other.addr]);
+        let r = self
+            .links
+            .dial_by_key(other.key, name, at, within, Vec::new());
+        r.await.unwrap();
+        until("linked", LONG, async || other.linked(self.key)).await;
+    }
+
+    /// Try to link to `other`; what stands in the way is the caller's to wait out.
+    pub async fn dial_quietly(&self, other: &Dev) {
+        let within = Duration::from_secs(2);
+        let (name, at) = (Some(other.name()), vec![other.addr]);
+        let r = self
+            .links
+            .dial_by_key(other.key, name, at, within, Vec::new());
+        if let Err(why) = r.await {
+            tracing::debug!(?why, "not linked");
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+
+    /// What comes back over the link to `key` for `name`: a Data, or why none.
+    pub async fn ask(&self, key: KeyFingerprint, name: &Name) -> Result<Bytes, String> {
+        let i = InterestBuilder::new(name.clone()).lifetime(Duration::from_secs(2));
+        self.ask_with(key, i).await
+    }
+
+    pub async fn ask_with(&self, key: KeyFingerprint, i: InterestBuilder) -> Result<Bytes, String> {
+        let face = self.face(key).ok_or("no link")?;
+        let mut consumer = self.engine.app_consumer(self.cancel.child_token());
+        let got = consumer.fetch_with_on(face, i).await;
+        got.map(|d| d.raw().clone()).map_err(|e| format!("{e:?}"))
+    }
+}
+
+pub fn keyword(word: &str) -> NameComponent {
+    NameComponent::keyword(Bytes::copy_from_slice(word.as_bytes()))
+}
+
+/// Wait until `done`; how long it took.
+#[track_caller]
+pub fn until<'a, F>(
+    what: &'a str,
+    within: Duration,
+    mut done: F,
+) -> impl Future<Output = Duration> + 'a
+where
+    F: AsyncFnMut() -> bool + 'a,
+{
+    let at = std::panic::Location::caller();
+    async move {
+        let began = Instant::now();
+        while !done().await {
+            assert!(
+                began.elapsed() < within,
+                "{at}: not within {within:?}: {what}"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        began.elapsed()
+    }
+}
