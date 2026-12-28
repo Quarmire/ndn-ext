@@ -55,8 +55,7 @@ async fn floods(dev: &Dev, prefix: &str) {
     .await;
 }
 
-/// Which of `names` `asker` gets as made by the device of `from`: another one it links with may
-/// answer too.
+/// Which of `names` `asker` gets as made by the device of `from`.
 async fn gets(asker: &Dev, from: &Dev, names: &[Name]) -> Vec<bool> {
     let asks = names.iter().map(|x| {
         let i = InterestBuilder::new(x.clone())
@@ -116,8 +115,8 @@ async fn jl2_guests_read_each_other_and_nothing_else() {
     assert!(carol.has(&secret).await);
     // By its exact name, over each of the two links on the way.
     assert!(
-        laptop.ask(carol.key, secret.name()).await.is_ok(),
-        "her link lets Alice ask"
+        laptop.ask(carol.key, secret.name()).await.is_err(),
+        "nor does Alice, who let her in"
     );
     assert!(bob.ask(laptop.key, secret.name()).await.is_err());
     assert!(bob.ask(laptop.key, hers.name()).await.is_ok());
@@ -145,6 +144,7 @@ async fn jl3_what_he_does_elsewhere_is_not_heard() {
     let group = group_of(&own).append_version(2).append("x");
     assert_eq!(heard.load(Ordering::SeqCst), 0, "by itself");
     assert!(bob.ask(laptop.key, &group).await.is_err());
+    assert!(laptop.ask(bob.key, &group).await.is_err());
     assert_eq!(heard.load(Ordering::SeqCst), 0);
     // What is theirs together is heard as before.
     let v = bob.write(&p, "ours").await;
@@ -216,18 +216,13 @@ async fn jl4_writers_and_the_owner_answer_for_themselves() {
     let names = [
         newest("/bob"),
         enc("/bob"),
-        made_up("/bob"),
         newest("/alice"),
         newest("/carol"),
         made_up("/alice"),
         policy_of(&p),
     ];
     let got = gets(&laptop, &bob, &names).await;
-    assert_eq!(
-        got,
-        [true, true, true, false, false, false, false],
-        "{names:?}"
-    );
+    assert_eq!(got, [true, true, false, false, false, false], "{names:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

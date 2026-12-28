@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use ndn_access::{Access, Admission, LocalOpener, PersonKeys, Sealed, ValidatorPersonKeys};
-use ndn_app::{EngineAppExt, Node, ServeGuard};
+use ndn_app::{Consumer, EngineAppExt, Node, ServeGuard};
 use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
 use ndn_face_quic::{KeyFingerprint, LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
 use ndn_join::{
@@ -809,7 +809,10 @@ impl Dev {
 
     pub async fn ask_with(&self, key: KeyFingerprint, i: InterestBuilder) -> Result<Bytes, String> {
         let face = self.face(key).ok_or("no link")?;
-        let mut consumer = self.engine.app_consumer(self.cancel.child_token());
+        // An app face whose word on the next hop counts: the ask crosses that link or none.
+        let app = self.engine.app_face(self.cancel.child_token());
+        self.engine.set_local_fields(app.id, true);
+        let mut consumer = Consumer::new(app.connection);
         let got = consumer.fetch_with_on(face, i).await;
         got.map(|d| d.raw().clone()).map_err(|e| format!("{e:?}"))
     }

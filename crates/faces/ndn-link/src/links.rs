@@ -1143,6 +1143,16 @@ impl Links {
         // What the link carries is decided before the quota slots move to
         // the link's task: the deciding identity's limits bound it.
         let mut admission = judge.admission_for(&admitted);
+        #[cfg(feature = "collections")]
+        if admission.scope.is_none()
+            && admitted.enrollment.is_none()
+            && (admitted.peer).is_some_and(|id| self.introduced.lock().contains_key(&id))
+            && let Some(id) = admitted.identity()
+            && !(judge.own_devices().iter()).any(|d| d.has_prefix(&id.namespace))
+        {
+            let own = admitted.identities.iter().map(|id| id.device.clone());
+            admission.scope = Some(judge.dialled_scope(admitted.fingerprint, own.collect()));
+        }
         if let Some(scope) = &mut admission.scope {
             scope.counts = Some(Arc::clone(&self.scope_counts));
         }

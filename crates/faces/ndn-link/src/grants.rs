@@ -37,6 +37,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "collections")]
+use ndn_face_quic::{Carries, LinkScope, RateLimit};
 use ndn_face_quic::{CloseReason, InterestsIn, KeyFingerprint, NameFilter};
 use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::{Name, NameComponent};
@@ -51,6 +53,14 @@ use crate::departures::Departure;
 use crate::introduce::Introductions;
 use crate::links::Links;
 use crate::serving::{QuotaSlot, Quotas, ServePolicy, Serving};
+
+/// No bound: a link this device dialled is held to none, as before it had a
+/// scope.
+#[cfg(feature = "collections")]
+const UNRATED: RateLimit = RateLimit {
+    burst: u32::MAX,
+    per_sec: u32::MAX,
+};
 
 /// What a link under a grant carries: the role the offer admitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -925,6 +935,62 @@ impl Judge<'_> {
                     .iter()
                     .any(|e| entry_takes(surface.as_ref(), e, name))
         })
+    }
+
+    /// What the link this device dialled by a code to the device `own` of
+    /// another person carries: as a grant link, once that key has an entry for
+    /// a collection (the one that let this device in, ndn-link.md §8.10), and
+    /// from then on; everything before, and with entries of other folders
+    /// alone. Judged at every packet: the entry is made after the link is up.
+    #[cfg(feature = "collections")]
+    pub(crate) fn dialled_scope(&self, key: KeyFingerprint, own: Vec<Name>) -> LinkScope {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Once its last entry ended it carries no more than before that, so
+        // the end of a collection opens nothing.
+        let narrow = Arc::new(AtomicBool::new(false));
+        let narrows = {
+            let table = self.grants.clone();
+            move || {
+                narrow.load(Ordering::Relaxed) || {
+                    let entries = table.live_entries(&key, SystemTime::now());
+                    let of = entries.iter().any(|e| is_collection(&e.folder));
+                    if of {
+                        narrow.store(true, Ordering::Relaxed);
+                    }
+                    of
+                }
+            }
+        };
+        let when = |carries: NameFilter| -> NameFilter {
+            let (narrows, own) = (narrows.clone(), own.clone());
+            Box::new(move |name: &Name| {
+                !narrows() || own.iter().any(|d| name.has_prefix(d)) || carries(name)
+            })
+        };
+        LinkScope {
+            receives: Carries::Everything,
+            sends: Carries::Everything,
+            names: when(self.grant_names(key, own.clone())),
+            rate: UNRATED,
+            bandwidth: None,
+            rated: Vec::new(),
+            interests: None,
+            answered: None,
+            shared: None,
+            answers_in: Some(when(self.grant_pushes(key, own.clone()))),
+            interests_in: Some(InterestsIn {
+                names: when(self.grant_asks(key, own.clone()).names),
+                by_hint: false,
+            }),
+            narrowing: None,
+            counts: None,
+            explain: format!(
+                "the link to key {key}, which let this device into a collection, carries that \
+                 collection's names and those of its people, and of this person's own names \
+                 only what the other device asks for"
+            ),
+        }
     }
 
     /// What the person holding `key` may **ask** of this device, among what
