@@ -7,6 +7,7 @@
 //! goes with it.
 
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -118,15 +119,18 @@ impl FaceProvisioner for ShmFaces {
             ),
             None => ShmFace::create_anon_channel(face_id),
         }
-        .map_err(no_memory)?;
+        .map_err(|e| no_memory(e, req.params.mtu))?;
         let path = ndn_face_shm::control_socket_path(&token);
         // A path that is there is another request's with the same token: it is not taken from it.
-        let listener = UnixListener::bind(&path).map_err(|e| {
-            ProvisionError::Server(format!(
+        let listener = UnixListener::bind(&path).map_err(|e| match e.kind() {
+            ErrorKind::AddrInUse => {
+                ProvisionError::Taken("this token is in use already: make a new token".into())
+            }
+            _ => ProvisionError::Server(format!(
                 "the socket {} that hands the shared memory over cannot be made: {e}; see that \
                  /tmp can be written, then try again",
                 path.display()
-            ))
+            )),
         })?;
 
         let persistency = FacePersistency::OnDemand;
@@ -167,11 +171,16 @@ fn ends_with(engine: &ForwarderEngine, face: FaceId) -> CancellationToken {
     })
 }
 
-fn no_memory(e: ShmError) -> ProvisionError {
-    ProvisionError::Server(format!(
-        "no shared memory can be made: {e}; close a program that uses this forwarder, or raise its \
-         limit of open files, then try again"
-    ))
+fn no_memory(e: ShmError, mtu: Option<u64>) -> ProvisionError {
+    match (e, mtu) {
+        (ShmError::InvalidGeometry, Some(mtu)) => ProvisionError::BadParams(format!(
+            "shared memory carries no packets of {mtu} octets: ask for a smaller mtu, or none"
+        )),
+        (e, _) => ProvisionError::Server(format!(
+            "no shared memory can be made: {e}; close a program that uses this forwarder, or raise \
+             its limit of open files, then try again"
+        )),
+    }
 }
 
 /// A socket's path, removed when this is dropped.

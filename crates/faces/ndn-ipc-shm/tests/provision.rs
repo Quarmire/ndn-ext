@@ -59,6 +59,15 @@ impl Forwarder {
             shm_control_token: token.map(Bytes::copy_from_slice),
             ..Default::default()
         };
+        self.ask_for(faces, from, params).await
+    }
+
+    async fn ask_for(
+        &self,
+        faces: &ShmFaces,
+        from: Option<u64>,
+        params: ControlParameters,
+    ) -> Result<FaceId, ProvisionError> {
         assert!(faces.handles("shm://app"));
         let asks = faces.provision(ProvisionRequest {
             uri: "shm://app",
@@ -203,10 +212,29 @@ async fn a_token_serves_one_face() {
     let f = Forwarder::with(2).await;
     let faces = ShmFaces::new(32);
     let first = made(f.ask(&faces, 1).await);
-    let (code, _) = refused(f.ask_with(&faces, Some(2), Some(&first.token)).await);
-    assert_eq!(code, 500);
+    let (code, why) = refused(f.ask_with(&faces, Some(2), Some(&first.token)).await);
+    assert_eq!(code, 409);
+    assert!(why.contains("make a new token"), "{why}");
     assert!(first.socket().exists(), "the first one's socket stands");
     assert!(f.shm_faces() == 1 && faces.holders() == [FaceId(1)]);
+}
+
+#[tokio::test]
+async fn packets_longer_than_a_ring_carries_are_the_programs_mistake() {
+    let f = Forwarder::with(1).await;
+    let faces = ShmFaces::new(32);
+    let params = ControlParameters {
+        shm_control_token: Some(Bytes::copy_from_slice(&[7; 32])),
+        mtu: Some(1 << 40),
+        ..Default::default()
+    };
+    let (code, why) = refused(f.ask_for(&faces, Some(1), params).await);
+    assert_eq!(code, 400);
+    assert!(
+        why.contains("1099511627776") && why.contains("smaller"),
+        "{why}"
+    );
+    assert!(f.shm_faces() == 0 && faces.holders().is_empty());
 }
 
 #[tokio::test]
