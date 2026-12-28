@@ -332,13 +332,14 @@ impl Host for TestHost {
         &'a self,
         p: &'a PolicyId,
         want: &'a [Name],
+        by: &'a Name,
     ) -> BoxFuture<'a, Result<(), Refused>> {
         Box::pin(async move {
             ndn_namespace::sync_group::carry(&self.engine, &p.owner);
             let notices = self.notices.get().and_then(Weak::upgrade);
             let notices = notices.ok_or_else(|| later("closed"))?;
             notices.join(p).await?;
-            notices.want(p, want);
+            notices.want_from(p, want, by);
             Ok(())
         })
     }
@@ -834,8 +835,20 @@ impl Dev {
         }
     }
 
+    /// A head of `p` that lists this person as a writer. While a version between two is on its
+    /// way, an older one that doesn't is a head too.
+    async fn writes_under(&self, p: &PolicyId) -> Result<VersionName, Refused> {
+        let me = &self.kept.person;
+        for h in self.policy.policy_heads(p).await? {
+            if *me == p.owner || self.policy.body(&h).await?.writers.contains(me) {
+                return Ok(h);
+            }
+        }
+        Err(later("no version here lets this person write"))
+    }
+
     async fn try_write(&self, p: &PolicyId, text: &str) -> Result<VersionName, Refused> {
-        let head = self.policy.policy_heads(p).await?.remove(0);
+        let head = self.writes_under(p).await?;
         let claim = self.claim(&p.pid).await;
         let sealed = self.policy.acl_of(&head).is_some();
         let root = match sealed {
