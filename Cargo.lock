@@ -2931,16 +2931,23 @@ dependencies = [
 name = "ndn-face-quic"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
+ "futures",
  "libc",
  "ndn-app",
+ "ndn-channel",
  "ndn-engine",
  "ndn-heap",
  "ndn-invite",
  "ndn-namespace",
+ "ndn-object",
  "ndn-packet",
  "ndn-pair-code",
+ "ndn-policy",
+ "ndn-refusal",
  "ndn-security",
+ "ndn-signer",
  "ndn-sync",
  "ndn-tlv",
  "ndn-transport",
