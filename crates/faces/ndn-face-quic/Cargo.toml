@@ -50,6 +50,14 @@ ndn-app       = { workspace = true }
 ndn-namespace = { workspace = true }
 ndn-sync      = { workspace = true }
 tokio-util    = { workspace = true }
+# examples/chan_layers.rs: the channels of `ndn-channel` beside `ndn-heap`'s, over one connection.
+ndn-channel   = { path = "../../../../ndn-rs/crates/app/ndn-channel" }
+ndn-object    = { path = "../../../../ndn-rs/crates/app/ndn-object" }
+ndn-policy    = { path = "../../../../ndn-rs/crates/app/ndn-policy" }
+ndn-refusal   = { path = "../../../../ndn-rs/crates/core/ndn-refusal" }
+ndn-signer    = { path = "../../../../ndn-rs/crates/security/ndn-signer" }
+async-trait   = { workspace = true }
+futures       = { workspace = true }
 # tests/lineage.rs: the largest introduction ask (`ndn-invite`'s wire) across a link.
 ndn-invite    = { workspace = true }
 # tests/lineage.rs: the ask's prefix (`intro_prefix`), which is `ndn-pair-code`'s.
@@ -69,6 +77,9 @@ name = "chan_ping"
 
 [[example]]
 name = "chan_relay"
+
+[[example]]
+name = "chan_layers"
 
 [lints]
 workspace = true
