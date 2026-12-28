@@ -976,7 +976,7 @@ impl Links {
     /// device's namespace), is kept. The join that dialled it failed, or its
     /// record named another key, so what answered at that key proved nothing
     /// and keeps no route.
-    pub fn undial_by_key(self: &Arc<Self>, key: KeyFingerprint, why: &str) {
+    pub fn undial_by_key(&self, key: KeyFingerprint, why: &str) {
         let ids: Vec<PeerId> = self.introduced.lock().keys().copied().collect();
         for id in ids {
             if self.peers.get(id).and_then(|p| p.key) != Some(key) {
@@ -1001,13 +1001,10 @@ impl Links {
 
     /// Forget the peer of `key` in the link memory, without waiting for the
     /// store.
-    pub(crate) fn forget_soon(self: &Arc<Self>, key: KeyFingerprint) {
-        let links = Arc::downgrade(self);
-        self.spawn(async move {
-            if let Some(links) = links.upgrade() {
-                links.forget(&key).await;
-            }
-        });
+    pub(crate) fn forget_soon(&self, key: KeyFingerprint) {
+        if let Some(memory) = self.memory.get().cloned() {
+            self.spawn(async move { memory.forget(&key).await });
+        }
     }
 
     /// The handshakes to every address at once, the first to succeed
