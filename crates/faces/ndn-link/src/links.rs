@@ -1149,6 +1149,7 @@ impl Links {
             && (admitted.peer).is_some_and(|id| self.introduced.lock().contains_key(&id))
             && let Some(id) = admitted.identity()
             && !(judge.own_devices().iter()).any(|d| d.has_prefix(&id.namespace))
+            && !self.hosts_list(&admitted.fingerprint, &id.device)
         {
             let own = admitted.identities.iter().map(|id| id.device.clone());
             admission.scope = Some(judge.dialled_scope(admitted.fingerprint, own.collect()));

@@ -18,6 +18,9 @@ use crate::joined::{CollectionPaths, InviterPaths};
 use crate::links::Links;
 
 impl Introductions for Surface {
+    fn narrows_dialled(&self) -> bool {
+        true
+    }
     fn open(&self) -> bool {
         Surface::open(self)
     }
@@ -90,6 +93,16 @@ impl LinkHints {
         follow(&links, surface);
     }
 
+    /// Say that [`serve_joins`](Self::serve_joins) will be called: until then,
+    /// too, a link to another person's device that this one dials again
+    /// carries nothing. Call it before
+    /// [`Links::remember`](crate::Links::remember), which dials at once.
+    pub fn expect_joins(&self) {
+        if let Some(links) = self.links() {
+            links.introductions.expect_joins();
+        }
+    }
+
     /// A person let in by this device, or the inviter of this one, may link
     /// for a collection: `ndn_join::Host::grant`.
     pub fn grant_collection(&self, g: &ndn_join::Grant) {
@@ -105,13 +118,30 @@ impl LinkHints {
                 },
                 until: None,
             });
+            links.look_again(&KeyFingerprint(g.key));
         }
     }
 
-    /// They may no more: `ndn_join::Host::revoke_grant`.
+    /// They may no more: `ndn_join::Host::revoke_grant`. A device whose key
+    /// has no other entry is forgotten: this one ends the link it dialled to
+    /// it, unless that is still to tell the person that they were let go, and
+    /// dials it no more.
     pub fn revoke_collection(&self, key: &[u8; 32], p: &PolicyId) {
         if let Some(links) = self.links() {
-            links.revoke_grant(&KeyFingerprint(*key), &folder_of(p));
+            let key = KeyFingerprint(*key);
+            let (folder, now) = (folder_of(p), SystemTime::now());
+            links.revoke_grant(&key, &folder);
+            if links.grants.has_live(&key, now) {
+                return;
+            }
+            if !links.departures.has_mark(&key, &folder, now) {
+                links.undial_by_key(
+                    key,
+                    "this person is in no collection by your device any more; a new code links \
+                     the two again",
+                );
+            }
+            links.forget_soon(key);
         }
     }
 

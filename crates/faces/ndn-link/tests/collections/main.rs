@@ -278,6 +278,97 @@ async fn jl5_let_go() {
     until("her link closes", LONG, async || !laptop.linked(carol.key)).await;
 }
 
+/// Something of `dev`'s own that anyone with a full link could read by name.
+async fn own_note(dev: &Dev) -> Name {
+    let own = dev.collection("own", true).await;
+    dev.write(&own, "to nobody").await.name().clone()
+}
+
+/// An inviter who means no good: her links stay up, and she asks for anything.
+async fn greedy(w: &World) -> Dev {
+    let open = Setup {
+        open: true,
+        ..Setup::default()
+    };
+    w.device_with("/alice", "laptop", open).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jl5_once_let_go_his_link_opens_to_nobody() {
+    let w = World::new().await;
+    let laptop = greedy(&w).await;
+    let p = laptop.collection("photos", false).await;
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Write).await;
+    let note = own_note(&bob).await;
+    until("he remembers her", LONG, async || bob.remembers(laptop.key)).await;
+    assert!(laptop.ask(bob.key, &note).await.is_err(), "while he is in");
+    laptop.let_go(&p, "/bob").await;
+    until("he forgets her", LONG, async || !bob.remembers(laptop.key)).await;
+    until("apart", LONG, async || !laptop.linked(bob.key)).await;
+    sleep(Duration::from_secs(5)).await;
+    assert!(!laptop.linked(bob.key), "he dials her no more by himself");
+    until("somebody has him dial", LONG, async || {
+        bob.dial_quietly(&laptop).await;
+        laptop.linked(bob.key)
+    })
+    .await;
+    assert!(laptop.ask(bob.key, &note).await.is_err(), "over a new one");
+    floods(&laptop, "/bob/32=trust-context").await;
+    assert_eq!(gets(&bob, &laptop, &[newest("/bob")]).await, [false]);
+    let bob = bob.restart(Setup::default()).await;
+    until("he went", LONG, async || !laptop.linked(bob.key)).await;
+    sleep(Duration::from_secs(5)).await;
+    assert!(!laptop.linked(bob.key), "nor after a restart");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jl5_a_join_that_comes_to_nothing_opens_nothing() {
+    let w = World::new().await;
+    let laptop = greedy(&w).await;
+    let p = laptop.collection("photos", false).await;
+    let bob = w.device("/bob", "phone").await;
+    let note = own_note(&bob).await;
+    // They know each other, so that the link is each one's own from the start; she says nothing.
+    bob.knows("/alice").await;
+    laptop.knows("/bob").await;
+    let code = laptop.code(&p, Role::Write).await;
+    laptop.joins.close().await.unwrap();
+    let meanwhile = async {
+        until("linked", LONG, async || laptop.linked(bob.key)).await;
+        sleep(Duration::from_secs(1)).await;
+        laptop.ask(bob.key, &note).await
+    };
+    let (joined, read) = tokio::join!(bob.joins.join(&code.text), meanwhile);
+    joined.unwrap_err();
+    assert!(read.is_err(), "while he asks");
+    until("the link goes", SOON, async || !laptop.linked(bob.key)).await;
+    assert!(!bob.remembers(laptop.key));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jl5_a_link_that_is_up_before_the_joins_carries_nothing() {
+    let w = World::new().await;
+    let laptop = greedy(&w).await;
+    let p = laptop.collection("photos", false).await;
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Write).await;
+    let (note, key) = (own_note(&bob).await, bob.key);
+    until("he remembers her", LONG, async || bob.remembers(laptop.key)).await;
+    let late = Setup {
+        joins_after: Duration::from_secs(4),
+        ..Setup::default()
+    };
+    let again = async {
+        until("he went", LONG, async || !laptop.linked(key)).await;
+        until("he links again", LONG, async || laptop.linked(key)).await;
+        laptop.ask(key, &note).await
+    };
+    let (bob, read) = tokio::join!(bob.restart(late), again);
+    assert!(read.is_err());
+    // By himself, and as before.
+    let v = laptop.write(&p, "after").await;
+    bob.gets(&v, LONG).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn jl6_a_reader_made_a_writer_needs_no_new_link() {
     let w = World::new().await;

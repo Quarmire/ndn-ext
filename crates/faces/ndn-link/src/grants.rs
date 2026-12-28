@@ -38,7 +38,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "collections")]
-use ndn_face_quic::{Carries, LinkScope, RateLimit};
+use ndn_face_quic::{Carries, LinkScope, Narrowing, RateLimit};
 use ndn_face_quic::{CloseReason, InterestsIn, KeyFingerprint, NameFilter};
 use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::{Name, NameComponent};
@@ -805,6 +805,28 @@ fn entry_carries(surface: Option<&Arc<dyn Introductions>>, entry: &Grant, name: 
         })
 }
 
+fn holds_collection(entries: &[Grant]) -> bool {
+    entries.iter().any(|e| is_collection(&e.folder))
+}
+
+/// Whether `entry`, of a folder, carries `name` only while its key has no
+/// entry for a collection beside it, whose rules are narrower: a sync group of
+/// the person, which would tell of everything they do. `taken`: Data the peer
+/// sends, of which the pointer to a context's newest version, signed by
+/// nobody, counts for the peer's own person alone.
+fn beside_collections(entry: &Grant, name: &Name, taken: bool) -> bool {
+    let groups = |ns: &Name| name.has_prefix(&sync_group(ns));
+    let c = name.components();
+    let pointer = c.windows(2).any(|w| {
+        let kw = |c: &NameComponent, x: &[u8]| {
+            c.typ == ndn_packet::tlv_type::KEYWORD && c.value.as_ref() == x
+        };
+        kw(&w[0], b"trust-context") && kw(&w[1], b"metadata")
+    });
+    entry.namespaces.iter().any(groups)
+        || (taken && pointer && !entry.namespaces.iter().any(|ns| name.has_prefix(ns)))
+}
+
 /// Whether `name` is of the key material of a person `entry` is for.
 fn names_the_person(entry: &Grant, name: &Name) -> bool {
     entry
@@ -909,10 +931,12 @@ impl Judge<'_> {
             if entries.is_empty() {
                 return departures.carried_by(&key, name, surface.as_ref(), now);
             }
+            let mixed = holds_collection(&entries);
             own.iter().any(|d| name.has_prefix(d))
-                || entries
-                    .iter()
-                    .any(|e| entry_carries(surface.as_ref(), e, name))
+                || entries.iter().any(|e| {
+                    entry_carries(surface.as_ref(), e, name)
+                        && !(mixed && !is_collection(&e.folder) && beside_collections(e, name, false))
+                })
                 // The record that lets the person go of a folder whose entry
                 // ended while another stands (§8.8): the person is told which
                 // to fetch.
@@ -929,38 +953,36 @@ impl Judge<'_> {
         let table = self.grants.clone();
         let surface = self.introductions.clone();
         Box::new(move |name: &Name| {
+            let entries = table.live_entries(&key, SystemTime::now());
+            let mixed = holds_collection(&entries);
             own.iter().any(|d| name.has_prefix(d))
-                || table
-                    .live_entries(&key, SystemTime::now())
-                    .iter()
-                    .any(|e| entry_takes(surface.as_ref(), e, name))
+                || entries.iter().any(|e| {
+                    entry_takes(surface.as_ref(), e, name)
+                        && !(mixed
+                            && !is_collection(&e.folder)
+                            && beside_collections(e, name, true))
+                })
         })
     }
 
     /// What the link this device dialled by a code to the device `own` of
-    /// another person carries: as a grant link, once that key has an entry for
-    /// a collection (the one that let this device in, ndn-link.md §8.10), and
-    /// from then on; everything before, and with entries of other folders
-    /// alone. Judged at every packet: the entry is made after the link is up.
+    /// another person carries: as a grant link, and with no entry for that key
+    /// only the names of that device, under which an ask goes, where the
+    /// surface says so ([`Introductions::narrows_dialled`], ndn-link.md §8.10)
+    /// or the key has an entry for a collection; else everything. Judged at
+    /// every packet: the entry is made after the link is up.
     #[cfg(feature = "collections")]
     pub(crate) fn dialled_scope(&self, key: KeyFingerprint, own: Vec<Name>) -> LinkScope {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        // Once its last entry ended it carries no more than before that, so
-        // the end of a collection opens nothing.
-        let narrow = Arc::new(AtomicBool::new(false));
         let narrows = {
-            let table = self.grants.clone();
+            let (table, surface) = (self.grants.clone(), self.introductions.clone());
             move || {
-                narrow.load(Ordering::Relaxed) || {
-                    let entries = table.live_entries(&key, SystemTime::now());
-                    let of = entries.iter().any(|e| is_collection(&e.folder));
-                    if of {
-                        narrow.store(true, Ordering::Relaxed);
-                    }
-                    of
-                }
+                surface.as_ref().is_some_and(|s| s.narrows_dialled())
+                    || holds_collection(&table.live_entries(&key, SystemTime::now()))
             }
+        };
+        let ended = {
+            let (table, narrows) = (self.grants.clone(), narrows.clone());
+            move || narrows() && !table.has_live(&key, SystemTime::now())
         };
         let when = |carries: NameFilter| -> NameFilter {
             let (narrows, own) = (narrows.clone(), own.clone());
@@ -983,12 +1005,18 @@ impl Judge<'_> {
                 names: when(self.grant_asks(key, own.clone()).names),
                 by_hint: false,
             }),
-            narrowing: None,
+            // Channel frames, which no name is judged for, stop with the last
+            // entry.
+            narrowing: Some(Narrowing {
+                when: Box::new(ended),
+                receives: Carries::Everything,
+                sends: Carries::Everything,
+            }),
             counts: None,
             explain: format!(
-                "the link to key {key}, which let this device into a collection, carries that \
-                 collection's names and those of its people, and of this person's own names \
-                 only what the other device asks for"
+                "the link to key {key}, dialled by a code of another person, carries the names of \
+                 the collections that person let this device into and of their people, and else \
+                 only that device's own"
             ),
         }
     }

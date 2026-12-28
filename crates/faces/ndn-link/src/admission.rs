@@ -5498,6 +5498,23 @@ mod tests {
              or the owner's others, was pushed"
         );
 
+        // A collection's entry beside them has narrower rules, for all: no
+        // word of what else the person does, and no word of theirs on whose
+        // context is the newest but their own.
+        let (heard, own, newest) = (
+            n("/b/32=sync/x"),
+            n("/b/32=trust-context/32=metadata"),
+            n("/a/32=trust-context/32=metadata"),
+        );
+        assert!(names(&heard) && pushes(&own) && pushes(&newest));
+        let photos = "/a/32=pol/photos";
+        world
+            .grants
+            .put(granted_in(&bob, photos, GrantRole::Writer));
+        assert!(!names(&heard) && pushes(&own) && !pushes(&newest));
+        assert!(pushes(&n(&format!("{notes}/page/32=log/x"))));
+        world.grants.take(&key, &n(photos));
+
         // A promotion shows at the next packet: no new decision, no new link.
         world.grants.put(granted_in(&bob, diary, GrantRole::Writer));
         assert!(pushes(&n(&format!("{diary}/page/32=log/x"))));

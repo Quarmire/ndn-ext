@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use ndn_access::{Access, Admission, LocalOpener, PersonKeys, Sealed, ValidatorPersonKeys};
-use ndn_app::{Consumer, EngineAppExt, Node, ServeGuard};
+use ndn_app::{EngineAppExt, Node, ServeGuard};
 use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
 use ndn_face_quic::{KeyFingerprint, LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
 use ndn_join::{
@@ -17,8 +17,9 @@ use ndn_join::{
     Role,
 };
 use ndn_link::{
-    ConfiguredEndpoints, EngineFaces, FaceSink, HostCandidates, LinkHints, LinkReliability,
-    LinkSetup, LinkTrust, Links, RelayService, Route, ServePolicy,
+    ConfiguredEndpoints, EngineFaces, FaceSink, HostCandidates, LinkHints, LinkMemory,
+    LinkReliability, LinkSetup, LinkTrust, Links, MemoryFuture, MemoryOptions, PeerRecord,
+    RelayService, Route, ServePolicy,
 };
 use ndn_notice::{Contexts, Notices};
 use ndn_object::{
@@ -69,6 +70,10 @@ pub struct Setup {
     pub validates: bool,
     /// Its host doesn't have the forwarder carry anyone.
     pub no_carry: bool,
+    /// It serves whoever links, and holds nobody to what they were let into.
+    pub open: bool,
+    /// Its links are up this long, and its values served, before its joins are opened.
+    pub joins_after: Duration,
 }
 
 impl World {
@@ -110,6 +115,7 @@ impl World {
             keyring: own().await,
             forwarder: own().await,
             certs: Arc::new(CertCache::new()),
+            peers: Arc::default(),
             dir,
         };
         kept.certs.insert(cert(&p.devices[label].1));
@@ -117,6 +123,30 @@ impl World {
         let pib = FilePib::create(pib, None, KeyStore::File).unwrap();
         pib.store_secret(&p.enc.0, &p.enc.1).unwrap();
         Dev::open(self.clone(), kept, 1, setup).await
+    }
+}
+
+/// The peers a device linked with.
+#[derive(Default)]
+pub struct Peers(Mutex<BTreeMap<[u8; 32], PeerRecord>>);
+
+impl LinkMemory for Peers {
+    fn load(&self) -> Result<Vec<PeerRecord>, String> {
+        Ok(self.0.lock().values().cloned().collect())
+    }
+    fn save<'a>(&'a self, r: &'a PeerRecord) -> MemoryFuture<'a, Result<(), String>> {
+        self.0.lock().insert(r.key.0, r.clone());
+        Box::pin(async { Ok(()) })
+    }
+    fn remove<'a>(&'a self, key: &'a KeyFingerprint) -> MemoryFuture<'a, Result<(), String>> {
+        self.0.lock().remove(&key.0);
+        Box::pin(async { Ok(()) })
+    }
+    fn load_listen_port(&self) -> Result<Option<u16>, String> {
+        Ok(None)
+    }
+    fn save_listen_port<'a>(&'a self, _: Option<u16>) -> MemoryFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -130,6 +160,7 @@ struct Kept {
     keyring: Arc<Keyring>,
     forwarder: Arc<Keyring>,
     certs: Arc<CertCache>,
+    peers: Arc<Peers>,
     dir: Arc<tempfile::TempDir>,
 }
 
@@ -479,7 +510,12 @@ impl Dev {
                 transport,
                 relays: Default::default(),
                 service: RelayService {
-                    serve: ServePolicy::Own,
+                    serve: match setup.open {
+                        true => ServePolicy::Open {
+                            quotas: Default::default(),
+                        },
+                        false => ServePolicy::Own,
+                    },
                     ..RelayService::default()
                 },
                 direct: Default::default(),
@@ -489,6 +525,13 @@ impl Dev {
             &tokio_util::task::TaskTracker::new(),
         );
         let hints = LinkHints::new(Arc::clone(&links));
+        let options = MemoryOptions {
+            include_local: true,
+            save_interval: Duration::ZERO,
+            ..MemoryOptions::default()
+        };
+        hints.expect_joins();
+        links.remember(Arc::clone(&kept.peers) as _, options);
         let host = Arc::new(TestHost {
             world: world.clone(),
             person: kept.person.clone(),
@@ -527,6 +570,20 @@ impl Dev {
         let notices = notices.await.unwrap();
         host.notices.set(Arc::downgrade(&notices)).unwrap();
         let node = engine.app_node(cancel.child_token());
+        if !setup.joins_after.is_zero() {
+            let values = objects.store().clone();
+            let prefix = kept.person.clone().append_component(keyword("obj"));
+            let guard = node.serve(prefix, move |i, reply| {
+                let wire = values.fetch(&i.name).ok().flatten();
+                async move {
+                    if let Some(w) = wire {
+                        let _ = reply.respond_bytes(w).await;
+                    }
+                }
+            });
+            let _guard = guard.await.unwrap();
+            sleep(setup.joins_after).await;
+        }
         let parts = Parts {
             policy: Arc::clone(&policy),
             access: Arc::clone(&access),
@@ -580,7 +637,9 @@ impl Dev {
         self.joins.close().await.unwrap();
         self.notices.close().await.unwrap();
         let (world, kept, run) = (self.world.clone(), self.kept.clone(), self.run + 1);
+        let objects = Arc::downgrade(&self.objects);
         drop(self);
+        until("it is down", LONG, async || objects.strong_count() == 0).await;
         let dev = Dev::open(world, kept, run, setup).await;
         for p in joined {
             ndn_namespace::sync_group::carry(&dev.engine, &p.owner);
@@ -591,6 +650,18 @@ impl Dev {
 
     pub fn name(&self) -> Name {
         self.kept.key.device()
+    }
+
+    /// The device's programs and forwarder hold `person` already.
+    pub async fn knows(&self, person: &str) {
+        for keyring in [&self.kept.keyring, &self.kept.forwarder] {
+            self.world.p(person).put_in(keyring).await;
+        }
+    }
+
+    /// Whether the device would link with the one of `key` again by itself.
+    pub fn remembers(&self, key: KeyFingerprint) -> bool {
+        self.kept.peers.0.lock().contains_key(&key.0)
     }
 
     /// Answer what lies in the store under `prefix`.
@@ -809,10 +880,7 @@ impl Dev {
 
     pub async fn ask_with(&self, key: KeyFingerprint, i: InterestBuilder) -> Result<Bytes, String> {
         let face = self.face(key).ok_or("no link")?;
-        // An app face whose word on the next hop counts: the ask crosses that link or none.
-        let app = self.engine.app_face(self.cancel.child_token());
-        self.engine.set_local_fields(app.id, true);
-        let mut consumer = Consumer::new(app.connection);
+        let mut consumer = self.engine.app_consumer(self.cancel.child_token());
         let got = consumer.fetch_with_on(face, i).await;
         got.map(|d| d.raw().clone()).map_err(|e| format!("{e:?}"))
     }

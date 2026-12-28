@@ -53,6 +53,7 @@ use ndn_face_quic::{ChannelBinding, CloseReason, KeyFingerprint, LinkHandle, Lin
 use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::Name;
 use parking_lot::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::task::JoinSet;
 
 use crate::admission::{Admitted, Enrollment, Refusal};
@@ -163,6 +164,15 @@ pub trait Introductions: Send + Sync {
     /// packet, for a collection only. By default whatever is carried.
     fn peer_may_ask(&self, folder: &Name, name: &Name) -> bool {
         self.grant_carries(folder, name)
+    }
+
+    /// Whether a link this device dialled by a code, or dials again, carries
+    /// from its start only what the entries of its key give, and nothing once
+    /// there is none (ndn-link.md §8.10): so for collections, whose inviter is
+    /// a stranger until the join is done and again once it is over. By default
+    /// such a link carries everything.
+    fn narrows_dialled(&self) -> bool {
+        false
     }
 
     /// Whether Data named `name` is taken from a device of `person` over that
@@ -285,11 +295,21 @@ impl PairingCodes for ndn_namespace::pair::ca::Pairing {
 /// What the host serves now: the surface of the links, whatever it was when
 /// each was made. With none, nothing is open and nothing carried.
 #[derive(Default)]
-pub(crate) struct Served(RwLock<Option<Arc<dyn Introductions>>>);
+pub(crate) struct Served {
+    surface: RwLock<Option<Arc<dyn Introductions>>>,
+    /// Joins are to be served and aren't yet
+    /// ([`LinkHints::expect_joins`](crate::LinkHints::expect_joins)).
+    expects_joins: AtomicBool,
+}
 
 impl Served {
     fn now(&self) -> Option<Arc<dyn Introductions>> {
-        self.0.read().clone()
+        self.surface.read().clone()
+    }
+
+    #[cfg(feature = "collections")]
+    pub(crate) fn expect_joins(&self) {
+        self.expects_joins.store(true, Ordering::Relaxed);
     }
 }
 
@@ -308,6 +328,11 @@ impl Introductions for Served {
 
     fn peer_may_ask(&self, folder: &Name, name: &Name) -> bool {
         self.now().is_some_and(|s| s.peer_may_ask(folder, name))
+    }
+
+    fn narrows_dialled(&self) -> bool {
+        self.expects_joins.load(Ordering::Relaxed)
+            || self.now().is_some_and(|s| s.narrows_dialled())
     }
 
     fn peer_may_answer(&self, folder: &Name, person: &Name, name: &Name) -> bool {
@@ -413,7 +438,7 @@ impl Links {
     /// this device's; links already up stay until they end. Call it once, on
     /// the device that makes offers.
     pub fn set_introductions(&self, surface: Arc<dyn Introductions>) {
-        *self.introductions.0.write() = Some(surface);
+        *self.introductions.surface.write() = Some(surface);
     }
 
     /// This device runs its namespace's CA and makes pairing codes: while one is listed
@@ -951,18 +976,38 @@ impl Links {
     /// device's namespace), is kept. The join that dialled it failed, or its
     /// record named another key, so what answered at that key proved nothing
     /// and keeps no route.
-    pub fn undial_by_key(&self, key: KeyFingerprint, why: &str) {
+    pub fn undial_by_key(self: &Arc<Self>, key: KeyFingerprint, why: &str) {
         let ids: Vec<PeerId> = self.introduced.lock().keys().copied().collect();
         for id in ids {
             if self.peers.get(id).and_then(|p| p.key) != Some(key) {
                 continue;
             }
-            if self.table.is_identified(&key) {
+            if self.table.is_identified(&key) && !self.serves_nothing(&key, id) {
                 continue;
             }
             self.drop_peer(id, why);
             self.forget_dialled(id);
+            self.forget_soon(key);
         }
+    }
+
+    /// Whether the peer `id` of key `key`, which this device dialled, has no
+    /// part in anything here: no entry for its key, not of this person, not
+    /// listed by the host, and links narrowed to what entries give.
+    pub(crate) fn serves_nothing(&self, key: &KeyFingerprint, id: PeerId) -> bool {
+        let device = self.peers.get(id).and_then(|p| p.device.clone());
+        device.is_some_and(|d| self.no_entry(key, &d).is_some() && !self.hosts_list(key, &d))
+    }
+
+    /// Forget the peer of `key` in the link memory, without waiting for the
+    /// store.
+    pub(crate) fn forget_soon(self: &Arc<Self>, key: KeyFingerprint) {
+        let links = Arc::downgrade(self);
+        self.spawn(async move {
+            if let Some(links) = links.upgrade() {
+                links.forget(&key).await;
+            }
+        });
     }
 
     /// The handshakes to every address at once, the first to succeed

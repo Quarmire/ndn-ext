@@ -47,6 +47,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::introduce::Introductions;
 use crate::links::Links;
 use crate::peer::{LinkMode, PeerId, PeerSpec};
 use crate::policy::{Backoff, MESSAGE_DEADLINE};
@@ -522,6 +523,38 @@ pub(crate) fn not_redialled(
              namespace and no live grant covers its key {key}; it is dialled again once an \
              introduction grants it a link"
         )),
+    }
+}
+
+impl Links {
+    /// Why the peer `device` of another person, which this device dialled
+    /// once, isn't dialled again though it might be ([`not_redialled`]): its
+    /// links carry only what the entries of its key give
+    /// ([`Introductions::narrows_dialled`]), and there is none.
+    pub(crate) fn no_entry(&self, key: &KeyFingerprint, device: &Name) -> Option<String> {
+        let none = self.introductions.narrows_dialled()
+            && !self.is_in_namespace_of(device)
+            && !self.granted(key);
+        none.then(|| {
+            format!(
+                "{device} is of another person, and this device is in no collection by it, so it \
+                 is not dialled; a new code of theirs links with it again"
+            )
+        })
+    }
+
+    /// Why the peer of `record` is not dialled now; `None` when it may be.
+    fn not_dialled(&self, record: &PeerRecord) -> Option<String> {
+        not_redialled(self, &record.key, &record.device, record.origin)
+            .or_else(|| self.no_entry(&record.key, &record.device))
+    }
+
+    /// The peer of `key` has a new entry: its redial looks again.
+    #[cfg(feature = "collections")]
+    pub(crate) fn look_again(&self, key: &KeyFingerprint) {
+        if let Some(memory) = self.memory.get() {
+            memory.wake(key);
+        }
     }
 }
 
@@ -1459,7 +1492,7 @@ async fn redial_loop(
         if stop.is_cancelled() {
             break;
         }
-        if let Some(why) = not_redialled(links.as_ref(), &key, &record.device, record.origin) {
+        if let Some(why) = links.not_dialled(&record) {
             *state.lock() = RememberedState::NotDialled { why };
             links.end_remembered_peer(&key);
             drop(links);
@@ -1544,7 +1577,7 @@ async fn redial_loop(
             || addresses.is_empty()
             || !links.is_online()
             || links.table.is_linked(&key)
-            || not_redialled(links.as_ref(), &key, &record.device, record.origin).is_some()
+            || links.not_dialled(&record).is_some()
             || links.unwanted(&key, &record.device).is_some()
         {
             continue;

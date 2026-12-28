@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ndn_cert::roles::Role;
 use ndn_face_quic::KeyFingerprint;
 use ndn_packet::Name;
 use ndn_security::sync_group;
@@ -247,7 +248,15 @@ impl JoinedSet {
             .iter()
             .filter(|(key, owner, _)| key == fingerprint && of(owner))
             .flat_map(|(_, _, names)| names);
-        let own = own.iter().filter(|(me, _)| of(me)).flat_map(|(_, of)| of);
+        // Never to a guest's or node's: it could answer for those persons, and
+        // hide from this device that one of them has a new key.
+        let mine = |me: &Name| {
+            identities.iter().any(|id| {
+                let writes = matches!(id.role, Role::Admin | Role::Member);
+                id.served.is_none() && id.namespace == *me && writes
+            })
+        };
+        let own = (own.iter().filter(|(me, _)| mine(me))).flat_map(|(_, of)| of);
         self.0
             .iter()
             .filter(|f| f.inviter == *fingerprint)
@@ -290,6 +299,37 @@ mod tests {
             .iter()
             .filter(|f| f.inviter == KeyFingerprint([inviter; 32]))
             .collect()
+    }
+
+    /// The ways to other writers go to this person's own admin and member
+    /// devices: a guest's could answer in a writer's place.
+    #[test]
+    fn a_guest_device_gets_no_way_to_the_other_writers() {
+        let set = JoinedSet::of_collections(CollectionPaths {
+            joined: Vec::new(),
+            own: Some((n("/home"), vec![n("/bob")])),
+        });
+        let to = |role, served| {
+            let id = Identity {
+                namespace: n("/home"),
+                version: 1,
+                device: n("/home/x/y"),
+                role,
+                certificates: Vec::new(),
+                served,
+                lapses: None,
+            };
+            !set.wanted(&KeyFingerprint([1; 32]), &[id]).is_empty()
+        };
+        for (role, wanted) in [
+            (Role::Admin, true),
+            (Role::Member, true),
+            (Role::Guest, false),
+            (Role::Node, false),
+        ] {
+            assert_eq!(to(role, None), wanted, "{role:?}");
+            assert!(!to(role, Some(KeyFingerprint([2; 32]))), "{role:?}");
+        }
     }
 
     /// Round-9 L1: one inviter's folders, sorted first, cannot use up the
