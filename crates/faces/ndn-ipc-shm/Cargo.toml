@@ -19,3 +19,30 @@ tokio-util     = { workspace = true }
 
 [lints]
 workspace = true
+
+# examples/chan_local.rs: a sender, readers and a forwarder, each a process, with the channels of
+# `ndn-channel` and of `ndn-heap` over shared memory and, for heap's, over a ring.
+[dev-dependencies]
+ndn-app       = { workspace = true }
+ndn-channel   = { path = "../../../../ndn-rs/crates/app/ndn-channel" }
+ndn-config    = { workspace = true, features = ["mgmt"] }
+ndn-engine    = { workspace = true }
+ndn-face      = { workspace = true }
+ndn-heap      = { workspace = true }
+ndn-mgmt      = { workspace = true }
+ndn-namespace = { workspace = true }
+ndn-object    = { path = "../../../../ndn-rs/crates/app/ndn-object" }
+ndn-packet    = { workspace = true }
+ndn-policy    = { path = "../../../../ndn-rs/crates/app/ndn-policy" }
+ndn-refusal   = { path = "../../../../ndn-rs/crates/core/ndn-refusal" }
+ndn-ring-host = { path = "../ndn-ring-host" }
+ndn-security  = { workspace = true }
+ndn-signer    = { path = "../../../../ndn-rs/crates/security/ndn-signer" }
+ndn-sync      = { workspace = true }
+futures       = { workspace = true }
+libc          = { workspace = true }
+tempfile      = "3"
+tokio         = { workspace = true, features = ["full"] }
+
+[[example]]
+name = "chan_local"
