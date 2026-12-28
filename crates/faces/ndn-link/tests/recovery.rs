@@ -26,6 +26,7 @@ use ndn_link::{
 use ndn_namespace::admin::SinkError;
 use ndn_namespace::ca_host::{CaHost, CaHostConfig, CaKey, PreparedCa, RoleLifetimes};
 use ndn_namespace::publish::OwnCertificates;
+use ndn_namespace::root::collections::{KeptOfKey, LostKey};
 use ndn_namespace::root::device::{Adoption, DeviceSession, Reach, RecoveryLink};
 use ndn_namespace::root::end_keys::Ending;
 use ndn_namespace::root::init::{InitNamespace, InitRequest, RootStoreChoice};
@@ -653,6 +654,16 @@ impl RunningDevice for NewComputer {
         "in-process".into()
     }
 
+    async fn collections(
+        &self,
+        _: &[LostKey],
+        _: Option<&Certificate>,
+    ) -> Result<Vec<KeptOfKey>, RootError> {
+        Ok(Vec::new())
+    }
+
+    fn collections_done(&self, _: bool) {}
+
     async fn reach(&self) -> Result<Reach, RootError> {
         Ok(Reach::Running(Box::new(self.session())))
     }
@@ -809,6 +820,16 @@ impl RunningDevice for RootRunning {
     fn address(&self) -> String {
         "in-process".into()
     }
+
+    async fn collections(
+        &self,
+        _: &[LostKey],
+        _: Option<&Certificate>,
+    ) -> Result<Vec<KeptOfKey>, RootError> {
+        Ok(Vec::new())
+    }
+
+    fn collections_done(&self, _: bool) {}
 
     async fn reach(&self) -> Result<Reach, RootError> {
         Ok(Reach::Running(Box::new(RootSession {
