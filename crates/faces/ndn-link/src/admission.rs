@@ -295,7 +295,7 @@ pub(crate) struct Admitted {
     /// when the grant ends).
     pub(crate) grant: Option<Grant>,
     /// The namespaces the peer's hello says it follows (`LinkHello::follows`,
-    /// at most [`FOLLOWS_MAX`](ndn_face_quic::FOLLOWS_MAX)): what it tells a
+    /// at most [`FOLLOWED_GROUPS_MAX`](ndn_security::FOLLOWED_GROUPS_MAX)): what it tells a
     /// relay it uses, so that the relay routes their sync groups over the
     /// link ([`routes_for`](crate::routes)). Only a claim: it buys that route
     /// on a full link and nothing else.

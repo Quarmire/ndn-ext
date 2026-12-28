@@ -263,7 +263,15 @@ async fn the_hosts_followed_groups_name_exact_spaces_or_are_refused_whole() {
         );
     }
 
-    let max = ndn_face_quic::FOLLOWS_MAX;
+    let long = (0..40).map(|i| group_of(&w.sa.ns, &format!("s{i}{}", "s".repeat(1_000))));
+    let refused = links.set_followed_groups(long).unwrap_err();
+    assert!(
+        matches!(refused, FollowedGroupsError::TooLong { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(links.followed_groups(), std::slice::from_ref(&doc));
+
+    let max = ndn_security::FOLLOWED_GROUPS_MAX;
     let many: Vec<Name> = (0..=max)
         .map(|i| group_of(&w.sa.ns, &format!("s{i}")))
         .collect();

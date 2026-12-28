@@ -18,7 +18,7 @@
 //! `Follows` names the space groups the sender follows
 //! (`<owner>/32=sync/<space>`, each a whole group name, never a namespace or
 //! an owner's whole group), told to a peer it uses as a relay so that the
-//! relay routes exactly those groups to it (at most [`FOLLOWS_MAX`] names,
+//! relay routes exactly those groups to it (at most [`FOLLOWED_GROUPS_MAX`] names,
 //! each of at most [`FOLLOW_DEPTH_MAX`] components, see
 //! [`check_followed_group`]); `ChannelCaps` is a bit set of what the sender
 //! can carry besides NDN packets (bit 0: channel frames, version 1, see
@@ -55,6 +55,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use bytes::Bytes;
 use ndn_packet::Name;
+use ndn_security::FOLLOWED_GROUPS_MAX;
 use ndn_tlv::{TlvWriter, read_varu64};
 
 use crate::key::KeyFingerprint;
@@ -82,11 +83,9 @@ pub(crate) const CHANNEL_CAPS: u64 = 0x044E;
 /// per direction, version 1.
 pub const CHANNEL_CAPS_V1: u8 = 0x01;
 
-/// Most space groups a hello's `Follows` names; a receiver ignores the rest
-/// (and a sender names no more). A device follows spaces, not namespaces, so
-/// the count is of spaces: 32 is a few dozen spaces over a handful of
-/// people, and bounds the routes one link makes on a relay.
-pub const FOLLOWS_MAX: usize = 32;
+/// Most octets of the names in a hello's `Follows` (a sender names no more):
+/// the hello has to hold the certificates too, within one link message.
+pub const FOLLOWS_OCTETS_MAX: usize = MAX_MESSAGE / 2;
 /// Most components of a followed group's name: a longer name is malformed in
 /// a hello. A group is `<owner>/32=sync/<space>`: an owner namespace of at
 /// most 8 components (the bound a followed namespace had), the keyword, and
@@ -128,9 +127,9 @@ pub struct LinkHello {
     /// [`check_followed_group`] defines them), told to a peer it uses as a
     /// relay (empty otherwise): the relay routes exactly these groups over
     /// this link, not the owner's others. A claim buys those routes and
-    /// nothing else. At most [`FOLLOWS_MAX`] of them, each of at most
+    /// nothing else. At most [`FOLLOWED_GROUPS_MAX`] of them, each of at most
     /// [`FOLLOW_DEPTH_MAX`] components; a receiver uses the first
-    /// [`FOLLOWS_MAX`] and takes a name that is no such group for a
+    /// [`FOLLOWED_GROUPS_MAX`] and takes a name that is no such group for a
     /// malformed hello.
     pub follows: Vec<Name>,
     /// `Some`: this connection is a direct path made by the punch of this
@@ -219,9 +218,10 @@ pub fn check_followed_group(name: &Name) -> Result<(), String> {
 }
 
 impl LinkHello {
-    /// What a hello says: at most [`FOLLOWS_MAX`] of `follows`, the ones that
-    /// are followable groups ([`check_followed_group`]; a sender never makes
-    /// its own hello malformed).
+    /// What a hello says: at most [`FOLLOWED_GROUPS_MAX`] of `follows` in at
+    /// most [`FOLLOWS_OCTETS_MAX`], the ones that are followable groups
+    /// ([`check_followed_group`]; a sender never makes its own hello
+    /// malformed).
     pub(crate) fn encode(&self) -> Bytes {
         let mut w = TlvWriter::new();
         w.write_nested(LINK_HELLO, |w| {
@@ -232,16 +232,22 @@ impl LinkHello {
             for membership in &self.memberships {
                 membership.write(w);
             }
-            let follows: Vec<&Name> = self
+            let mut octets = 0;
+            let follows: Vec<Bytes> = self
                 .follows
                 .iter()
                 .filter(|g| check_followed_group(g).is_ok())
-                .take(FOLLOWS_MAX)
+                .take(FOLLOWED_GROUPS_MAX)
+                .map(Name::encode_to_tlv)
+                .take_while(|wire| {
+                    octets += wire.len();
+                    octets <= FOLLOWS_OCTETS_MAX
+                })
                 .collect();
             if !follows.is_empty() {
                 w.write_nested(FOLLOWS, |w| {
-                    for ns in follows {
-                        w.write_raw(&ns.encode_to_tlv());
+                    for wire in follows {
+                        w.write_raw(&wire);
                     }
                 });
             }
@@ -295,7 +301,7 @@ impl LinkHello {
                             .map_err(|e| format!("a followed group in the link hello: {e}"))?;
                         check_followed_group(&group)
                             .map_err(|e| format!("a followed group in the link hello: {e}"))?;
-                        if follows.len() < FOLLOWS_MAX {
+                        if follows.len() < FOLLOWED_GROUPS_MAX {
                             follows.push(group);
                         }
                         names = &names[nend..];
@@ -929,29 +935,31 @@ mod tests {
     #[test]
     fn a_hello_follows_is_bounded() {
         let group = |i: usize| format!("/n{i}/32=sync/s");
-        let many: Vec<Vec<u8>> = (0..FOLLOWS_MAX + 3).map(|i| name_tlv(&group(i))).collect();
-        // Over the limit: the first FOLLOWS_MAX are used, the rest ignored.
+        let max = FOLLOWED_GROUPS_MAX;
+        let many: Vec<Vec<u8>> = (0..max + 3).map(|i| name_tlv(&group(i))).collect();
+        // Over the limit: the first are used, the rest ignored.
         let big = hello_following(&many);
         let decoded = LinkHello::decode(&big).unwrap();
-        assert_eq!(decoded.follows.len(), FOLLOWS_MAX);
+        assert_eq!(decoded.follows.len(), max);
         assert_eq!(decoded.follows[0], group(0).parse::<Name>().unwrap());
         assert_eq!(
-            decoded.follows[FOLLOWS_MAX - 1],
-            group(FOLLOWS_MAX - 1).parse::<Name>().unwrap()
+            decoded.follows[max - 1],
+            group(max - 1).parse::<Name>().unwrap()
         );
-        // The sender names no more than FOLLOWS_MAX either.
-        let told = LinkHello {
-            follows: (0..FOLLOWS_MAX + 3)
-                .map(|i| group(i).parse().unwrap())
-                .collect(),
-            ..LinkHello::default()
-        }
-        .encode();
-        let (_, start, end) = split_tlv(&told).unwrap();
-        assert_eq!(
-            LinkHello::decode(&told[start..end]).unwrap().follows.len(),
-            FOLLOWS_MAX
-        );
+        // The sender names no more either, nor more octets than leave room for its certificates.
+        let told = |name: &dyn Fn(usize) -> String| {
+            let told = LinkHello {
+                follows: (0..max + 3).map(|i| name(i).parse().unwrap()).collect(),
+                ..LinkHello::default()
+            }
+            .encode();
+            assert!(told.len() < MAX_MESSAGE / 2 + 100, "{}", told.len());
+            let (_, start, end) = split_tlv(&told).unwrap();
+            LinkHello::decode(&told[start..end]).unwrap().follows.len()
+        };
+        assert_eq!(told(&group), max);
+        let long = |i: usize| format!("/n{i}/32=sync/{}", "s".repeat(1_000));
+        assert_eq!(told(&long), 32);
     }
 
     /// A hello's `Follows` names space groups, `<owner>/32=sync/<1 to 4

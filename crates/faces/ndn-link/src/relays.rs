@@ -31,9 +31,10 @@
 
 use std::sync::Arc;
 
-use ndn_face_quic::{CloseReason, FOLLOWS_MAX, KeyFingerprint};
+use ndn_face_quic::{CloseReason, FOLLOWS_OCTETS_MAX, KeyFingerprint};
 use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::Name;
+use ndn_security::FOLLOWED_GROUPS_MAX;
 
 use crate::admission::Judge;
 use crate::links::Links;
@@ -439,6 +440,11 @@ pub enum FollowedGroupsError {
         /// How many distinct groups were given.
         given: usize,
     },
+    /// Longer names than a hello has room for.
+    TooLong {
+        /// The octets of all their names.
+        octets: usize,
+    },
 }
 
 impl std::fmt::Display for FollowedGroupsError {
@@ -452,7 +458,12 @@ impl std::fmt::Display for FollowedGroupsError {
             Self::TooMany { given } => write!(
                 f,
                 "{given} distinct space groups followed, and a link tells a relay at most \
-                 {FOLLOWS_MAX}: unfollow a space or follow fewer at once"
+                 {FOLLOWED_GROUPS_MAX}: unfollow a space or follow fewer at once"
+            ),
+            Self::TooLong { octets } => write!(
+                f,
+                "the names of the space groups followed take {octets} bytes, and a link tells a \
+                 relay at most {FOLLOWS_OCTETS_MAX}: unfollow a space, or use shorter names"
             ),
         }
     }
@@ -475,8 +486,9 @@ impl Links {
     ///
     /// All or nothing: a name that is no space group (a namespace, or an
     /// owner's whole group `<owner>/32=sync`, which every space of the owner
-    /// lies under) or more than [`FOLLOWS_MAX`](ndn_face_quic::FOLLOWS_MAX)
-    /// distinct groups is refused, saying why, and the set stays as it was.
+    /// lies under), more than [`FOLLOWED_GROUPS_MAX`] distinct groups or
+    /// names of more than [`FOLLOWS_OCTETS_MAX`] in all is refused, saying
+    /// why, and the set stays as it was.
     ///
     /// [`check_followed_group`]: ndn_face_quic::check_followed_group
     pub fn set_followed_groups(
@@ -490,8 +502,12 @@ impl Links {
             }
             set.insert(group);
         }
-        if set.len() > FOLLOWS_MAX {
+        if set.len() > FOLLOWED_GROUPS_MAX {
             return Err(FollowedGroupsError::TooMany { given: set.len() });
+        }
+        let octets = set.iter().map(|g| g.encode_to_tlv().len()).sum();
+        if octets > FOLLOWS_OCTETS_MAX {
+            return Err(FollowedGroupsError::TooLong { octets });
         }
         let set: Vec<Name> = set.into_iter().collect();
         let changed = {

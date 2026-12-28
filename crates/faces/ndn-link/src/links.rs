@@ -151,7 +151,7 @@ pub struct Links {
     /// The space groups the host says this device follows
     /// ([`Links::set_followed_groups`]): what a relay this device uses is
     /// told in the hello. Sorted, distinct, each a valid group, at most
-    /// [`FOLLOWS_MAX`](ndn_face_quic::FOLLOWS_MAX).
+    /// [`FOLLOWED_GROUPS_MAX`](ndn_security::FOLLOWED_GROUPS_MAX).
     pub(crate) followed_groups: Mutex<Vec<Name>>,
     /// The addresses of peers this device dialled by key from a code's link
     /// hint ([`Links::dial_by_key`]), in the order tried: their paths.
