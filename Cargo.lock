@@ -3304,6 +3304,7 @@ dependencies = [
  "ndn-heap",
  "ndn-ipc",
  "ndn-mgmt",
+ "ndn-mgmt-wire",
  "ndn-namespace",
  "ndn-object",
  "ndn-packet",
@@ -3317,6 +3318,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]

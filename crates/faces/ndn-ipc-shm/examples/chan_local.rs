@@ -19,7 +19,7 @@
 //! (`1,8,16,100`), `scale` (1.0: the length of the paced runs). Times are one way, by
 //! `CLOCK_MONOTONIC`; nothing is pinned.
 //!
-//! `cargo run --release -p ndn-ipc-shm --example chan_local`
+//! `cargo run --release -p ndn-ipc-shm --features forwarder --example chan_local`
 
 // The one clock of every process, and the signal that stops a reader.
 #![allow(unsafe_code)]
@@ -51,7 +51,6 @@ mod linux {
     use ndn_engine::EngineBuilder;
     use ndn_heap::{ChannelMode, EmitOptions, GetOptions, Heap, Node as HeapNode, Readers, Share};
     use ndn_ipc::ForwarderClient;
-    use ndn_mgmt::{FaceProvisioner, ProvisionError, ProvisionRequest, ProvisionedFace};
     use ndn_object::VersionName;
     use ndn_packet::{Data, Interest, Name};
     use ndn_policy::{Changed, PolicyId, Signer as Who};
@@ -100,48 +99,6 @@ mod linux {
 
     // ---- the forwarder --------------------------------------------------------------------------
 
-    /// `shm://` faces with channel lanes, as ndn-fwd's provisioner makes them.
-    struct Provisioner;
-
-    #[async_trait::async_trait]
-    impl FaceProvisioner for Provisioner {
-        fn handles(&self, uri: &str) -> bool {
-            uri.starts_with("shm://")
-        }
-
-        async fn provision(
-            &self,
-            req: ProvisionRequest<'_>,
-        ) -> Result<ProvisionedFace, ProvisionError> {
-            let token = req.params.shm_control_token.as_ref();
-            let token: [u8; 32] = token
-                .and_then(|t| t.as_ref().try_into().ok())
-                .ok_or_else(|| ProvisionError::BadParams("a token of 32 octets".into()))?;
-            let failed = |e: String| ProvisionError::Server(e);
-            let face_id = req.engine.faces().alloc_id();
-            let (face, fds) = ndn_face_shm::ShmFace::create_anon_channel(face_id)
-                .map_err(|e| failed(e.to_string()))?;
-            let path = ndn_face_shm::control_socket_path(&token);
-            let listener =
-                tokio::net::UnixListener::bind(&path).map_err(|e| failed(e.to_string()))?;
-            tokio::spawn(async move {
-                let _ = ndn_face_shm::serve_fd_handoff(listener, token, fds).await;
-                let _ = std::fs::remove_file(&path);
-            });
-            let from = req.source_face.expect("a program asks");
-            let ends_with = req.engine.face_token(from).expect("its face is here");
-            let persistency = ndn_transport::FacePersistency::OnDemand;
-            req.engine
-                .add_face_inheriting(face, ends_with.child_token(), persistency, from);
-            Ok(ProvisionedFace {
-                face_id,
-                remote_uri: req.uri.to_owned(),
-                local_uri: None,
-                persistency,
-            })
-        }
-    }
-
     async fn forwarder(socket: String) {
         let (engine, shutdown) = EngineBuilder::new(Default::default())
             .security_profile(SecurityProfile::Disabled)
@@ -154,7 +111,7 @@ mod linux {
         }
         let cancel = CancellationToken::new();
         let handles = ndn_mgmt::MgmtHandles {
-            face_provisioners: vec![Arc::new(Provisioner)],
+            face_provisioners: vec![ndn_ipc_shm::ShmFaces::new(32)],
             ..Default::default()
         };
         tokio::spawn(ndn_mgmt::mount_management(

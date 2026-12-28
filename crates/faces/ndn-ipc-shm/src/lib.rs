@@ -21,9 +21,17 @@
 //! it reads channel frames ([`DataPlane::open_side`]) before the forwarder sends it any; a
 //! forwarder that predates the lanes hands none, and the client then carries no frame.
 //!
+//! **The forwarder's half** is `ShmFaces` (feature `forwarder`): what makes the faces the clients
+//! ask for.
+//!
 //! The platform constraint lives here: SHM is only attempted on Unix, non-mobile
 //! targets. On other targets [`install`] still registers, but `SpscHandle::connect`
 //! fails and the client falls back to Unix — so callers need no `cfg`.
+
+#[cfg(all(unix, feature = "forwarder"))]
+mod provision;
+#[cfg(all(unix, feature = "forwarder"))]
+pub use provision::{Judge, ShmFaces};
 
 use async_trait::async_trait;
 use bytes::Bytes;

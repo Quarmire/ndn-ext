@@ -8,6 +8,10 @@ license.workspace = true
 [package.metadata.scope]
 classification = "extension"
 
+[features]
+# The forwarder's half: `ShmFaces` makes the faces programs ask for.
+forwarder = ["dep:ndn-engine", "dep:ndn-mgmt", "dep:tracing", "tokio/net", "tokio/time"]
+
 [dependencies]
 ndn-ipc        = { workspace = true }
 ndn-face-shm   = { workspace = true }
@@ -16,6 +20,9 @@ async-trait    = { workspace = true }
 bytes          = { workspace = true, features = ["std"] }
 tokio          = { workspace = true, features = ["rt", "macros"] }
 tokio-util     = { workspace = true }
+ndn-engine     = { workspace = true, optional = true }
+ndn-mgmt       = { workspace = true, optional = true }
+tracing        = { workspace = true, optional = true }
 
 [lints]
 workspace = true
@@ -30,6 +37,7 @@ ndn-engine    = { workspace = true }
 ndn-face      = { workspace = true }
 ndn-heap      = { workspace = true }
 ndn-mgmt      = { workspace = true }
+ndn-mgmt-wire = { workspace = true }
 ndn-namespace = { workspace = true }
 ndn-object    = { path = "../../../../ndn-rs/crates/app/ndn-object" }
 ndn-packet    = { workspace = true }
@@ -42,7 +50,12 @@ ndn-sync      = { workspace = true }
 futures       = { workspace = true }
 libc          = { workspace = true }
 tempfile      = "3"
-tokio         = { workspace = true, features = ["full"] }
+tokio         = { workspace = true, features = ["full", "test-util"] }
 
 [[example]]
 name = "chan_local"
+required-features = ["forwarder"]
+
+[[test]]
+name = "provision"
+required-features = ["forwarder"]
