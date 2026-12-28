@@ -995,6 +995,7 @@ async fn escrow_word_kit_recovers_through_the_hub(hub_routes: Vec<Name>, validat
             old_root: OldRoot::Destroyed,
             kept_kits: Vec::new(),
             cuts: Vec::new(),
+            lost: None,
             from: RecoverFrom::Network {
                 endpoints: vec![hub.addr],
             },
