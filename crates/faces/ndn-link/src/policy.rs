@@ -83,8 +83,13 @@ pub const ENROLLMENT_INTERESTS: RateLimit = RateLimit {
     per_sec: 4,
 };
 /// Links of the devices of one other person at once (ndn-link.md §8.7 rule
-/// 23): a newcomer takes the place of the one idle for longest.
+/// 23): a newcomer takes the place of the one idle for longest, if that has
+/// been idle for [`PERSON_LINK_IDLE`].
 pub const PERSON_LINKS_MAX: usize = 8;
+
+/// How long a link is idle before another device of its person may take its
+/// place: with less, nine devices would push each other out in a circle.
+pub const PERSON_LINK_IDLE: Duration = Duration::from_secs(60);
 
 /// How long a link stays, carrying nothing, once its person shares nothing with
 /// this device's any more and nobody says why: whoever tells it may have started
@@ -105,6 +110,9 @@ pub const NEWS_INTERESTS: RateLimit = RateLimit {
 pub const NEWS_LINKS_MAX: usize = 8;
 /// …and from one address, or one IPv6 network (/64).
 pub const NEWS_LINKS_PER_SOURCE: usize = 1;
+/// How long such a link has its place for certain; then the next that finds
+/// none free takes the place of the one up longest.
+pub const NEWS_LINK_STAYS: Duration = Duration::from_secs(15);
 /// The longest such a link stays, whoever dialled it.
 pub const NEWS_LIFE: Duration = Duration::from_secs(600);
 /// What a device takes from the relay on its enrollment link: answers, one

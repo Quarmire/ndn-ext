@@ -68,22 +68,25 @@ async fn wy1_a_code_of_its_own_beside_it() {
     let q = ann.collection("songs", false).await;
     let phone = lets_in(&ann, &p, "/bob", "phone", Role::Write).await;
     let laptop = lets_in(&ann, &q, "/bob", "laptop", Role::Write).await;
-    away(&phone, &ann).await;
+    laptop.dial(&phone).await;
     laptop.has_by_index(&p).await;
+    let v = phone.write(&p, "from the phone").await;
+    laptop.gets(&v, LONG).await;
+    away(&phone, &ann).await;
     for of in [&p, &q] {
         laptop.gets(&ann.write(of, "hers").await, LONG).await;
         ann.gets(&laptop.write(of, "his").await, LONG).await;
     }
 }
 
-/// So many devices of a person link at once; one more takes the place of the idle one.
+/// So many devices of a person link at once; one more is refused while each of them is in use.
 #[tokio::test(flavor = "multi_thread")]
 async fn eight_devices_of_a_person_link_at_once() {
     let w = World::new().await;
     let ann = w.device("/alice", "laptop").await;
     let p = ann.collection("photos", false).await;
     let mut his = vec![lets_in(&ann, &p, "/dave", DAVES[0], Role::Read).await];
-    for d in &DAVES[1..] {
+    for d in &DAVES[1..DAVES.len() - 1] {
         let dev = w.device("/dave", d).await;
         dev.has_by_index(&p).await;
         until("its turn", LONG, async || {
@@ -93,11 +96,13 @@ async fn eight_devices_of_a_person_link_at_once() {
         .await;
         his.push(dev);
     }
-    until("one went", LONG, async || {
-        his.iter().filter(|d| ann.linked(d.key)).count() == DAVES.len() - 1
-    })
-    .await;
-    assert!(ann.linked(his[DAVES.len() - 1].key), "the newest stays");
+    let one_more = w.device("/dave", DAVES[DAVES.len() - 1]).await;
+    one_more.has_by_index(&p).await;
+    for _ in 0..3 {
+        one_more.dial_quietly(&ann).await;
+        assert!(!ann.linked(one_more.key));
+        assert!(his.iter().all(|d| ann.linked(d.key)));
+    }
 }
 
 /// wy6: with no link of its own the laptop asks live, and is asked, through the phone.
@@ -221,7 +226,8 @@ async fn wy11_what_was_left_gives_no_link() {
         laptop.dial_known(&ann).await.is_ok()
     })
     .await;
-    laptop.joins.index_says(Default::default());
+    // The index still names it.
+    laptop.joins.rests([p.clone()].into()).await;
     until("the link ends", LONG, async || !laptop.linked(ann.key)).await;
     assert!(not_now(laptop.dial_known(&ann).await));
 }

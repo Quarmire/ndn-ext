@@ -24,8 +24,8 @@ use ndn_link::{
 };
 use ndn_notice::{Contexts, Notices};
 use ndn_object::{
-    Draft, KIND_DATA_MIN, LocalLedger, Net, ObjectRoot, Objects, Oid, Store, Value, VersionName,
-    key_digest,
+    Draft, KIND_DATA_MIN, LocalLedger, Net, ObjectRoot, Objects, Oid, SHARED, Store, Value,
+    VersionName, key_digest,
 };
 use ndn_packet::encode::InterestBuilder;
 use ndn_packet::{Name, NameComponent};
@@ -817,11 +817,11 @@ impl Dev {
 
     /// A collection of this person's; with a list naming nobody unless `plain`.
     pub async fn collection(&self, id: &str, plain: bool) -> PolicyId {
+        // Nothing is kept unsealed under a name that says it's for few.
+        let word = if plain { id.as_bytes() } else { SHARED };
         let oid = Oid {
             root: ObjectRoot::derived(&self.kept.person, id.as_bytes()),
-            readable: vec![NameComponent::generic(Bytes::copy_from_slice(
-                id.as_bytes(),
-            ))],
+            readable: vec![NameComponent::generic(Bytes::copy_from_slice(word))],
         };
         let claim = self.claim(&oid.pid()).await;
         let body = PolicyBody {

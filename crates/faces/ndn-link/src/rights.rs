@@ -17,6 +17,8 @@ use ndn_cert::roles::Role;
 #[cfg(feature = "collections")]
 use ndn_face_quic::CloseReason;
 use ndn_face_quic::KeyFingerprint;
+#[cfg(feature = "collections")]
+use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::Name;
 #[cfg(feature = "collections")]
 use parking_lot::Mutex;
@@ -29,7 +31,7 @@ use crate::introduce::Introductions;
 #[cfg(feature = "collections")]
 use crate::links::Links;
 #[cfg(feature = "collections")]
-use crate::policy::{PERSON_LINKS_MAX, SHARE_GRACE};
+use crate::policy::{PERSON_LINK_IDLE, PERSON_LINKS_MAX, SHARE_GRACE};
 #[cfg(feature = "collections")]
 use crate::table::PersonsLink;
 
@@ -233,24 +235,35 @@ impl Links {
     }
 
     /// Another device of `who`'s person links for what they share: at most
-    /// [`PERSON_LINKS_MAX`] do at once.
-    pub(crate) fn make_room(&self, who: &Who) {
+    /// [`PERSON_LINKS_MAX`] do at once. An error: none of them has been idle
+    /// long enough to give its place.
+    pub(crate) fn make_room(&self, who: &Who) -> Result<(), LinkDetail> {
         let mut same = self.table.persons_links();
         same.retain(|l| {
             let shares = l.who.persons.iter().any(|p| who.persons.contains(p));
             l.grant.is_some() && l.who.key != who.key && shares
         });
         if same.len() < PERSON_LINKS_MAX {
-            return;
+            return Ok(());
         }
-        let longest = same.iter().max_by_key(|l| l.handle.scope_idle_for());
-        if let Some(l) = longest {
-            let why = format!(
-                "at most {PERSON_LINKS_MAX} devices of one person link here at once, and another \
-                 of yours took the place of this one, which was idle for longest"
-            );
-            tracing::info!(target: "face.quic", key = %l.who.key, "{why}");
-            l.handle.close(CloseReason::Busy, &why);
-        }
+        let idle = (same.iter()).map(|l| (l.handle.scope_idle_for().unwrap_or_default(), l));
+        let longest = idle.max_by_key(|(idle, _)| *idle);
+        let (_, l) = longest
+            .filter(|(idle, _)| *idle >= PERSON_LINK_IDLE)
+            .ok_or_else(|| {
+                let why = format!(
+                    "{PERSON_LINKS_MAX} devices of yours are linked here, the most at once for \
+                     one person, and none has been idle for {} s",
+                    PERSON_LINK_IDLE.as_secs()
+                );
+                LinkDetail::new(code::QUOTA_NAMESPACE_LINKS, why)
+            })?;
+        let why = format!(
+            "at most {PERSON_LINKS_MAX} devices of one person link here at once, and another of \
+             yours took the place of this one, which was idle for longest"
+        );
+        tracing::info!(target: "face.quic", key = %l.who.key, "{why}");
+        l.handle.close(CloseReason::Busy, &why);
+        Ok(())
     }
 }
