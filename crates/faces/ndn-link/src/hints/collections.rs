@@ -93,7 +93,7 @@ impl LinkHints {
         };
         let served = Arc::new(Collections(Arc::clone(&surface)));
         links.set_introductions(Arc::clone(&served) as _);
-        links.set_departure_sink(served);
+        links.departures.set_collections_sink(served);
         links.route_grants();
         follow(&links, surface);
     }

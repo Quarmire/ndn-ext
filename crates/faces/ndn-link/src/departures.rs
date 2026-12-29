@@ -39,7 +39,7 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use crate::admission::{Admitted, Enrollment, Judge, is_key_or_certificate_name};
-use crate::grants::folder_namespace;
+use crate::grants::{folder_namespace, is_collection};
 use crate::introduce::Introductions;
 use crate::links::Links;
 
@@ -176,6 +176,8 @@ struct State {
     /// Why a link of a key closed, until its `Down` is reported.
     let_go: HashMap<KeyFingerprint, LinkDetail>,
     sink: Option<Arc<dyn DepartureSink>>,
+    /// What takes the departures of collections, while they are served.
+    collections: Option<Arc<dyn DepartureSink>>,
 }
 
 struct Inner {
@@ -432,12 +434,23 @@ impl Departures {
         self.inner.state.lock().let_go.remove(key)
     }
 
+    /// `sink` takes them all.
     pub(crate) fn set_sink(&self, sink: Arc<dyn DepartureSink>) {
-        self.inner.state.lock().sink = Some(sink);
+        let mut state = self.inner.state.lock();
+        state.sink = Some(sink);
+        state.collections = None;
     }
 
-    fn sink(&self) -> Option<Arc<dyn DepartureSink>> {
-        self.inner.state.lock().sink.clone()
+    /// `sink` takes those of collections, and the one before it the others.
+    #[cfg(feature = "collections")]
+    pub(crate) fn set_collections_sink(&self, sink: Arc<dyn DepartureSink>) {
+        self.inner.state.lock().collections = Some(sink);
+    }
+
+    fn sink_of(&self, folder: &Name) -> Option<Arc<dyn DepartureSink>> {
+        let state = self.inner.state.lock();
+        let of_collections = (state.collections.as_ref()).filter(|_| is_collection(folder));
+        of_collections.or(state.sink.as_ref()).cloned()
     }
 }
 
@@ -712,9 +725,6 @@ impl Links {
     /// different ones are asked of a link in its life. The link's `Down` names
     /// the let-go only of what the sink took.
     pub(crate) fn hear_departures(self: &Arc<Self>, key: KeyFingerprint, handle: &LinkHandle) {
-        let Some(sink) = self.departures.sink() else {
-            return;
-        };
         let links = Arc::downgrade(self);
         let departures = self.departures.clone();
         let mut heard = handle.departures();
@@ -765,7 +775,14 @@ impl Links {
                         taking.settle(told, false);
                         continue;
                     };
-                    match sink.departure(&from, &told.folder, &told.record).await {
+                    // Asked now: what serves them may have changed since the link came up.
+                    let taken = match departures.sink_of(&told.folder) {
+                        Some(sink) => sink.departure(&from, &told.folder, &told.record).await,
+                        None => Err(NotTaken::not_yet(
+                            "nothing on this device takes a departure yet",
+                        )),
+                    };
+                    match taken {
                         Ok(()) => {
                             tracing::info!(
                                 target: "face.quic",

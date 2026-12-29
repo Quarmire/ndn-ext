@@ -326,6 +326,17 @@ impl Served {
         self.spaces.read().clone()
     }
 
+    /// What answers for the record of a departure: of an old space, the
+    /// invitations, also while collections are served.
+    fn of_record(&self, record: &Name) -> Option<Arc<dyn Introductions>> {
+        #[cfg(feature = "collections")]
+        if !crate::grants::is_collection(record) {
+            return self.spaces();
+        }
+        let _ = record;
+        self.now()
+    }
+
     #[cfg(feature = "collections")]
     pub(crate) fn expect_joins(&self) {
         self.expects_joins.store(true, Ordering::Relaxed);
@@ -360,7 +371,7 @@ impl Introductions for Served {
     }
 
     fn departure_carries(&self, record: &Name, name: &Name) -> bool {
-        self.now()
+        self.of_record(record)
             .is_some_and(|s| s.departure_carries(record, name))
     }
 
