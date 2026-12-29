@@ -139,6 +139,44 @@ async fn an_old_space_that_ends_during_the_dial_opens_nothing() {
     }
 }
 
+/// Bob lends her a folder of his: that is no space of hers, and her link to him stays narrow once
+/// she lets him go of her collection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_lent_to_her_opens_only_itself() {
+    let w = World::new().await;
+    let laptop = greedy(&w).await;
+    let p = laptop.collection("photos", false).await;
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Read).await;
+    let note = own_note(&bob).await;
+    answers(&bob).await;
+    let lent = n("/bob/32=data/lent");
+    bob.answer(lent.clone(), |i| {
+        Some(DataBuilder::new((*i.name).clone(), b"x").sign_digest_sha256())
+    })
+    .await;
+    let hints = hints(&bob);
+    bob.links.set_introductions(Arc::new(Spaces));
+    hints.serve_collections(Arc::new(bob.joins.surface()));
+    hints.grant(&ndn_invite::Grant {
+        key: laptop.key.0,
+        namespaces: vec![n("/alice")],
+        folder: lent.clone(),
+        role: ndn_invite::Role::Reader,
+        until: None,
+    });
+    laptop.let_go(&p, "/bob").await;
+    until("the folder alone", LONG, async || {
+        let all = bob.links.grants();
+        all.len() == 1 && all[0].folder == lent
+    })
+    .await;
+    let own = laptop.ask(bob.key, &lent.append("part")).await;
+    assert!(own.is_ok(), "{own:?}");
+    // A folder's owner is asked for live channels too (§8.7).
+    let got = reads(&laptop, &bob, &note).await;
+    assert_eq!(got, [true, false, false]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn beside_a_collection_an_old_space_adds_its_own_and_live_channels() {
     let w = World::new().await;

@@ -904,6 +904,13 @@ fn is_chan_name_of(ns: &Name, name: &Name) -> bool {
         })
 }
 
+/// Whether `entry` is for an old space that a person it is for owns.
+#[cfg(feature = "collections")]
+fn is_space_of_theirs(entry: &Grant) -> bool {
+    !is_collection(&entry.folder)
+        && folder_namespace(&entry.folder).is_some_and(|ns| entry.namespaces.contains(&ns))
+}
+
 /// Whether `name` is `<device>/32=chan[/…]`: an ask for a live channel of
 /// `device`, or its session.
 #[cfg(feature = "collections")]
@@ -984,7 +991,8 @@ impl Judge<'_> {
     /// - none: only the names of that device, under which an ask goes, where
     ///   this device serves or expects collections
     ///   ([`Introductions::narrows_dialled`]); else everything;
-    /// - for old spaces alone: everything;
+    /// - for old spaces of that person's, no collection beside them:
+    ///   everything. A space this device lent them adds its own names alone;
     /// - for a collection: as a grant link. With an old space beside it, that
     ///   space's names too, and this device's own live channels.
     #[cfg(feature = "collections")]
@@ -998,10 +1006,8 @@ impl Judge<'_> {
             let (table, served) = (self.grants.clone(), Arc::clone(&served));
             move || {
                 let entries = table.live_entries(&key, SystemTime::now());
-                match entries.is_empty() {
-                    true => served.narrows_dialled(),
-                    false => holds_collection(&entries),
-                }
+                holds_collection(&entries)
+                    || (!entries.iter().any(is_space_of_theirs) && served.narrows_dialled())
             }
         };
         let ended = {
