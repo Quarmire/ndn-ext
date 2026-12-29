@@ -168,6 +168,9 @@ struct LiveLink {
     /// for this device's enrollment: once this device enrolls in one, the
     /// link is made again as a full link.
     enrolling: Vec<Name>,
+    /// The namespace whose news alone the link carries
+    /// ([`Enrollment::News`](crate::admission::Enrollment)).
+    news: Option<Name>,
     /// Its paths: at most one of each kind (the one-link rule applies per
     /// kind).
     paths: Vec<LivePath>,
@@ -230,6 +233,8 @@ pub(crate) struct Registration {
     /// was told, the peer is no relay this device uses).
     pub(crate) told: Option<Vec<Name>>,
     pub(crate) enrolling: Vec<Name>,
+    /// The namespace whose news alone it carries.
+    pub(crate) news: Option<Name>,
     pub(crate) path: LinkPath,
     /// The grant that admitted the link, when no policy did.
     pub(crate) grant: Option<Grant>,
@@ -390,6 +395,7 @@ impl LinkTable {
                     shown: link.shown,
                     told: link.told,
                     enrolling: link.enrolling,
+                    news: link.news,
                     paths: vec![new],
                 },
             );
@@ -400,13 +406,18 @@ impl LinkTable {
         // half of a simultaneous dial; an older one that the same device
         // dials past has been lost on its side (it moved, §17D.3), and the
         // newer link, proven by the same key, replaces it. A closed one is on
-        // its way out of the table, and stays for nobody.
-        if existing
-            .paths
-            .iter()
-            .filter(|p| p.path.kind == kind && !p.path.handle.is_closed())
-            .filter(|p| p.path.since.elapsed() < DIAL_RACE_WINDOW)
-            .any(|p| keeps_existing(p.path.direction, new.path.direction, mine, link.fingerprint))
+        // its way out of the table, and stays for nobody. One for a
+        // namespace's news gives way to any that carries more.
+        let gives_way = existing.news.is_some() && link.news.is_none();
+        if !gives_way
+            && existing
+                .paths
+                .iter()
+                .filter(|p| p.path.kind == kind && !p.path.handle.is_closed())
+                .filter(|p| p.path.since.elapsed() < DIAL_RACE_WINDOW)
+                .any(|p| {
+                    keeps_existing(p.path.direction, new.path.direction, mine, link.fingerprint)
+                })
         {
             new.path.handle.close(CloseReason::Replaced, text);
             return Err(NotRegistered::Refused(
@@ -425,6 +436,7 @@ impl LinkTable {
         }
         if kind == PathKind::Link {
             existing.enrolling = link.enrolling;
+            existing.news = link.news;
             existing.shown = link.shown;
             existing.told = link.told;
         }
@@ -916,6 +928,26 @@ impl LinkTable {
         }
     }
 
+    /// A version of `ns` was adopted: close each link for its news, and mark
+    /// its peer to be dialled again, so that the devices judge each other by
+    /// that version. The other device dials again where it dialled.
+    pub(crate) fn relink_news(&self, ns: &Name) {
+        self.relink_where(|link, _| {
+            (link.news.as_ref() == Some(ns)).then(|| {
+                format!("this device holds another version of {ns} now; it links again by it")
+            })
+        });
+    }
+
+    /// Whether all that links this device with that of key `fingerprint` is a
+    /// link for a namespace's news: none for who dials it for anything else.
+    pub(crate) fn only_news(&self, fingerprint: &KeyFingerprint) -> bool {
+        self.live
+            .lock()
+            .get(fingerprint)
+            .is_some_and(|l| l.news.is_some())
+    }
+
     /// The dial of peer `peer` gave way to the link up to `fingerprint`, and
     /// no peer entry named that link when it came up (this device accepted
     /// it before the host added the peer): it was judged, told and routed as
@@ -1348,6 +1380,7 @@ mod tests {
                 shown: Vec::new(),
                 told: None,
                 enrolling: Vec::new(),
+                news: None,
                 path: LinkPath {
                     face,
                     handle: ours.handle,

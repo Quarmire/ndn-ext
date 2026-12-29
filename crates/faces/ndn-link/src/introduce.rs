@@ -807,7 +807,7 @@ impl Links {
         }
         // Already linked to that key (an earlier dial, or the device dialled
         // this one): nothing to dial; a join asked again finds its path.
-        if self.table.is_linked(&key) {
+        if self.table.is_linked(&key) && !self.table.only_news(&key) {
             return Ok(());
         }
         if let Some(off) = self.turned_off(Some(&key), device.as_ref().as_slice()) {
@@ -926,7 +926,7 @@ impl Links {
         }
         // Already linked to that key: this connection is the second of a
         // pair, and the first stays.
-        if self.table.is_linked(&key) {
+        if self.table.is_linked(&key) && !self.table.only_news(&key) {
             hs.refuse(
                 CloseReason::Replaced,
                 "a link between these two devices already exists",

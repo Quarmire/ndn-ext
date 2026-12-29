@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use ndn_cert::onboarding::rdr_prefix;
+use ndn_cert::onboarding::{rdr_metadata_name, rdr_prefix};
 use ndn_cert::roles::{Role, parse_device_key};
 use ndn_face_quic::{
     Admission, Carries, ChannelBinding, ChannelPolicy, CloseReason, KeyFingerprint, LinkHello,
@@ -1772,6 +1772,11 @@ impl Judge<'_> {
             }
             Some(Enrollment::News(ns)) => {
                 let context = rdr_prefix(ns);
+                // Which version is the newest is unsigned: anybody could say
+                // that the held one is, and what is held would count as
+                // looked up just now. Versions are taken by their own names
+                // and over the sync group alone.
+                let (taken, pointer) = (context.clone(), rdr_metadata_name(ns));
                 Admission {
                     verdict: LinkVerdict::default(),
                     scope: Some(LinkScope {
@@ -1784,7 +1789,9 @@ impl Judge<'_> {
                         interests: Some(NEWS_INTERESTS),
                         answered: None,
                         shared: None,
-                        answers_in: None,
+                        answers_in: Some(Box::new(move |name: &Name| {
+                            name.has_prefix(&taken) && !name.has_prefix(&pointer)
+                        })),
                         interests_in: None,
                         counts: None,
                         narrowing: None,
@@ -3683,7 +3690,19 @@ mod tests {
                 assert!(!admission.channel.carry);
                 let scope = admission.scope.expect("bounded");
                 let news = rdr_prefix(&n("/a"));
-                assert!((scope.names)(&news.clone().append_version(9)));
+                let taken = scope.answers_in.as_ref().expect("bounded");
+                for version in [
+                    news.clone().append_version(9),
+                    n("/a/32=trust-context/32=sync/x/seg=9"),
+                ] {
+                    assert!((scope.names)(&version) && taken(&version), "{version}");
+                }
+                // Asked, this device says which version is its newest; it
+                // takes nobody's word for theirs.
+                let pointer = rdr_metadata_name(&n("/a"))
+                    .append_version(1)
+                    .append_segment(0);
+                assert!((scope.names)(&pointer) && !taken(&pointer));
                 for other in [
                     "/a/32=obj/x",
                     "/a/CA/NEW",

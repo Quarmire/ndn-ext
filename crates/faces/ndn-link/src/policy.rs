@@ -88,6 +88,13 @@ pub const NEWS_INTERESTS: RateLimit = RateLimit {
     burst: 2 * MAX_CATCH_UP_MISSES as u32 + 32,
     per_sec: 4,
 };
+/// Links for a namespace's news that others dialled, at once: a stranger may
+/// ask for one, so they take no enrollment's place…
+pub const NEWS_LINKS_MAX: usize = 8;
+/// …and from one address, or one IPv6 network (/64).
+pub const NEWS_LINKS_PER_SOURCE: usize = 1;
+/// The longest such a link stays, whoever dialled it.
+pub const NEWS_LIFE: Duration = Duration::from_secs(600);
 /// What a device takes from the relay on its enrollment link: answers, one
 /// frame per fragment (a trust context or a certificate chain spans
 /// several).

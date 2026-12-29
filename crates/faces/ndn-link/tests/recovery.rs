@@ -1067,9 +1067,11 @@ async fn escrow_word_kit_recovers_through_the_hub(hub_routes: Vec<Name>, validat
         .get_signer(&recovered.device_key)
         .unwrap();
     let cancel = CancellationToken::new();
-    let (links, _) = links(
+    let new_key = LinkKey::from_signer(signer).unwrap();
+    let fingerprint = new_key.fingerprint();
+    let (links, at) = links(
         new.p.engine(),
-        Arc::new(LinkKey::from_signer(signer).unwrap()),
+        Arc::new(new_key),
         Trust {
             keyring: Arc::clone(new.p.keyring()),
             chain: chain.iter().map(|c| c.data_wire().unwrap()).collect(),
@@ -1082,7 +1084,7 @@ async fn escrow_word_kit_recovers_through_the_hub(hub_routes: Vec<Name>, validat
             persistent: true,
             ..PeerSpec::default()
         }],
-        None,
+        Some(loopback()),
         &cancel,
     );
     let newest = recovered.root_version.context.version();
@@ -1099,6 +1101,28 @@ async fn escrow_word_kit_recovers_through_the_hub(hub_routes: Vec<Name>, validat
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    // By that version the Hub knows the new computer, and the link it had for the news alone is made
+    // again: the new computer, which dialled it, dials again.
+    let desk = n("/home/bob/admin/laptop2");
+    until(
+        "the hub links with the new computer as the device it is",
+        Duration::from_secs(20),
+        || {
+            let links = hub.links.report().links;
+            (links.iter()).any(|l| l.key == Some(fingerprint) && l.device.as_ref() == Some(&desk))
+        },
+        || format!("{:?}", hub.links.report().links),
+    )
+    .await;
+    // Paired again, the Hub dials by the code. The link the new computer has for the news alone is
+    // no link to it for that.
+    let dialled = hub.links.dial_first(
+        desk,
+        at.expect("the new computer listens"),
+        Duration::from_secs(10),
+        vec![n("/home/bob/CA")],
+    );
+    let _ = dialled.await.expect("the hub dials by the code");
     let _ = links.shutdown().await;
     let _ = hub.links.shutdown().await;
 }

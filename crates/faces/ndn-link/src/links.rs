@@ -33,7 +33,7 @@ use crate::host::{FaceSink, LinkTrust, PathCandidate, PathSource};
 use crate::introduce::Introductions;
 use crate::joined::{CollectionPaths, JoinedRoutes, JoinedSet};
 use crate::peer::{LinkMode, LinkReliability, PeerId, PeerSpec, Peers};
-use crate::policy::{Backoff, ENROLLMENT_IDLE, MESSAGE_DEADLINE};
+use crate::policy::{Backoff, ENROLLMENT_IDLE, MESSAGE_DEADLINE, NEWS_LIFE};
 use crate::presence::{DirectOptions, MemberEntry};
 use crate::relays::RelayOptions;
 use crate::routes::{RelayRoutes, collection_grant_routes, grant_group_routes, routes_for};
@@ -114,6 +114,8 @@ pub struct Links {
     /// dialled ([`DialTurns`]).
     dial_turns: DialTurns,
     enrollment_slots: EnrollmentSlots,
+    /// Of the links for a namespace's news that others dialled.
+    news_slots: EnrollmentSlots,
     pub(crate) direct: Direct,
     signal: OnceLock<Arc<Signal>>,
     pub(crate) waiting: OnceLock<Arc<Waiting>>,
@@ -218,6 +220,7 @@ impl Links {
             table: LinkTable::default(),
             dial_turns: DialTurns::default(),
             enrollment_slots: EnrollmentSlots::default(),
+            news_slots: EnrollmentSlots::of_news(),
             direct: Direct::default(),
             reliability: setup.reliability,
             signal: OnceLock::new(),
@@ -273,6 +276,7 @@ impl Links {
         let weak = Arc::downgrade(&links);
         links.trust.keyring().on_adoption(move |ctx| {
             if let Some(links) = weak.upgrade() {
+                let ns = ctx.namespace().clone();
                 links.ca_routes_ended(links.table.end_ca_routes(|c| c.ended_by(ctx)));
                 let tasks = links.tasks.clone();
                 tasks.spawn(async move {
@@ -280,6 +284,7 @@ impl Links {
                     links.followed_changed();
                     links.announce_all();
                     links.relink_identified().await;
+                    links.table.relink_news(&ns);
                 });
             }
         });
@@ -1121,13 +1126,16 @@ impl Links {
                 return Err(refuse(hs, CloseReason::Replaced, detail));
             }
         }
-        let slot = match &admitted.enrollment {
+        let slots = match &admitted.enrollment {
             Some(
-                Enrollment::Relay(..)
-                | Enrollment::Introduction(_)
-                | Enrollment::Departure(_)
-                | Enrollment::News(_),
-            ) => match self.enrollment_slots.reserve(remote.ip()) {
+                Enrollment::Relay(..) | Enrollment::Introduction(_) | Enrollment::Departure(_),
+            ) => Some(&self.enrollment_slots),
+            // One this device dialled is asked for by nobody else.
+            Some(Enrollment::News(_)) => dialed.is_none().then_some(&self.news_slots),
+            _ => None,
+        };
+        let slot = match slots {
+            Some(slots) => match slots.reserve(remote.ip()) {
                 Ok(slot) => Some(slot),
                 Err(refusal) => {
                     tracing::warn!(
@@ -1141,7 +1149,7 @@ impl Links {
                     return Err(NotLinked::refused_here(refusal.reason, refusal.detail));
                 }
             },
-            _ => None,
+            None => None,
         };
         // What the link carries is decided before the quota slots move to
         // the link's task: the deciding identity's limits bound it.
@@ -1291,6 +1299,10 @@ impl Links {
             shown,
             told,
             enrolling: enrolling.clone(),
+            news: match &admitted.enrollment {
+                Some(Enrollment::News(ns)) => Some(ns.clone()),
+                _ => None,
+            },
             path: LinkPath {
                 face: face_id,
                 handle: handle.clone(),
@@ -1387,6 +1399,18 @@ impl Links {
             {
                 self.ctl(owner).poke();
             }
+        }
+        if matches!(admitted.enrollment, Some(Enrollment::News(_))) {
+            let news = handle.clone();
+            self.spawn(async move {
+                if tokio::time::timeout(NEWS_LIFE, news.closed())
+                    .await
+                    .is_err()
+                {
+                    let text = "a link for a trust context's news stays no longer; dial again";
+                    news.close(CloseReason::Idle, text);
+                }
+            });
         }
         let weak = Arc::downgrade(self);
         let watched = handle.clone();
