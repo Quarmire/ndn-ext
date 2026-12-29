@@ -631,7 +631,8 @@ impl Links {
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,
-                    () = woken => continue,
+                    // Registrations may come faster than a timer ends: none skips what is due.
+                    () = woken => {}
                     () = sleep => {}
                 }
                 let Some(links) = weak.upgrade() else { return };
@@ -1297,6 +1298,9 @@ impl Links {
             identities: admitted.identities.clone(),
             terms,
             by_key,
+            by_code: dialed.is_some_and(|id| {
+                self.introduced.lock().contains_key(&id) && !self.relinked.lock().contains(&id)
+            }),
             devices: admitted.proved.clone(),
             grant: admitted.grant.clone(),
             ca: admitted.ca.clone(),
