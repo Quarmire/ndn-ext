@@ -911,15 +911,15 @@ fn is_space_of_theirs(entry: &Grant) -> bool {
         && folder_namespace(&entry.folder).is_some_and(|ns| entry.namespaces.contains(&ns))
 }
 
-/// Whether `name` is `<device>/32=chan[/…]`: an ask for a live channel of
-/// `device`, or its session.
+/// Whether `name` is `<device>/32=<word>[/…]`: of `chan`, an ask for a live
+/// channel of `device` or its session; of `seal`, its seal key (heap.md).
 #[cfg(feature = "collections")]
-fn is_live_of(device: &Name, name: &Name) -> bool {
+fn is_of(device: &Name, word: &[u8], name: &Name) -> bool {
     name.has_prefix(device)
         && name
             .components()
             .get(device.len())
-            .is_some_and(|c| c.typ == ndn_packet::tlv_type::KEYWORD && c.value.as_ref() == b"chan")
+            .is_some_and(|c| c.typ == ndn_packet::tlv_type::KEYWORD && c.value.as_ref() == word)
 }
 
 impl Judge<'_> {
@@ -988,8 +988,9 @@ impl Judge<'_> {
     /// another person carries (ndn-link.md §8.10), by the entries of that key,
     /// judged at every packet:
     ///
-    /// - none: only the names of that device, under which an ask goes, where
-    ///   this device serves or expects collections
+    /// - none: only the names of that device, under which an ask goes, and of
+    ///   this one its seal key, which a join of an old space needs before
+    ///   there is an entry, where this device serves or expects collections
     ///   ([`Introductions::narrows_dialled`]); else everything;
     /// - for old spaces of that person's, no collection beside them:
     ///   everything. A space this device lent them adds its own names alone;
@@ -1014,14 +1015,14 @@ impl Judge<'_> {
             let (table, served) = (self.grants.clone(), Arc::clone(&served));
             move || !table.has_live(&key, SystemTime::now()) && served.narrows_dialled()
         };
-        let own_live = {
-            let devices = self.own_devices();
-            move |name: &Name| devices.iter().any(|d| is_live_of(d, name))
+        let ours = {
+            let devices: Arc<[Name]> = self.own_devices().into();
+            move |word: &[u8], name: &Name| devices.iter().any(|d| is_of(d, word, name))
         };
         // `taken`: Data the peer sends, which this device's own never is.
         let of_spaces = |taken: bool| {
             let (table, served) = (self.grants.clone(), Arc::clone(&served));
-            let own_live = own_live.clone();
+            let ours = ours.clone();
             move |name: &Name| {
                 let entries = table.live_entries(&key, SystemTime::now());
                 let mut spaces = entries
@@ -1032,7 +1033,7 @@ impl Judge<'_> {
                     return false;
                 }
                 let surface = served.spaces();
-                (!taken && own_live(name))
+                (!taken && ours(b"chan", name))
                     || spaces.any(|e| {
                         (!taken || e.role == GrantRole::Writer)
                             && entry_carries(surface.as_ref(), e, name)
@@ -1042,9 +1043,11 @@ impl Judge<'_> {
         };
         let when = |taken: bool, carries: NameFilter| -> NameFilter {
             let (narrows, own, of_spaces) = (narrows.clone(), own.clone(), of_spaces(taken));
+            let ours = ours.clone();
             Box::new(move |name: &Name| {
                 !narrows()
                     || own.iter().any(|d| name.has_prefix(d))
+                    || (!taken && ours(b"seal", name))
                     || carries(name)
                     || of_spaces(name)
             })

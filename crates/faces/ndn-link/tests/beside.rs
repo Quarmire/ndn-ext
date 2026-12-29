@@ -60,6 +60,25 @@ async fn an_old_space_is_joined_by_one_who_knows_her() {
     .await;
 }
 
+/// Before there is an entry, she is given the key that a space's keys are sealed to for his device,
+/// and nothing else of his.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_no_entry_a_dialled_link_carries_this_devices_seal_key() {
+    let (alice, bobs) = (Person::new("/alice").await, Person::new("/bob").await);
+    let ann = embedded(&alice, ANN, Setup::open()).await;
+    let bob = embedded(&bobs, PHONE, Setup::dialer()).await;
+    bob.validator.adopt_context(Arc::clone(&alice.ctx)).unwrap();
+    ann.validator.adopt_context(Arc::clone(&bobs.ctx)).unwrap();
+    serves_collections(&bob, PHONE);
+    answers_probes(&bob);
+    dials(&bob, &ann).await.unwrap();
+    until("they are linked", LONG, async || linked(&ann, bob.key)).await;
+    assert!(!asks(&ann, bob.key, &probe_prefix(&bob), true).await);
+    let seal = n(PHONE).append_component(ndn_packet::NameComponent::keyword("seal".into()));
+    let got = ask(&ann, bob.key, &seal, true).await;
+    assert!(got.is_ok(), "{got:?}");
+}
+
 /// Who serves collections when Ann lets Bob go, and whether he is away then.
 async fn let_go(hers: bool, his: bool, away: bool) {
     let what = format!("hers {hers}, his {his}, away {away}");
