@@ -210,6 +210,15 @@ pub trait Introductions: Send + Sync {
         let _ = name;
         None
     }
+
+    /// The collections `person` shares with this device's: any admin's or
+    /// member's device of theirs may link for them (ndn-rs join.md §6). The same
+    /// allocation until it changes. None by default.
+    #[cfg(feature = "collections")]
+    fn shared_with(&self, person: &Name) -> Arc<[ndn_surface::Shared]> {
+        let _ = person;
+        Arc::default()
+    }
 }
 
 /// The pairing codes a device running its namespace's CA makes (ndn-rs pairing.md §5): the
@@ -388,6 +397,13 @@ impl Introductions for Served {
     fn held_original(&self, name: &Name) -> Option<Name> {
         self.now().and_then(|s| s.held_original(name))
     }
+
+    #[cfg(feature = "collections")]
+    fn shared_with(&self, person: &Name) -> Arc<[ndn_surface::Shared]> {
+        self.now()
+            .map(|s| s.shared_with(person))
+            .unwrap_or_default()
+    }
 }
 
 /// The introduction surface open while an offer is open **or** a code is listed: it carries
@@ -438,6 +454,11 @@ impl Introductions for OffersOrCodes {
 
     fn held_original(&self, name: &Name) -> Option<Name> {
         self.offers.held_original(name)
+    }
+
+    #[cfg(feature = "collections")]
+    fn shared_with(&self, person: &Name) -> Arc<[ndn_surface::Shared]> {
+        self.offers.shared_with(person)
     }
 }
 
@@ -985,7 +1006,7 @@ impl Links {
 
     /// Add the entry of a code's dial to `addrs`. Whoever finds it among the peers finds it among
     /// the dialled ones too: a link that comes in meanwhile must not take it for the host's.
-    fn add_dialled(&self, entry: PeerSpec, addrs: Vec<SocketAddr>) -> PeerId {
+    pub(crate) fn add_dialled(&self, entry: PeerSpec, addrs: Vec<SocketAddr>) -> PeerId {
         let mut introduced = self.introduced.lock();
         let id = self.peers.add(entry);
         introduced.insert(id, addrs);
@@ -1022,6 +1043,7 @@ impl Links {
         self.introduced.lock().remove(&id);
         self.first_contacts.lock().remove(&id);
         self.relinked.lock().remove(&id);
+        self.hinted.lock().remove(&id);
         self.ctls.lock().remove(&id);
         self.watch_forget(id);
     }

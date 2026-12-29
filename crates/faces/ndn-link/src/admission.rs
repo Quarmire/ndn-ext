@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use ndn_cert::onboarding::{rdr_metadata_name, rdr_prefix};
-use ndn_cert::roles::{Role, parse_device_key};
+use ndn_cert::roles::{Role, parse_device_identity, parse_device_key};
 use ndn_face_quic::{
     Admission, Carries, ChannelBinding, ChannelPolicy, CloseReason, KeyFingerprint, LinkHello,
     LinkKey, LinkScope, LinkVerdict, MEMBERSHIPS_MAX, Membership, Narrowing, PeerKey,
@@ -26,7 +26,7 @@ use ndn_security::{
     CertCache, Certificate, Keyring, SignedTrustContext, ValidationResult, Validator,
 };
 
-use crate::departures::Departures;
+use crate::departures::{Departures, departing};
 use crate::grants::{Grant, GrantOutcome, Grants, is_data_ask};
 use crate::host::{LinkTrust, OwnMembership};
 use crate::introduce::Introductions;
@@ -34,6 +34,7 @@ use crate::peer::{PeerId, Peers};
 use crate::policy::{
     DATA_ASKS, ENROLLMENT_ANSWERS, ENROLLMENT_INTERESTS, MAX_CHAIN, NEWS_INTERESTS,
 };
+use crate::rights::Who;
 use crate::serving::{Limits, QuotaSlot, QuotaState, ServePolicy, Serving};
 
 /// Who the peer is, from its certificate validated in a held namespace —
@@ -488,6 +489,14 @@ impl Judge<'_> {
         self.own_certificates()
             .iter()
             .find_map(|(cert, _)| parse_device_key(namespace, &cert.name).map(|d| d.role))
+    }
+
+    /// The person of `device`, if it is an admin's or member's device of a
+    /// namespace held here.
+    pub(crate) fn person_of(&self, device: &Name) -> Option<Name> {
+        let ctx = self.keyring().held_for(device)?;
+        let role = parse_device_identity(ctx.namespace(), device)?.role;
+        matches!(role, Role::Admin | Role::Member).then(|| ctx.namespace().clone())
     }
 
     /// This device's names (`/<ns>/<role>/<device>`), one per certificate
@@ -1614,6 +1623,7 @@ impl Judge<'_> {
                         .iter()
                         .map(|id| id.device.clone())
                         .collect();
+                    let who = Who::of(admitted.fingerprint, &admitted.identities);
                     // A grant link's scope is not fixed at admission: the
                     // names it carries, what the peer may push and whether it
                     // has narrowed to a departure are judged at every packet
@@ -1630,7 +1640,7 @@ impl Judge<'_> {
                             receives: Carries::Everything,
                             sends: Carries::Everything,
                             names: match &admitted.grant {
-                                Some(grant) => self.grant_names(grant.key, own.clone()),
+                                Some(_) => self.grant_names(&who, own.clone()),
                                 None => Box::new(|_: &Name| true),
                             },
                             rate,
@@ -1649,24 +1659,19 @@ impl Judge<'_> {
                             interests,
                             answered,
                             shared: Some(shared),
-                            answers_in: admitted.grant.as_ref().map(|grant| {
-                                ndn_face_quic::AnswersIn {
-                                    names: self.grant_pushes(grant.key, own.clone()),
-                                    asked: false,
-                                }
+                            answers_in: admitted.grant.as_ref().map(|_| ndn_face_quic::AnswersIn {
+                                names: self.grant_pushes(&who, own.clone()),
+                                asked: false,
                             }),
                             interests_in: admitted
                                 .grant
                                 .as_ref()
-                                .map(|grant| self.grant_asks(grant.key, own)),
+                                .map(|_| self.grant_asks(&who, own)),
                             counts: None,
-                            narrowing: admitted.grant.as_ref().map(|grant| {
-                                let table = self.grants.clone();
-                                let key = grant.key;
+                            narrowing: admitted.grant.as_ref().map(|_| {
+                                let rights = self.rights(who.clone());
                                 Narrowing {
-                                    when: Box::new(move || {
-                                        !table.has_live(&key, SystemTime::now())
-                                    }),
+                                    when: Box::new(move || rights.none()),
                                     receives: Carries::Interests,
                                     sends: Carries::Answers,
                                 }
@@ -1895,7 +1900,7 @@ impl Judge<'_> {
                     scope: Some(LinkScope {
                         receives: Carries::Interests,
                         sends: Carries::Answers,
-                        names: self.departure_names(key),
+                        names: self.departure_names(departing(key, marks)),
                         rate: ENROLLMENT_INTERESTS,
                         bandwidth: None,
                         rated: Vec::new(),
@@ -5966,7 +5971,7 @@ mod tests {
         };
         assert_eq!(told.len(), 1);
         // Registered: that is the first attempt.
-        world.departures.count_attempt(&key, told);
+        world.departures.count_attempt(&Who::new(key, []), told);
         assert!(admitted.quota.is_none() && admitted.grant.is_none());
         assert!(admitted.identities.is_empty(), "no identity is recorded");
         let scope = judge.admission_for(&admitted).scope.expect("a scope");
@@ -6021,7 +6026,7 @@ mod tests {
             let Some(Enrollment::Departure(marks)) = &again.enrollment else {
                 panic!("not a departure link");
             };
-            world.departures.count_attempt(&key, marks);
+            world.departures.count_attempt(&Who::new(key, []), marks);
         }
         let refusal = judge
             .decide(&bob, &hello(chain.clone()), &CH, None)

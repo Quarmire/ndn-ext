@@ -19,8 +19,8 @@ use ndn_face_quic::{KeyFingerprint, LinkEndpoint, LinkKey, LinkKeySource, LinkTr
 use ndn_join::{Adoption, Anchor, Code, Config, Host, Joins, Offer, Parts, Role};
 use ndn_link::{
     ConfiguredEndpoints, EngineFaces, FaceSink, HostCandidates, LinkHints, LinkMemory,
-    LinkReliability, LinkSetup, LinkTrust, Links, MemoryFuture, MemoryOptions, PeerRecord,
-    RelayService, Route, ServePolicy,
+    LinkReliability, LinkSetup, LinkTrust, Links, MemoryFuture, MemoryOptions, NotDialled,
+    PeerRecord, RelayService, Route, ServePolicy,
 };
 use ndn_notice::{Contexts, Notices};
 use ndn_object::{
@@ -79,7 +79,12 @@ pub struct Setup {
     pub joins_after: Duration,
     /// Its codes and joins run beside its links, which else hear of them by commands alone.
     pub beside: bool,
+    /// Its links remember no more than this many devices; 0: as many as any do.
+    pub remembers: usize,
 }
+
+/// The devices of a person who has many.
+pub const DAVES: [&str; 9] = ["d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9"];
 
 impl World {
     pub async fn new() -> World {
@@ -94,10 +99,14 @@ impl World {
                     ("guest", "tv"),
                 ][..],
             ),
-            ("/bob", &[("member", "phone")]),
+            (
+                "/bob",
+                &[("member", "phone"), ("member", "laptop"), ("guest", "tv")],
+            ),
             ("/carol", &[("member", "d")]),
             ("/mallory", &[("member", "d")]),
             ("/erin", &[("member", "d")]),
+            ("/dave", &DAVES.map(|d| ("member", d))),
         ] {
             let p = Person::new(name, devices).await;
             all.insert(p.ns.clone(), p);
@@ -563,6 +572,10 @@ impl Dev {
         let options = MemoryOptions {
             include_local: true,
             save_interval: Duration::ZERO,
+            peers_max: match setup.remembers {
+                0 => MemoryOptions::default().peers_max,
+                n => n,
+            },
             ..MemoryOptions::default()
         };
         hints.expect_joins();
@@ -727,6 +740,23 @@ impl Dev {
         for keyring in [&self.kept.keyring, &self.kept.forwarder] {
             self.world.p(person).put_in(keyring).await;
         }
+    }
+
+    /// It has `p`, which another device of its person joined, by the index.
+    pub async fn has_by_index(&self, p: &PolicyId) {
+        for keyring in [&self.kept.keyring, &self.kept.forwarder] {
+            self.world.0[&p.owner].put_in(keyring).await;
+        }
+        ndn_namespace::sync_group::carry(&self.engine, &p.owner);
+        self.notices.join(p).await.unwrap();
+        self.joins.index_says([p.clone()].into());
+    }
+
+    /// Dial `other` where it says it is.
+    pub async fn dial_known(&self, other: &Dev) -> Result<(), NotDialled> {
+        let within = Duration::from_secs(5);
+        let (name, at) = (other.name(), vec![other.addr]);
+        self.links.dial_known(&name, other.key, at, within).await
     }
 
     /// Whether the device would link with the one of `key` again by itself.

@@ -51,6 +51,7 @@ use crate::introduce::Introductions;
 use crate::links::Links;
 use crate::peer::{LinkMode, PeerId, PeerSpec};
 use crate::policy::{Backoff, MESSAGE_DEADLINE};
+use crate::rights::Who;
 use crate::status::PathKind;
 use crate::watch::{LinkEvent, Next};
 
@@ -292,6 +293,12 @@ impl Book {
             .is_ok_and(|age| age >= self.options.expires)
     }
 
+    fn set_origin(&mut self, key: &KeyFingerprint, origin: Direction) {
+        if let Some(slot) = self.slots.get_mut(key) {
+            slot.record.origin = origin;
+        }
+    }
+
     pub(crate) fn get(&self, key: &KeyFingerprint) -> Option<&PeerRecord> {
         self.slots.get(key).map(|s| &s.record)
     }
@@ -492,8 +499,9 @@ pub(crate) trait Standing {
     /// This device holds a certificate in the namespace governing `device`:
     /// its serving policy `own` serves the device's links.
     fn is_in_namespace_of(&self, device: &Name) -> bool;
-    /// A live grant covers `key` (a person this device introduced).
-    fn granted(&self, key: &KeyFingerprint) -> bool;
+    /// A live grant covers `key` (a person this device introduced), or the
+    /// person of `device` shares a collection with this device's.
+    fn granted(&self, key: &KeyFingerprint, device: &Name) -> bool;
 }
 
 /// Why the remembered peer `device` (key `key`, first linked as `origin`) is
@@ -517,7 +525,11 @@ pub(crate) fn not_redialled(
     }
     match origin {
         Direction::Dialed => None,
-        Direction::Accepted if standing.is_in_namespace_of(device) || standing.granted(key) => None,
+        Direction::Accepted
+            if standing.is_in_namespace_of(device) || standing.granted(key, device) =>
+        {
+            None
+        }
         Direction::Accepted => Some(format!(
             "{device} linked in to this device, and this device holds no certificate in its \
              namespace and no live grant covers its key {key}; it is dialled again once an \
@@ -534,7 +546,7 @@ impl Links {
     pub(crate) fn no_entry(&self, key: &KeyFingerprint, device: &Name) -> Option<String> {
         let none = self.introductions.narrows_dialled()
             && !self.is_in_namespace_of(device)
-            && !self.granted(key);
+            && !self.granted(key, device);
         none.then(|| {
             format!(
                 "{device} is of another person, and this device is in no collection by it, so it \
@@ -547,6 +559,20 @@ impl Links {
     fn not_dialled(&self, record: &PeerRecord) -> Option<String> {
         not_redialled(self, &record.key, &record.device, record.origin)
             .or_else(|| self.no_entry(&record.key, &record.device))
+    }
+
+    /// The device remembered by `key`.
+    #[cfg(feature = "collections")]
+    pub(crate) fn remembered_device(&self, key: &KeyFingerprint) -> Option<Name> {
+        Some(self.memory.get()?.record(key)?.device)
+    }
+
+    /// Every peer's redial looks again.
+    #[cfg(feature = "collections")]
+    pub(crate) fn look_at_all_again(&self) {
+        if let Some(memory) = self.memory.get() {
+            memory.wake_all();
+        }
     }
 
     /// The peer of `key` has a new entry: its redial looks again.
@@ -900,6 +926,12 @@ impl Memory {
         self.inner.lock().book.get(key).cloned()
     }
 
+    /// Whether one more peer would push another out.
+    fn is_full(&self) -> bool {
+        let inner = self.inner.lock();
+        inner.book.slots.len() >= self.options.peers()
+    }
+
     /// The peer `key` was reached at `addr`, a link `direction` made:
     /// remember it, to be saved when that changed what is kept, and dial it
     /// when it is new.
@@ -911,9 +943,25 @@ impl Memory {
         direction: Direction,
         now: SystemTime,
     ) {
+        self.learn_as(key, device, addr, direction, None, now);
+    }
+
+    /// [`Self::learn`], of a peer that counts as first linked as `origin` says.
+    fn learn_as(
+        self: &Arc<Self>,
+        key: KeyFingerprint,
+        device: Name,
+        addr: SocketAddr,
+        direction: Direction,
+        origin: Option<Direction>,
+        now: SystemTime,
+    ) {
         let (learned, address_list) = {
             let mut inner = self.inner.lock();
             let learned = inner.book.learn(key, device, addr, direction, now);
+            if let Some(origin) = origin {
+                inner.book.set_origin(&key, origin);
+            }
             if learned.save {
                 inner.dirty.insert(key);
             }
@@ -1191,8 +1239,9 @@ impl Standing for Links {
         judge.own_role_in(&judge.namespace_of(device)).is_some()
     }
 
-    fn granted(&self, key: &KeyFingerprint) -> bool {
-        self.grants.has_live(key, std::time::SystemTime::now())
+    fn granted(&self, key: &KeyFingerprint, device: &Name) -> bool {
+        let person = self.judge().person_of(device);
+        !self.rights(Who::new(*key, person)).none()
     }
 }
 
@@ -1339,16 +1388,21 @@ impl Links {
         }
     }
 
+    /// The peer entries the redial of `key` made.
+    fn redial_entries(&self, key: &KeyFingerprint) -> Vec<PeerId> {
+        let hinted = self.hinted.lock().clone();
+        self.peers
+            .iter()
+            .into_iter()
+            .filter(|(id, p)| p.remembered && p.key == Some(*key) && !hinted.contains(id))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
     /// The addresses peer `key` is dialled at, for the peer entry its
     /// redial keeps: where its dial loop, and what is told of it, look.
     fn remembered_addresses(&self, key: &KeyFingerprint, addresses: Vec<SocketAddr>) {
-        let ids: Vec<PeerId> = self
-            .peers
-            .iter()
-            .into_iter()
-            .filter(|(_, p)| p.remembered && p.key == Some(*key))
-            .map(|(id, _)| id)
-            .collect();
+        let ids = self.redial_entries(key);
         let mut introduced = self.introduced.lock();
         for id in ids {
             introduced.insert(id, addresses.clone());
@@ -1359,13 +1413,8 @@ impl Links {
     /// none): its key pins the dial and admits nothing
     /// (`PeerSpec::remembered`).
     fn remembered_peer(&self, record: &PeerRecord) -> PeerId {
-        let existing = self
-            .peers
-            .iter()
-            .into_iter()
-            .find(|(_, p)| p.remembered && p.key == Some(record.key));
-        let id = match existing {
-            Some((id, _)) => id,
+        let id = match self.redial_entries(&record.key).first() {
+            Some(id) => *id,
             None => self.peers.add(PeerSpec {
                 label: record.device.to_string(),
                 key: Some(record.key),
@@ -1384,14 +1433,7 @@ impl Links {
 
     /// The redial of the peer with `key` is over: its peer entry goes.
     fn end_remembered_peer(&self, key: &KeyFingerprint) {
-        let ids: Vec<PeerId> = self
-            .peers
-            .iter()
-            .into_iter()
-            .filter(|(_, p)| p.remembered && p.key == Some(*key))
-            .map(|(id, _)| id)
-            .collect();
-        for id in ids {
+        for id in self.redial_entries(key) {
             self.forget_dialled(id);
         }
     }
@@ -1436,13 +1478,26 @@ impl Memory {
                     return;
                 }
                 let known = self.record(key);
-                let origin = known.map_or(*direction, |r| r.origin);
+                // Whoever says where they are counts as if they had dialled in, and takes
+                // nobody's place.
+                let hinted = peer.is_some_and(|id| links.hinted.lock().contains(&id));
+                if hinted && known.is_none() && self.is_full() {
+                    return;
+                }
+                let first = match hinted {
+                    true => Direction::Accepted,
+                    false => *direction,
+                };
+                let origin = known.map_or(first, |r| r.origin);
                 let device = device.clone();
                 if let Some(why) = not_redialled(links.as_ref(), key, &device, origin) {
                     tracing::debug!(target: "face.quic", %key, "not remembered: {why}");
                     return;
                 }
-                self.learn(*key, device, *remote, *direction, now);
+                match hinted {
+                    true => self.learn_as(*key, device, *remote, *direction, Some(origin), now),
+                    false => self.learn(*key, device, *remote, *direction, now),
+                }
             }
             LinkEvent::Down { key, why } => {
                 tracing::debug!(target: "face.quic", %key, "a link ended: {}", why.text);
@@ -2034,7 +2089,7 @@ mod tests {
         fn is_in_namespace_of(&self, _: &Name) -> bool {
             self.own
         }
-        fn granted(&self, _: &KeyFingerprint) -> bool {
+        fn granted(&self, _: &KeyFingerprint, _: &Name) -> bool {
             self.grant
         }
     }

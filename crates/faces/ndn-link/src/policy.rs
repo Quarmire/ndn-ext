@@ -82,6 +82,15 @@ pub const ENROLLMENT_INTERESTS: RateLimit = RateLimit {
     burst: 32,
     per_sec: 4,
 };
+/// Links of the devices of one other person at once (ndn-link.md §8.7 rule
+/// 23): a newcomer takes the place of the one idle for longest.
+pub const PERSON_LINKS_MAX: usize = 8;
+
+/// How long a link stays, carrying nothing, once its person shares nothing with
+/// this device's any more and nobody says why: whoever tells it may have started
+/// anew, with some of it still to come.
+pub const SHARE_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// What either device takes on a link for the news of a namespace
 /// (ndn-link.md §8.11): Interests. After a
 /// recovery the versions are numbered on by some sixty, and a device that

@@ -21,7 +21,7 @@ use ndn_packet::Name;
 use ndn_security::sync_group;
 
 use crate::admission::Identity;
-use crate::policy::{JOINED_FOLDERS_MAX, JOINED_ROUTES_MAX};
+use crate::policy::{JOINED_FOLDERS_MAX, JOINED_ROUTE_COST, JOINED_ROUTES_MAX};
 
 /// A folder this device joined, and the namespaces its link to the inviter
 /// routes for it.
@@ -60,19 +60,20 @@ pub struct JoinedRoutes {
 /// ndn-rs join.md §6).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CollectionPaths {
-    /// Over the link to the device that let this one in, for each collection.
+    /// Over the link to each device of its owner, for each collection joined,
+    /// and over those to the person's other devices, a little dearer: what one
+    /// of them joined the others have by it.
     pub joined: Vec<InviterPaths>,
     /// Over the link to each other device of the person: who that person is,
-    /// and the other writers of all their collections.
+    /// and the other writers of all their own collections.
     pub own: Option<(Name, Vec<Name>)>,
 }
 
-/// The paths of one collection this device joined. As for [`JoinedRoutes`],
-/// the link must have proved the inviter's key and been admitted by an
-/// identity that validates in the owner's namespace.
+/// The paths of one collection this person joined. The link must have been
+/// admitted by an identity of an admin or member in the owner's namespace:
+/// whichever device of theirs it is, for each may let people in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InviterPaths {
-    pub inviter: KeyFingerprint,
     pub owner: Name,
     /// The owner, and names under them that need a path of their own.
     pub owned: Vec<Name>,
@@ -83,14 +84,30 @@ pub struct InviterPaths {
 /// What a set of collections routes beside the persons of each.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Paths {
-    owned: Vec<(KeyFingerprint, Name, Vec<Name>)>,
+    /// By owner.
+    owned: Vec<(Name, Vec<Name>)>,
     own: Option<(Name, Vec<Name>)>,
+}
+
+/// Over whose links the routes of a folder go, and who shares the bounds.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Over {
+    /// The device with the inviter's key.
+    Key([u8; 32]),
+    /// Every device of the folder's owner.
+    Owner(Name),
+}
+
+#[derive(Clone, Debug)]
+struct Folder {
+    over: Over,
+    of: JoinedRoutes,
 }
 
 /// The set as [`Links::set_joined_routes`](crate::Links::set_joined_routes)
 /// holds it: within its bounds, replaced whole.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct JoinedSet(Vec<JoinedRoutes>, Paths);
+pub(crate) struct JoinedSet(Vec<Folder>, Paths);
 
 /// Whether `ns` is the root or overlaps `/localhost` or `/localhop` (equal, under
 /// or above): a route for it over a peer's link would divert this host's own
@@ -120,23 +137,31 @@ impl JoinedSet {
     /// never routed whatever it came from: they are scopes of this host and of
     /// its direct neighbours, which no peer's link may carry Interests for.
     pub(crate) fn bounded(routes: Vec<JoinedRoutes>) -> Self {
+        let by_key = routes.into_iter().map(|of| Folder {
+            over: Over::Key(of.inviter.0),
+            of,
+        });
+        Self::within_bounds(by_key.collect())
+    }
+
+    fn within_bounds(routes: Vec<Folder>) -> Self {
         let given = routes.len();
-        let inviters: BTreeSet<KeyFingerprint> = routes.iter().map(|f| f.inviter).collect();
+        let inviters: BTreeSet<Over> = routes.iter().map(|f| f.over.clone()).collect();
         let folder_share = (JOINED_FOLDERS_MAX / inviters.len().max(1)).max(1);
         let route_share = (JOINED_ROUTES_MAX / inviters.len().max(1)).max(1);
         let mut kept = Vec::new();
         let mut prefixes: BTreeSet<Name> = BTreeSet::new();
-        let mut per_inviter: BTreeMap<KeyFingerprint, (usize, BTreeSet<Name>)> = BTreeMap::new();
+        let mut per_inviter: BTreeMap<Over, (usize, BTreeSet<Name>)> = BTreeMap::new();
         let (mut folders_dropped, mut dropped, mut local) = (0usize, 0usize, 0usize);
         for mut folder in routes {
-            let (folders, own) = per_inviter.entry(folder.inviter).or_default();
+            let (folders, own) = per_inviter.entry(folder.over.clone()).or_default();
             if kept.len() >= JOINED_FOLDERS_MAX || *folders >= folder_share {
                 folders_dropped += 1;
                 continue;
             }
             *folders += 1;
             let mut taken = Vec::new();
-            for ns in folder.namespaces {
+            for ns in std::mem::take(&mut folder.of.namespaces) {
                 if taken.contains(&ns) {
                     continue;
                 }
@@ -155,7 +180,7 @@ impl JoinedSet {
                     dropped += 1;
                 }
             }
-            folder.namespaces = taken;
+            folder.of.namespaces = taken;
             kept.push(folder);
         }
         if folders_dropped > 0 {
@@ -196,12 +221,16 @@ impl JoinedSet {
         let mut persons = Vec::new();
         for p in paths.joined {
             let of = p.owned.into_iter().filter(|x| !overlaps_local_scope(x));
-            owned.push((p.inviter, p.owner.clone(), of.collect()));
-            persons.push(JoinedRoutes {
-                inviter: p.inviter,
-                owner: p.owner,
-                namespaces: p.persons,
-                push: false,
+            owned.push((p.owner.clone(), of.collect()));
+            persons.push(Folder {
+                over: Over::Owner(p.owner.clone()),
+                of: JoinedRoutes {
+                    // Nobody's.
+                    inviter: KeyFingerprint([0; 32]),
+                    owner: p.owner,
+                    namespaces: p.persons,
+                    push: false,
+                },
             });
         }
         let own = paths.own.map(|(me, mut of)| {
@@ -218,7 +247,15 @@ impl JoinedSet {
             }
             (me, of)
         });
-        Self(Self::bounded(persons).0, Paths { owned, own })
+        Self(Self::within_bounds(persons).0, Paths { owned, own })
+    }
+
+    /// What a route over the link of a device with `identities` costs: through
+    /// another device of this person more than straight to the others.
+    pub(crate) fn cost(&self, identities: &[Identity]) -> u32 {
+        let me = self.1.own.as_ref().map(|(me, _)| me);
+        let own = identities.iter().any(|id| Some(&id.namespace) == me);
+        JOINED_ROUTE_COST + u32::from(own)
     }
 
     /// The prefixes to route over the link to `fingerprint`, whose identities
@@ -244,10 +281,6 @@ impl JoinedSet {
                 .any(|id| id.served.is_none() && id.namespace == *owner)
         };
         let Paths { owned, own } = &self.1;
-        let owned = owned
-            .iter()
-            .filter(|(key, owner, _)| key == fingerprint && of(owner))
-            .flat_map(|(_, _, names)| names);
         // Never to a guest's or node's: it could answer for those persons, and
         // hide from this device that one of them has a new key.
         let mine = |me: &Name| {
@@ -256,11 +289,17 @@ impl JoinedSet {
                 id.served.is_none() && id.namespace == *me && writes
             })
         };
-        let own = (own.iter().filter(|(me, _)| mine(me))).flat_map(|(_, of)| of);
+        let my_own = own.as_ref().is_some_and(|(me, _)| mine(me));
+        let through = |owner: &Name| my_own || mine(owner);
+        let own = (own.iter().filter(|_| my_own)).flat_map(|(_, of)| of);
+        let owned = (owned.iter().filter(|(owner, _)| through(owner))).flat_map(|(_, of)| of);
         self.0
             .iter()
-            .filter(|f| f.inviter == *fingerprint)
-            .filter(|f| of(&f.owner))
+            .filter(|f| match &f.over {
+                Over::Key(key) => *key == fingerprint.0 && of(&f.of.owner),
+                Over::Owner(owner) => through(owner),
+            })
+            .map(|f| &f.of)
             .flat_map(|f| {
                 f.namespaces.iter().flat_map(move |ns| {
                     let group = f.push.then(|| sync_group(ns));
@@ -297,6 +336,7 @@ mod tests {
     fn kept_by(set: &JoinedSet, inviter: u8) -> Vec<&JoinedRoutes> {
         set.0
             .iter()
+            .map(|f| &f.of)
             .filter(|f| f.inviter == KeyFingerprint([inviter; 32]))
             .collect()
     }
@@ -349,7 +389,7 @@ mod tests {
             writers("b", 16),
             "the other inviter's folder lost writers to a first inviter's four folders"
         );
-        let all: BTreeSet<&Name> = set.0.iter().flat_map(|f| &f.namespaces).collect();
+        let all: BTreeSet<&Name> = set.0.iter().flat_map(|f| &f.of.namespaces).collect();
         assert!(
             all.len() <= JOINED_ROUTES_MAX,
             "{} namespaces kept, over the bound",
@@ -379,7 +419,7 @@ mod tests {
     #[test]
     fn a_sole_inviter_has_the_whole_budget() {
         let set = JoinedSet::bounded(vec![folder(1, writers("w", JOINED_ROUTES_MAX + 6))]);
-        assert_eq!(set.0[0].namespaces, writers("w", JOINED_ROUTES_MAX));
+        assert_eq!(set.0[0].of.namespaces, writers("w", JOINED_ROUTES_MAX));
     }
 
     /// Defence in depth (round-9 M1): whatever the device listed, a prefix
@@ -397,6 +437,6 @@ mod tests {
                 n("/carol"),
             ],
         )]);
-        assert_eq!(set.0[0].namespaces, vec![n("/carol")]);
+        assert_eq!(set.0[0].of.namespaces, vec![n("/carol")]);
     }
 }

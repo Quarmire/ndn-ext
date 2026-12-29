@@ -36,6 +36,7 @@ use crate::peer::{LinkMode, LinkReliability, PeerId, PeerSpec, Peers};
 use crate::policy::{Backoff, ENROLLMENT_IDLE, MESSAGE_DEADLINE, NEWS_LIFE};
 use crate::presence::{DirectOptions, MemberEntry};
 use crate::relays::RelayOptions;
+use crate::rights::Who;
 use crate::routes::{RelayRoutes, collection_grant_routes, grant_group_routes, routes_for};
 use crate::serving::QuotaState;
 use crate::signal::Signal;
@@ -171,6 +172,9 @@ pub struct Links {
     /// answers the redial must show a certificate of it
     /// ([`Judge::relinked`](crate::admission::Judge)).
     pub(crate) relinked: Mutex<HashSet<PeerId>>,
+    /// The entries of the dials to a place a device says it is at
+    /// ([`Links::dial_known`]): no record of the memory's.
+    pub(crate) hinted: Mutex<HashSet<PeerId>>,
     /// Each peer's link state ([`Links::watch`]) and the observers of the
     /// links' events.
     pub(crate) states: LinkStates,
@@ -244,6 +248,7 @@ impl Links {
             introduced: Mutex::new(HashMap::new()),
             first_contacts: Mutex::new(HashMap::new()),
             relinked: Mutex::new(HashSet::new()),
+            hinted: Mutex::default(),
             states: LinkStates::default(),
             memory: OnceLock::new(),
             online: crate::online::Online::default(),
@@ -487,28 +492,23 @@ impl Links {
         });
     }
 
-    /// The namespaces owning the spaces the live entries of `key` grant, for
+    /// The namespaces owning the spaces of `entries`, for
     /// those the data layer gives a sync group ([`Introductions::sync_group`]).
-    fn granted_owners(&self, key: &KeyFingerprint) -> Vec<Name> {
+    fn granted_owners(&self, entries: &[crate::Grant]) -> Vec<Name> {
         let surface = &self.introductions;
-        self.grants
-            .live_entries(key, SystemTime::now())
+        entries
             .iter()
             .filter(|entry| surface.sync_group(&entry.folder).is_some())
             .filter_map(|entry| crate::grants::folder_namespace(&entry.folder))
             .collect()
     }
 
-    /// What the live entries of `key` route over its link beside what `have`
+    /// What the entries of `who` route over its link beside what `have`
     /// does: the sync group of each owner, and what a collection asks its
     /// people for ([`collection_grant_routes`]).
-    fn grant_routes(
-        &self,
-        key: &KeyFingerprint,
-        have: &[crate::host::Route],
-    ) -> Vec<crate::host::Route> {
-        let mut routes = grant_group_routes(&self.granted_owners(key), have);
-        let entries = self.grants.live_entries(key, SystemTime::now());
+    fn grant_routes(&self, who: Who, have: &[crate::host::Route]) -> Vec<crate::host::Route> {
+        let entries = self.rights(who).now();
+        let mut routes = grant_group_routes(&self.granted_owners(&entries), have);
         let more = collection_grant_routes(&entries, &[have, &routes].concat());
         routes.extend(more);
         routes
@@ -519,7 +519,7 @@ impl Links {
     /// people who invited each other share one link, made for the first
     /// entry). The forwarder is told while the link table is locked.
     pub(crate) fn route_grant_groups(&self, key: &KeyFingerprint) {
-        let routes = self.grant_routes(key, &[]);
+        let routes = self.grant_routes(self.table.who(key), &[]);
         if routes.is_empty() {
             return;
         }
@@ -1110,6 +1110,10 @@ impl Links {
         {
             admitted = owned;
         }
+        #[cfg(feature = "collections")]
+        if admitted.grant.is_some() && direct.is_none() {
+            self.make_room(&Who::of(peer_fp, &admitted.identities));
+        }
         if let Some(session) = direct {
             if admitted.enrollment.is_some() {
                 let detail = LinkDetail::new(
@@ -1178,7 +1182,8 @@ impl Links {
         {
             let own = admitted.identities.iter().map(|id| id.device.clone());
             let served = Arc::clone(&self.introductions);
-            let scope = judge.dialled_scope(admitted.fingerprint, own.collect(), served);
+            let who = Who::of(admitted.fingerprint, &admitted.identities);
+            let scope = judge.dialled_scope(&who, own.collect(), served);
             admission.scope = Some(scope);
         }
         if let Some(scope) = &mut admission.scope {
@@ -1292,7 +1297,8 @@ impl Links {
         // layer gives the space a group (the filter carries only that
         // group's names): whichever side dialled it, whatever admitted it.
         if admitted.enrollment.is_none() {
-            let more = self.grant_routes(&admitted.fingerprint, &routes);
+            let who = Who::of(admitted.fingerprint, &admitted.identities);
+            let more = self.grant_routes(who, &routes);
             routes.extend(more);
         }
         // A person is told of a departure by a full link only: what a peer says
@@ -1308,7 +1314,9 @@ impl Links {
             terms,
             by_key,
             by_code: dialed.is_some_and(|id| {
-                self.introduced.lock().contains_key(&id) && !self.relinked.lock().contains(&id)
+                self.introduced.lock().contains_key(&id)
+                    && !self.relinked.lock().contains(&id)
+                    && !self.peers.get(id).is_some_and(|p| p.remembered)
             }),
             devices: admitted.proved.clone(),
             grant: admitted.grant.clone(),
@@ -1618,7 +1626,9 @@ impl Links {
             return Some((CloseReason::Enrolled, detail));
         }
         let by = admitted.grant.as_ref()?;
-        let ended = self.grants.ended_since(by, &admitted.identities)?;
+        let who = Who::of(admitted.fingerprint, &admitted.identities);
+        let now = self.rights(who).now();
+        let ended = self.grants.ended_since(by, &admitted.identities, &now)?;
         Some((CloseReason::NotServed, ended))
     }
 

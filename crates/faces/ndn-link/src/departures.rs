@@ -42,6 +42,7 @@ use crate::admission::{Admitted, Enrollment, Judge, is_key_or_certificate_name};
 use crate::grants::{folder_namespace, is_collection};
 use crate::introduce::Introductions;
 use crate::links::Links;
+use crate::rights::Who;
 
 /// A person let go of a folder: the key of the person's device (the grant's),
 /// the namespaces the grant admitted it in, the folder, the log entry name of
@@ -162,10 +163,21 @@ const TAKE_TRIES: u32 = 6;
 
 struct Mark {
     departure: Departure,
-    /// Departure links this mark admitted.
-    admissions: u32,
-    /// Times the record's entry crossed the link (Interest in, answer out).
-    sightings: u32,
+    /// By key: departure links this mark admitted.
+    admissions: HashMap<KeyFingerprint, u32>,
+    /// By key: times the record's entry crossed the link (Interest in, answer
+    /// out).
+    sightings: HashMap<KeyFingerprint, u32>,
+}
+
+impl Mark {
+    /// Whether it tells `who`: the key it is of, and of a collection every
+    /// device of the person's.
+    fn is_for(&self, who: &Who) -> bool {
+        let d = &self.departure;
+        d.key == who.key
+            || (is_collection(&d.folder) && d.namespaces.iter().any(|ns| who.persons.contains(ns)))
+    }
 }
 
 #[derive(Default)]
@@ -209,14 +221,10 @@ impl State {
         self.marks.retain(|m| m.departure.until > now);
     }
 
-    fn live<'a>(
-        &'a self,
-        key: &'a KeyFingerprint,
-        now: SystemTime,
-    ) -> impl Iterator<Item = &'a Mark> {
+    fn live<'a>(&'a self, who: &'a Who, now: SystemTime) -> impl Iterator<Item = &'a Mark> {
         self.marks
             .iter()
-            .filter(move |m| m.departure.key == *key && m.departure.until > now)
+            .filter(move |m| m.departure.until > now && m.is_for(who))
     }
 }
 
@@ -240,28 +248,28 @@ impl Departures {
                 if old.departure.record == d.record && old.departure.until == d.until {
                     old.admissions
                 } else {
-                    0
+                    HashMap::new()
                 }
             }
-            None => 0,
+            None => HashMap::new(),
         };
         state.marks.push(Mark {
             departure: d,
             admissions,
-            sightings: 0,
+            sightings: HashMap::new(),
         });
         let max = state.options.marks_max.max(1);
         let over = state.marks.len().saturating_sub(max);
         state.marks.drain(..over);
     }
 
-    /// Forgets the mark of `key` for `folder` (the person was invited again).
-    pub(crate) fn remove(&self, key: &KeyFingerprint, folder: &Name) {
+    /// Forgets the mark of `who` for `folder` (the person was invited again).
+    pub(crate) fn remove(&self, who: &Who, folder: &Name) {
         self.inner
             .state
             .lock()
             .marks
-            .retain(|m| !(m.departure.key == *key && m.departure.folder == *folder));
+            .retain(|m| !(m.departure.folder == *folder && m.is_for(who)));
     }
 
     pub(crate) fn set_options(&self, options: DepartureOptions) {
@@ -286,30 +294,30 @@ impl Departures {
             .collect()
     }
 
-    /// The marks of `key` in force at `now`.
-    pub(crate) fn marks_of(&self, key: &KeyFingerprint, now: SystemTime) -> Vec<Departure> {
+    /// The marks of `who` in force at `now`.
+    pub(crate) fn marks_of(&self, who: &Who, now: SystemTime) -> Vec<Departure> {
         let state = self.inner.state.lock();
-        state.live(key, now).map(|m| m.departure.clone()).collect()
+        state.live(who, now).map(|m| m.departure.clone()).collect()
     }
 
-    /// Whether `key` has a mark of `folder` in force.
-    pub(crate) fn has_mark(&self, key: &KeyFingerprint, folder: &Name, now: SystemTime) -> bool {
+    /// Whether `who` has a mark of `folder` in force.
+    pub(crate) fn has_mark(&self, who: &Who, folder: &Name, now: SystemTime) -> bool {
         let state = self.inner.state.lock();
-        state.live(key, now).any(|m| m.departure.folder == *folder)
+        state.live(who, now).any(|m| m.departure.folder == *folder)
     }
 
-    /// Admission of a departure link for `key`, whose handshake showed
+    /// Admission of a departure link for `who`, whose handshake showed
     /// identities in `namespaces` (validated in held namespaces): the marks of
-    /// the key in force whose namespaces include one of them and that still
-    /// have attempts left. `None` when there is none: a key with no mark (it
-    /// never held a grant), an expired or used-up mark, or identities of other
+    /// theirs in force whose namespaces include one of them and that still
+    /// have attempts left for this key. `None` when there is none: nobody a
+    /// mark is for, an expired or used-up mark, or identities of other
     /// namespaces. **Counts nothing**: a handshake can still be refused after
     /// this (a direct path, no enrollment slot, a link that already exists), so
     /// the attempt is counted by [`Departures::count_attempt`] once the link
     /// is registered.
     pub(crate) fn admit(
         &self,
-        key: &KeyFingerprint,
+        who: &Who,
         namespaces: &[Name],
         now: SystemTime,
     ) -> Option<Vec<Departure>> {
@@ -317,9 +325,9 @@ impl Departures {
         state.forget_expired(now);
         let attempts = state.options.attempts;
         let admitted: Vec<Departure> = state
-            .live(key, now)
+            .live(who, now)
             .filter(|m| {
-                m.admissions < attempts
+                m.admissions.get(&who.key).is_none_or(|n| *n < attempts)
                     && m.departure
                         .namespaces
                         .iter()
@@ -330,37 +338,38 @@ impl Departures {
         (!admitted.is_empty()).then_some(admitted)
     }
 
-    /// A departure link of `key` was registered for `marks`: each counts one
-    /// attempt. The count is in memory (a restart of the inviter begins it
+    /// A departure link of `who` was registered for `marks`: each counts one
+    /// attempt of that key. The count is in memory (a restart of the inviter begins it
     /// again, the mark's own expiry bounds it), and a mark replaced by a
     /// newer record is not the one counted.
-    pub(crate) fn count_attempt(&self, key: &KeyFingerprint, marks: &[Departure]) {
+    pub(crate) fn count_attempt(&self, who: &Who, marks: &[Departure]) {
         let mut state = self.inner.state.lock();
         for mark in state.marks.iter_mut().filter(|m| {
-            m.departure.key == *key
+            m.is_for(who)
                 && marks
                     .iter()
                     .any(|d| d.folder == m.departure.folder && d.record == m.departure.record)
         }) {
-            mark.admissions = mark.admissions.saturating_add(1);
+            let of = mark.admissions.entry(who.key).or_default();
+            *of = of.saturating_add(1);
         }
     }
 
-    /// A link of `key` narrows or is admitted now: what crossed it before is
+    /// A link of `who` narrows or is admitted now: what crossed it before is
     /// forgotten.
-    fn begin(&self, key: &KeyFingerprint, now: SystemTime) {
+    fn begin(&self, who: &Who, now: SystemTime) {
         let mut state = self.inner.state.lock();
         for mark in state
             .marks
             .iter_mut()
-            .filter(|m| m.departure.key == *key && m.departure.until > now)
+            .filter(|m| m.departure.until > now && m.is_for(who))
         {
-            mark.sightings = 0;
+            mark.sightings.remove(&who.key);
         }
     }
 
-    /// Whether a packet named `name` may cross a link of `key` that carries a
-    /// departure only: for each mark of the key in force, the record's entry,
+    /// Whether a packet named `name` may cross a link of `who` that carries a
+    /// departure only: for each mark of theirs in force, the record's entry,
     /// its pieces and its cut manifests (`departure_carries` of the data
     /// layer, `surface`), and the key and certificate names of the folder's
     /// namespace and of the record's signer (so the record can be
@@ -368,7 +377,7 @@ impl Departures {
     /// crosses, which is how the link knows it was carried.
     pub(crate) fn carried_by(
         &self,
-        key: &KeyFingerprint,
+        who: &Who,
         name: &Name,
         surface: Option<&Arc<dyn Introductions>>,
         now: SystemTime,
@@ -380,13 +389,14 @@ impl Departures {
             for mark in state
                 .marks
                 .iter_mut()
-                .filter(|m| m.departure.key == *key && m.departure.until > now)
+                .filter(|m| m.departure.until > now && m.is_for(who))
             {
                 let d = &mark.departure;
                 if carries(d, name, surface) {
                     carried = true;
                     if undigested(name) == undigested(&d.record) {
-                        mark.sightings = mark.sightings.saturating_add(1);
+                        let of = mark.sightings.entry(who.key).or_default();
+                        *of = of.saturating_add(1);
                         sighted = true;
                     }
                 }
@@ -402,22 +412,24 @@ impl Departures {
     /// [`carried_by`](Self::carried_by), counting nothing.
     pub(crate) fn tells(
         &self,
-        key: &KeyFingerprint,
+        who: &Who,
         name: &Name,
         surface: Option<&Arc<dyn Introductions>>,
         now: SystemTime,
     ) -> bool {
         let state = self.inner.state.lock();
         state
-            .live(key, now)
+            .live(who, now)
             .any(|m| carries(&m.departure, name, surface))
     }
 
-    /// Whether the record of every mark of `key` in force has crossed the
+    /// Whether the record of every mark of `who` in force has crossed their
     /// link (an Interest for it and its answer), or there is none.
-    fn all_carried(&self, key: &KeyFingerprint, now: SystemTime) -> bool {
+    fn all_carried(&self, who: &Who, now: SystemTime) -> bool {
         let state = self.inner.state.lock();
-        state.live(key, now).all(|m| m.sightings >= 2)
+        state
+            .live(who, now)
+            .all(|m| m.sightings.get(&who.key).is_some_and(|n| *n >= 2))
     }
 
     fn subscribe(&self) -> watch::Receiver<u64> {
@@ -452,6 +464,11 @@ impl Departures {
         let of_collections = (state.collections.as_ref()).filter(|_| is_collection(folder));
         of_collections.or(state.sink.as_ref()).cloned()
     }
+}
+
+/// The holder of `key`, admitted on a departure link to be told of `marks`.
+pub(crate) fn departing(key: KeyFingerprint, marks: &[Departure]) -> Who {
+    Who::new(key, marks.iter().flat_map(|m| m.namespaces.iter().cloned()))
 }
 
 /// Whether a packet named `name` may cross for `d`: its record, as the data
@@ -531,13 +548,13 @@ fn told_detail(told: &[Told]) -> LinkDetail {
 }
 
 impl Judge<'_> {
-    /// The names a departure link of `key` carries ([`Departures::carried_by`]),
+    /// The names a departure link of `who` carries ([`Departures::carried_by`]),
     /// judged at every packet in both directions.
-    pub(crate) fn departure_names(&self, key: KeyFingerprint) -> NameFilter {
+    pub(crate) fn departure_names(&self, who: Who) -> NameFilter {
         let departures = self.departures.clone();
         let surface = self.introductions.clone();
         Box::new(move |name: &Name| {
-            departures.carried_by(&key, name, surface.as_ref(), SystemTime::now())
+            departures.carried_by(&who, name, surface.as_ref(), SystemTime::now())
         })
     }
 }
@@ -578,15 +595,16 @@ impl Links {
     /// admitted on a departure link) or there is no mark to tell.
     pub(crate) fn narrow_granted(&self, key: &KeyFingerprint) -> bool {
         let now = SystemTime::now();
-        let marks = self.departures.marks_of(key, now);
+        let who = self.table.who(key);
+        let marks = self.departures.marks_of(&who, now);
         if marks.is_empty() {
             return false;
         }
         let handles = self.table.granted_handles(key);
-        self.departures.begin(key, now);
+        self.departures.begin(&who, now);
         for handle in &handles {
             self.tell_departures(handle, &marks);
-            self.spawn_finish(*key, handle.clone());
+            self.spawn_finish(who.clone(), handle.clone());
         }
         true
     }
@@ -599,7 +617,7 @@ impl Links {
     pub(crate) fn tell_ended_entry(&self, key: &KeyFingerprint, folder: &Name) {
         let marks: Vec<Departure> = self
             .departures
-            .marks_of(key, SystemTime::now())
+            .marks_of(&self.table.who(key), SystemTime::now())
             .into_iter()
             .filter(|m| m.folder == *folder)
             .collect();
@@ -619,11 +637,11 @@ impl Links {
         let Some(Enrollment::Departure(marks)) = &admitted.enrollment else {
             return;
         };
-        self.departures.count_attempt(&admitted.fingerprint, marks);
-        self.departures
-            .begin(&admitted.fingerprint, SystemTime::now());
+        let who = departing(admitted.fingerprint, marks);
+        self.departures.count_attempt(&who, marks);
+        self.departures.begin(&who, SystemTime::now());
         self.tell_departures(handle, marks);
-        self.spawn_finish(admitted.fingerprint, handle.clone());
+        self.spawn_finish(who, handle.clone());
     }
 
     /// A link admitted by a grant was registered: tell the person of each mark
@@ -638,9 +656,11 @@ impl Links {
         if admitted.grant.is_none() {
             return;
         }
-        let marks = self
-            .departures
-            .marks_of(&admitted.fingerprint, SystemTime::now());
+        let who = Who::of(admitted.fingerprint, &admitted.identities);
+        let mut marks = self.departures.marks_of(&who, SystemTime::now());
+        // Let in again since, by another device of this person's.
+        let now = self.rights(who).now();
+        marks.retain(|m| !now.iter().any(|g| g.folder == m.folder));
         if !marks.is_empty() {
             self.tell_departures(handle, &marks);
         }
@@ -655,12 +675,13 @@ impl Links {
         }
     }
 
-    /// Sees a narrowed or departure link of `key` to its end: closed with the
+    /// Sees a narrowed or departure link of `who` to its end: closed with the
     /// `let-go` detail once every record has crossed it and `settle` has
     /// passed, or after `hold`, whichever first; left alone once an entry of
-    /// the key is live again (it widened back).
-    fn spawn_finish(&self, key: KeyFingerprint, handle: LinkHandle) {
-        let grants = self.grants.clone();
+    /// theirs is live again (it widened back).
+    fn spawn_finish(&self, who: Who, handle: LinkHandle) {
+        let key = who.key;
+        let rights = self.rights(who.clone());
         let departures = self.departures.clone();
         let cancel = self.cancel_token().clone();
         self.spawn(async move {
@@ -670,10 +691,10 @@ impl Links {
             let mut sighted = departures.subscribe();
             loop {
                 let now = SystemTime::now();
-                if grants.has_live(&key, now) {
+                if !rights.none() {
                     return;
                 }
-                let marks = departures.marks_of(&key, now);
+                let marks = departures.marks_of(&who, now);
                 if marks.is_empty() {
                     // The mark ran out under the link: nothing is carried any
                     // more, and the person was told what it needed to be.
@@ -684,7 +705,7 @@ impl Links {
                     );
                     return;
                 }
-                if complete_at.is_none() && departures.all_carried(&key, now) {
+                if complete_at.is_none() && departures.all_carried(&who, now) {
                     complete_at = Some(Instant::now() + options.settle);
                 }
                 let deadline =
@@ -944,6 +965,36 @@ mod tests {
         }
     }
 
+    /// Whoever holds the key, and proved no person.
+    fn who(b: u8) -> Who {
+        Who::new(key(b), [])
+    }
+
+    /// A departure of a collection tells every device of the person's, each as
+    /// often as one alone; one of an old space the device it was for.
+    #[test]
+    fn a_collections_mark_is_for_each_device_of_the_person() {
+        let table = Departures::default();
+        let now = SystemTime::now();
+        let hour = now + Duration::from_secs(3600);
+        let bobs = |b: u8| Who::new(key(b), [n("/bob")]);
+        table.put(mark(1, "/alice/32=data/a", 5, hour), now);
+        assert!(table.admit(&bobs(2), &[n("/bob")], now).is_none());
+        table.put(mark(1, "/alice/32=pol/a", 5, hour), now);
+        for b in [2, 3] {
+            for _ in 0..DepartureOptions::default().attempts {
+                let marks = table.admit(&bobs(b), &[n("/bob")], now).expect("told");
+                assert_eq!(marks.len(), 1);
+                table.count_attempt(&bobs(b), &marks);
+            }
+            assert!(table.admit(&bobs(b), &[n("/bob")], now).is_none(), "{b}");
+        }
+        let carols = Who::new(key(4), [n("/carol")]);
+        assert!(table.marks_of(&carols, now).is_empty());
+        table.remove(&bobs(9), &n("/alice/32=pol/a"));
+        assert!(table.marks_of(&bobs(2), now).is_empty(), "let in again");
+    }
+
     /// What the data layer carries of a record, for these tests: the entry
     /// itself.
     struct Entry;
@@ -970,34 +1021,34 @@ mod tests {
         let hour = now + Duration::from_secs(3600);
         table.put(mark(1, "/alice/32=data/a", 5, hour), now);
         let bob = [n("/bob")];
-        assert!(table.admit(&key(2), &bob, now).is_none(), "another key");
+        assert!(table.admit(&who(2), &bob, now).is_none(), "another key");
         assert!(
-            table.admit(&key(1), &[n("/carol")], now).is_none(),
+            table.admit(&who(1), &[n("/carol")], now).is_none(),
             "a namespace the mark does not list"
         );
         // Deciding to admit counts nothing: a handshake can still be refused
         // (a slot, a direct path), and only a registered link is an attempt.
         for _ in 0..10 {
-            assert_eq!(table.admit(&key(1), &bob, now).unwrap().len(), 1);
+            assert_eq!(table.admit(&who(1), &bob, now).unwrap().len(), 1);
         }
-        let marks = table.admit(&key(1), &bob, now).unwrap();
+        let marks = table.admit(&who(1), &bob, now).unwrap();
         for _ in 0..3 {
-            assert!(table.admit(&key(1), &bob, now).is_some());
-            table.count_attempt(&key(1), &marks);
+            assert!(table.admit(&who(1), &bob, now).is_some());
+            table.count_attempt(&who(1), &marks);
         }
         assert!(
-            table.admit(&key(1), &bob, now).is_none(),
+            table.admit(&who(1), &bob, now).is_none(),
             "a fourth admission is refused"
         );
         // The same mark installed again keeps its count; a new record is a
         // new mark with its own attempts.
         table.put(mark(1, "/alice/32=data/a", 5, hour), now);
-        assert!(table.admit(&key(1), &bob, now).is_none());
+        assert!(table.admit(&who(1), &bob, now).is_none());
         table.put(mark(1, "/alice/32=data/a", 6, hour), now);
-        assert!(table.admit(&key(1), &bob, now).is_some());
+        assert!(table.admit(&who(1), &bob, now).is_some());
         // An attempt counted for a record that was replaced counts for no mark.
-        table.count_attempt(&key(1), &marks);
-        assert!(table.admit(&key(1), &bob, now).is_some());
+        table.count_attempt(&who(1), &marks);
+        assert!(table.admit(&who(1), &bob, now).is_some());
     }
 
     fn told(folder: &str, seq: u64) -> Told {
@@ -1084,11 +1135,11 @@ mod tests {
         let now = SystemTime::now();
         let soon = now + Duration::from_secs(10);
         table.put(mark(1, "/alice/32=data/a", 5, soon), now);
-        assert!(table.admit(&key(1), &[n("/bob")], now).is_some());
+        assert!(table.admit(&who(1), &[n("/bob")], now).is_some());
         let later = now + Duration::from_secs(11);
-        assert!(table.admit(&key(1), &[n("/bob")], later).is_none());
+        assert!(table.admit(&who(1), &[n("/bob")], later).is_none());
         assert!(table.list(later).is_empty());
-        assert!(!table.has_mark(&key(1), &n("/alice/32=data/a"), later));
+        assert!(!table.has_mark(&who(1), &n("/alice/32=data/a"), later));
 
         table.set_options(DepartureOptions {
             marks_max: 2,
@@ -1114,7 +1165,7 @@ mod tests {
         table.put(d.clone(), now);
         let surface: Arc<dyn Introductions> = Arc::new(Entry);
         let carried =
-            |name: &str, key_: u8| table.carried_by(&key(key_), &n(name), Some(&surface), now);
+            |name: &str, key_: u8| table.carried_by(&who(key_), &n(name), Some(&surface), now);
         assert!(carried(&d.record.to_string(), 1));
         assert!(
             carried("/alice/KEY/k1", 1),
@@ -1130,14 +1181,14 @@ mod tests {
             1
         ));
         assert!(!carried(&d.record.to_string(), 2), "another key");
-        assert!(!table.all_carried(&key(1), now), "the entry crossed once");
+        assert!(!table.all_carried(&who(1), now), "the entry crossed once");
         assert!(carried(&d.record.to_string(), 1));
         assert!(
-            table.all_carried(&key(1), now),
+            table.all_carried(&who(1), now),
             "an Interest and its answer"
         );
         // Nothing of the record is carried without a data layer.
-        assert!(!table.carried_by(&key(1), &d.record, None, now));
-        assert!(table.carried_by(&key(1), &n("/alice/KEY/k1"), None, now));
+        assert!(!table.carried_by(&who(1), &d.record, None, now));
+        assert!(table.carried_by(&who(1), &n("/alice/KEY/k1"), None, now));
     }
 }

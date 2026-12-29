@@ -2,6 +2,7 @@
 //! laptop, and link with nobody else.
 
 mod crossed;
+mod devices;
 mod old;
 mod people;
 mod told;

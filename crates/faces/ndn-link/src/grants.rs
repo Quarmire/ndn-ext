@@ -52,6 +52,7 @@ use crate::admission::{
 use crate::departures::Departure;
 use crate::introduce::Introductions;
 use crate::links::Links;
+use crate::rights::{Rights, Who};
 use crate::serving::{QuotaSlot, Quotas, ServePolicy, Serving};
 
 /// No bound: a link this device dialled is held to none, as before it had a
@@ -109,6 +110,22 @@ pub struct Grant {
 }
 
 impl Grant {
+    /// What a device of `person` with `key` has by `shared`, which its person
+    /// shares with this device's.
+    #[cfg(feature = "collections")]
+    pub(crate) fn shared(key: KeyFingerprint, person: &Name, shared: &ndn_surface::Shared) -> Self {
+        Self {
+            key,
+            namespaces: vec![person.clone()],
+            folder: shared.folder.clone(),
+            role: match shared.writes {
+                true => GrantRole::Writer,
+                false => GrantRole::Reader,
+            },
+            until: None,
+        }
+    }
+
     /// The grant in words: `granted until 2026-11-18 14:03:22 UTC as a
     /// writer in /bob`, or `granted with no end date (it follows the
     /// folder's members record) as a writer in /bob`.
@@ -354,22 +371,25 @@ impl Grants {
         }
     }
 
-    /// Whether `key` has an entry in force now.
+    /// Whether `key` has an entry in force now, for the tests.
+    #[cfg(test)]
     pub(crate) fn has_live(&self, key: &KeyFingerprint, now: SystemTime) -> bool {
         matches!(self.lookup(key, now), Lookup::Live(_))
     }
 
-    /// `None` while the table still holds an entry of `admitted`'s key that
-    /// admits one of the link's `identities`; else what ended it, to say to
-    /// the person whose link it was.
+    /// `None` while an entry in force (`now`: [`Rights::now`] of the link)
+    /// admits one of the link's `identities`; else what ended `admitted`, to say
+    /// to the person whose link it was.
     pub(crate) fn ended_since(
         &self,
         admitted: &Grant,
         identities: &[Identity],
+        now: &[Grant],
     ) -> Option<LinkDetail> {
-        let now = SystemTime::now();
-        match self.lookup(&admitted.key, now) {
-            Lookup::Live(entries) if entries.iter().any(|g| g.admits_any(identities)) => None,
+        if now.iter().any(|g| g.admits_any(identities)) {
+            return None;
+        }
+        match self.lookup(&admitted.key, SystemTime::now()) {
             Lookup::Live(_) => Some(How::Replaced.ended(admitted).detail()),
             Lookup::Ended(detail) => Some(detail),
             Lookup::None => Some(How::Revoked.ended(admitted).detail()),
@@ -505,7 +525,8 @@ impl Links {
         if !grant.over(now) {
             // The person is invited into the folder again: the departure of
             // an earlier record no longer describes them.
-            self.departures.remove(&key, &grant.folder);
+            self.departures
+                .remove(&Who::new(key, grant.namespaces.clone()), &grant.folder);
             self.route_grant_groups(&key);
             self.look_again(&key);
             // With an entry before this one the device had this one's too, and served it.
@@ -543,9 +564,10 @@ impl Links {
             (grant, last)
         };
         self.grants.inner.wake.notify_one();
+        let who = Who::new(*key, grant.namespaces.clone());
         let departing = self
             .departures
-            .has_mark(key, &grant.folder, SystemTime::now());
+            .has_mark(&who, &grant.folder, SystemTime::now());
         if last {
             self.grant_ended_last(key, How::Revoked.ended(&grant), departing);
         } else if departing {
@@ -597,17 +619,42 @@ impl Links {
     /// The last entry of `key` ended (`ended` is the one ended last): the
     /// links it admitted narrow to the departure when `departing` (a held
     /// record left the person out and a mark of the folder is held) and
-    /// there is one to tell, else they close.
+    /// there is one to tell, else they close; unless the person shares
+    /// something else.
     pub(crate) fn grant_ended_last(
         &self,
         key: &KeyFingerprint,
         ended: EndedGrant,
         departing: bool,
     ) {
+        let rights = self.rights(self.table.who(key)).now();
+        if rights.iter().any(|g| g.folder != ended.folder) {
+            return;
+        }
         if departing && self.narrow_granted(key) {
             return;
         }
         self.close_granted_where(key, &ended, |_| true);
+    }
+
+    /// What `who` may link for ([`Rights`]).
+    pub(crate) fn rights(&self, who: Who) -> Rights {
+        Rights::new(
+            who,
+            &self.grants,
+            Some(Arc::clone(&self.introductions) as _),
+        )
+    }
+
+    /// What `who` had is over, as far as this device knows, and no entry of the
+    /// key ended: the person was let go, or left. The links it admitted narrow
+    /// to the departure when there is a mark to tell, else they close.
+    #[cfg(feature = "collections")]
+    pub(crate) fn share_ended(&self, admitted_by: &Grant) {
+        if !self.narrow_granted(&admitted_by.key) {
+            let ended = How::Revoked.ended(admitted_by);
+            self.close_granted_where(&admitted_by.key, &ended, |_| true);
+        }
     }
 
     /// Closes the links of `key` that only a grant admitted and `closes`
@@ -665,9 +712,10 @@ impl Judge<'_> {
             return GrantOutcome::No(None);
         }
         let now = SystemTime::now();
-        let entries = match self.grants.lookup(&fingerprint, now) {
-            Lookup::Live(entries) => entries,
-            other => {
+        let who = Who::of(fingerprint, declined);
+        let entries = match self.rights(who.clone()).now() {
+            entries if !entries.is_empty() => entries,
+            _ => {
                 // Not live. A mark of the key may admit its held identities
                 // on the narrow link; failing that the refusal is the one a
                 // key whose grant ended with no mark gets.
@@ -676,10 +724,10 @@ impl Judge<'_> {
                     .filter(|id| id.served.is_none())
                     .map(|id| id.namespace.clone())
                     .collect();
-                if let Some(marks) = self.departures.admit(&fingerprint, &namespaces, now) {
+                if let Some(marks) = self.departures.admit(&who, &namespaces, now) {
                     return GrantOutcome::Departing(marks);
                 }
-                return match other {
+                return match self.grants.lookup(&fingerprint, now) {
                     Lookup::Ended(detail) => GrantOutcome::No(Some(detail)),
                     _ => GrantOutcome::No(None),
                 };
@@ -930,7 +978,12 @@ fn is_of(device: &Name, word: &[u8], name: &Name) -> bool {
 }
 
 impl Judge<'_> {
-    /// The names the link of the person holding `key` carries, judged at
+    /// What `who` may link for ([`Rights`]).
+    pub(crate) fn rights(&self, who: Who) -> Rights {
+        Rights::new(who, self.grants, self.introductions.clone())
+    }
+
+    /// The names the link of `who` carries, judged at
     /// every packet in both directions (§8.7 rule 5) against the entries
     /// live then: only
     ///
@@ -947,15 +1000,15 @@ impl Judge<'_> {
     /// (`Departures::carried_by`, §8.8) whether or not it has been narrowed
     /// or closed yet: a grant that ended carries nothing else from that
     /// instant.
-    pub(crate) fn grant_names(&self, key: KeyFingerprint, own: Vec<Name>) -> NameFilter {
-        let table = self.grants.clone();
+    pub(crate) fn grant_names(&self, who: &Who, own: Vec<Name>) -> NameFilter {
+        let (who, rights) = (who.clone(), self.rights(who.clone()));
         let departures = self.departures.clone();
         let surface = self.introductions.clone();
         Box::new(move |name: &Name| {
             let now = SystemTime::now();
-            let entries = table.live_entries(&key, now);
+            let entries = rights.now();
             if entries.is_empty() {
-                return departures.carried_by(&key, name, surface.as_ref(), now);
+                return departures.carried_by(&who, name, surface.as_ref(), now);
             }
             let mixed = holds_collection(&entries);
             own.iter().any(|d| name.has_prefix(d))
@@ -966,20 +1019,20 @@ impl Judge<'_> {
                 // The record that lets the person go of a folder whose entry
                 // ended while another stands (§8.8): the person is told which
                 // to fetch.
-                || departures.carried_by(&key, name, surface.as_ref(), now)
+                || departures.carried_by(&who, name, surface.as_ref(), now)
         })
     }
 
-    /// What the person holding `key` may push toward this device: Data under
+    /// What `who` may push toward this device: Data under
     /// its own devices, or under the carried names of a live entry whose
     /// role is [`GrantRole::Writer`], judged at every packet. A reader entry
     /// widens nothing; a person who writes in one folder and reads in
     /// another pushes under the first folder's names only.
-    pub(crate) fn grant_pushes(&self, key: KeyFingerprint, own: Vec<Name>) -> NameFilter {
-        let table = self.grants.clone();
+    pub(crate) fn grant_pushes(&self, who: &Who, own: Vec<Name>) -> NameFilter {
+        let rights = self.rights(who.clone());
         let surface = self.introductions.clone();
         Box::new(move |name: &Name| {
-            let entries = table.live_entries(&key, SystemTime::now());
+            let entries = rights.now();
             let mixed = holds_collection(&entries);
             own.iter().any(|d| name.has_prefix(d))
                 || entries.iter().any(|e| {
@@ -992,7 +1045,7 @@ impl Judge<'_> {
     }
 
     /// What the link this device dialled by a code to the device `own` of
-    /// another person carries (ndn-link.md §8.10), by the entries of that key,
+    /// another person carries (ndn-link.md §8.10), by the entries of `who`,
     /// judged at every packet:
     ///
     /// - none: only the names of that device, under which an ask goes, and of
@@ -1006,21 +1059,23 @@ impl Judge<'_> {
     #[cfg(feature = "collections")]
     pub(crate) fn dialled_scope(
         &self,
-        key: KeyFingerprint,
+        who: &Who,
         own: Vec<Name>,
         served: Arc<crate::introduce::Served>,
     ) -> LinkScope {
+        let key = who.key;
+        let rights = self.rights(who.clone());
         let narrows = {
-            let (table, served) = (self.grants.clone(), Arc::clone(&served));
+            let (rights, served) = (rights.clone(), Arc::clone(&served));
             move || {
-                let entries = table.live_entries(&key, SystemTime::now());
+                let entries = rights.now();
                 holds_collection(&entries)
                     || (!entries.iter().any(is_space_of_theirs) && served.narrows_dialled())
             }
         };
         let ended = {
-            let (table, served) = (self.grants.clone(), Arc::clone(&served));
-            move || !table.has_live(&key, SystemTime::now()) && served.narrows_dialled()
+            let (rights, served) = (rights.clone(), Arc::clone(&served));
+            move || rights.none() && served.narrows_dialled()
         };
         let ours = {
             let devices: Arc<[Name]> = self.own_devices().into();
@@ -1028,10 +1083,10 @@ impl Judge<'_> {
         };
         // `taken`: Data the peer sends, which this device's own never is.
         let of_spaces = |taken: bool| {
-            let (table, served) = (self.grants.clone(), Arc::clone(&served));
+            let (rights, served) = (rights.clone(), Arc::clone(&served));
             let ours = ours.clone();
             move |name: &Name| {
-                let entries = table.live_entries(&key, SystemTime::now());
+                let entries = rights.now();
                 let mut spaces = entries
                     .iter()
                     .filter(|e| !is_collection(&e.folder))
@@ -1062,7 +1117,7 @@ impl Judge<'_> {
         LinkScope {
             receives: Carries::Everything,
             sends: Carries::Everything,
-            names: when(false, self.grant_names(key, own.clone())),
+            names: when(false, self.grant_names(who, own.clone())),
             rate: UNRATED,
             bandwidth: None,
             rated: Vec::new(),
@@ -1070,11 +1125,11 @@ impl Judge<'_> {
             answered: None,
             shared: None,
             answers_in: Some(ndn_face_quic::AnswersIn {
-                names: when(true, self.grant_pushes(key, own.clone())),
+                names: when(true, self.grant_pushes(who, own.clone())),
                 asked: false,
             }),
             interests_in: Some(InterestsIn {
-                names: when(false, self.grant_asks(key, own.clone()).names),
+                names: when(false, self.grant_asks(who, own.clone()).names),
                 by_hint: false,
             }),
             // Channel frames, which no name is judged for, stop with the last
@@ -1093,24 +1148,24 @@ impl Judge<'_> {
         }
     }
 
-    /// What the person holding `key` may **ask** of this device, among what
+    /// What `who` may **ask** of this device, among what
     /// the link carries ([`Self::grant_names`]): less for a collection
     /// ([`Introductions::peer_may_ask`]), and all of it otherwise.
-    pub(crate) fn grant_asks(&self, key: KeyFingerprint, own: Vec<Name>) -> InterestsIn {
-        let table = self.grants.clone();
+    pub(crate) fn grant_asks(&self, who: &Who, own: Vec<Name>) -> InterestsIn {
+        let (who, rights) = (who.clone(), self.rights(who.clone()));
         let departures = self.departures.clone();
         let surface = self.introductions.clone();
         InterestsIn {
             names: Box::new(move |name: &Name| {
                 let now = SystemTime::now();
-                let entries = table.live_entries(&key, now);
+                let entries = rights.now();
                 // Nothing narrower than what the link carries.
                 entries.iter().all(|e| !is_collection(&e.folder))
                     || own.iter().any(|d| name.has_prefix(d))
                     || entries
                         .iter()
                         .any(|e| entry_answers(surface.as_ref(), e, name))
-                    || departures.tells(&key, name, surface.as_ref(), now)
+                    || departures.tells(&who, name, surface.as_ref(), now)
             }),
             by_hint: false,
         }
@@ -1303,7 +1358,15 @@ mod tests {
         let admitted = grant(Some(SystemTime::now() + Duration::from_secs(3600)));
         table.put(admitted.clone());
         assert!(table.has_live(&admitted.key, SystemTime::now()));
-        assert!(table.ended_since(&admitted, &ids).is_none());
+        assert!(
+            table
+                .ended_since(
+                    &admitted,
+                    &ids,
+                    &table.live_entries(&admitted.key, SystemTime::now())
+                )
+                .is_none()
+        );
 
         // Another folder is another entry: the first still stands, and the
         // link it admitted stays.
@@ -1314,7 +1377,15 @@ mod tests {
             table.live_entries(&admitted.key, SystemTime::now()).len(),
             2
         );
-        assert!(table.ended_since(&admitted, &ids).is_none());
+        assert!(
+            table
+                .ended_since(
+                    &admitted,
+                    &ids,
+                    &table.live_entries(&admitted.key, SystemTime::now())
+                )
+                .is_none()
+        );
 
         // The same folder with namespaces the link was not admitted in: no
         // entry admits it any more.
@@ -1322,19 +1393,31 @@ mod tests {
         elsewhere.namespaces = vec!["/carol".parse().unwrap()];
         assert!(table.take(&admitted.key, &admitted.folder).is_some());
         table.put(elsewhere);
-        let why = table.ended_since(&admitted, &ids).expect("replaced");
+        let why = table
+            .ended_since(
+                &admitted,
+                &ids,
+                &table.live_entries(&admitted.key, SystemTime::now()),
+            )
+            .expect("replaced");
         assert!(why.text.contains("replaced"), "{}", why.text);
 
         // Past its date: expired, whether or not the task has swept it.
         let table = Grants::default();
         table.put(grant(Some(SystemTime::now() - Duration::from_secs(1))));
         assert!(!table.has_live(&admitted.key, SystemTime::now()));
-        let why = table.ended_since(&admitted, &ids).expect("expired");
+        let why = table
+            .ended_since(
+                &admitted,
+                &ids,
+                &table.live_entries(&admitted.key, SystemTime::now()),
+            )
+            .expect("expired");
         assert!(why.text.contains("it expired"), "{}", why.text);
 
         // Gone from the table with nothing remembered: revoked.
         let empty = Grants::default();
-        let why = empty.ended_since(&admitted, &ids).expect("revoked");
+        let why = empty.ended_since(&admitted, &ids, &[]).expect("revoked");
         assert!(why.text.contains("revoked"), "{}", why.text);
     }
 

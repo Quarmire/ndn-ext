@@ -19,6 +19,7 @@ use crate::grants::{Grant, GrantRole};
 use crate::introduce::Introductions;
 use crate::joined::{CollectionPaths, InviterPaths};
 use crate::links::Links;
+use crate::rights::Lacking;
 
 /// The surface of a device's collections, as the links ask it.
 #[derive(Clone)]
@@ -55,6 +56,10 @@ impl Introductions for Collections {
 
     fn sync_group(&self, folder: &Name) -> Option<Name> {
         self.0.collection(folder).map(|c| c.group)
+    }
+
+    fn shared_with(&self, person: &Name) -> Arc<[ndn_surface::Shared]> {
+        self.0.shared_with(person)
     }
 }
 
@@ -152,11 +157,14 @@ impl LinkHints {
 /// let go, and dials it no more.
 fn revoke(links: &Arc<Links>, key: KeyFingerprint, folder: &Name) {
     let now = SystemTime::now();
+    let who = links.who_has(&key);
     links.revoke_grant(&key, folder);
-    if links.grants.has_live(&key, now) {
+    // What their person shares counts too, and this one no more, whoever is told first.
+    let rights = links.rights(who.clone()).now();
+    if rights.iter().any(|g| g.folder != *folder) {
         return;
     }
-    if !links.departures.has_mark(&key, folder, now) {
+    if !links.departures.has_mark(&who, folder, now) {
         links.undial_by_key(
             key,
             "this person is in no collection by your device any more; a new code links the two \
@@ -176,21 +184,31 @@ fn follow(links: &Arc<Links>, surface: Arc<dyn Surfaced>) {
     // Before the first look: a change between the two is seen once more.
     let mut changes = surface.changes();
     lay(links, &*surface);
+    let mut lacking = Lacking::new();
+    let mut again = links.rights_changed(&mut lacking);
     let tasks = links.tasks.clone();
     let links = Arc::downgrade(links);
     tasks.spawn(async move {
         loop {
+            let timer = async {
+                match again {
+                    Some(within) => tokio::time::sleep(within).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 () = stop.cancelled() => return,
                 changed = changes.changed() => if changed.is_err() {
                     return;
                 },
+                () = timer => {}
             }
             let Some(links) = links.upgrade() else {
                 return;
             };
             lay(&links, &*surface);
+            again = links.rights_changed(&mut lacking);
         }
     });
 }
@@ -200,7 +218,6 @@ fn lay(links: &Links, surface: &dyn Surfaced) {
     links.set_collection_paths(CollectionPaths {
         joined: (routes.joined.into_iter())
             .map(|r| InviterPaths {
-                inviter: KeyFingerprint(r.inviter),
                 owner: r.owner,
                 owned: r.owned,
                 persons: r.persons,

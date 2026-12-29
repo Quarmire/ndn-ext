@@ -24,7 +24,8 @@ use crate::grants::Grant;
 use crate::host::Route;
 use crate::joined::JoinedSet;
 use crate::peer::PeerId;
-use crate::policy::{DIAL_RACE_WINDOW, JOINED_ROUTE_COST};
+use crate::policy::DIAL_RACE_WINDOW;
+use crate::rights::Who;
 use crate::routes::RelayRoutes;
 use crate::serving::Terms;
 use crate::status::{PathKind, PathStatus};
@@ -215,6 +216,16 @@ pub(crate) enum NotRegistered {
     Closed,
     /// It was closed here, for this reason and in these words.
     Refused(CloseReason, LinkDetail),
+}
+
+/// A full link to a device of a person, as [`LinkTable::persons_links`] lists it.
+#[cfg(feature = "collections")]
+pub(crate) struct PersonsLink {
+    pub(crate) who: Who,
+    /// The grant that admitted it, when no policy did.
+    pub(crate) grant: Option<Grant>,
+    pub(crate) peer: Option<PeerId>,
+    pub(crate) handle: LinkHandle,
 }
 
 /// What [`LinkTable::register`] records about an admitted link.
@@ -716,6 +727,31 @@ impl LinkTable {
             }
         }
         closed
+    }
+
+    /// Whom the link to `fingerprint` reaches, by what admitted its paths.
+    pub(crate) fn who(&self, fingerprint: &KeyFingerprint) -> Who {
+        let live = self.live.lock();
+        let paths = live.get(fingerprint).into_iter().flat_map(|l| &l.paths);
+        Who::of(*fingerprint, paths.flat_map(|p| &p.identities))
+    }
+
+    /// The full link paths to devices that proved a person. Not one a code's
+    /// dial made and no join has had made again: that join is under way.
+    #[cfg(feature = "collections")]
+    pub(crate) fn persons_links(&self) -> Vec<PersonsLink> {
+        let live = self.live.lock();
+        let paths = live.iter().filter_map(|(key, l)| Some((key, l.link()?)));
+        paths
+            .filter(|(_, p)| p.path.full && !p.by_code && !p.path.handle.is_closed())
+            .map(|(key, p)| PersonsLink {
+                who: Who::of(*key, &p.identities),
+                grant: p.grant.clone(),
+                peer: p.peer,
+                handle: p.path.handle.clone(),
+            })
+            .filter(|l| !l.who.persons.is_empty())
+            .collect()
     }
 
     /// The handles of the paths to `fingerprint` that only a grant admitted:
@@ -1245,6 +1281,7 @@ impl LinkTable {
         for (fingerprint, link) in live.iter_mut() {
             for p in &mut link.paths {
                 let wanted = joined.wanted(fingerprint, &p.identities);
+                let cost = joined.cost(&p.identities);
                 let path = &mut p.path;
                 let routed = path.full && path.kind == PathKind::Link && !path.handle.is_closed();
                 let now: Vec<Name> = if routed {
@@ -1261,7 +1298,7 @@ impl LinkTable {
                     .filter(|ns| !path.joined.contains(ns))
                     .map(|ns| Route {
                         prefix: ns.clone(),
-                        cost: JOINED_ROUTE_COST,
+                        cost,
                     })
                     .collect();
                 let removed: Vec<Name> = path

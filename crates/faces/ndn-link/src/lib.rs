@@ -349,6 +349,8 @@ mod hints;
 mod host;
 mod introduce;
 mod joined;
+#[cfg(feature = "collections")]
+mod known;
 mod links;
 mod memory;
 mod netwatch;
@@ -358,6 +360,7 @@ pub mod policy;
 mod presence;
 mod punch;
 mod relays;
+mod rights;
 mod routes;
 mod serving;
 mod signal;
@@ -388,6 +391,8 @@ pub use host::{
 };
 pub use introduce::{CodePoll, CodeRequest, FirstContact, Introductions, PairingCodes};
 pub use joined::{CollectionPaths, InviterPaths, JoinedRoutes};
+#[cfg(feature = "collections")]
+pub use known::NotDialled;
 pub use links::{LinkSetup, Links, ShutdownRefused};
 pub use memory::{
     LinkMemory, MemoryFuture, MemoryOptions, MemoryReport, PeerRecord, RememberedPeer,
