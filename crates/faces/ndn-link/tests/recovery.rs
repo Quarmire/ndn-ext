@@ -22,6 +22,7 @@ use ndn_face_local::InProcFace;
 use ndn_face_quic::{KeyFingerprint, LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
 use ndn_link::{
     ConfiguredEndpoints, EngineFaces, HostCandidates, LinkSetup, LinkTrust, Links, OwnMembership,
+    PeerSpec,
 };
 use ndn_namespace::admin::SinkError;
 use ndn_namespace::ca_host::{CaHost, CaHostConfig, CaKey, PreparedCa, RoleLifetimes};
@@ -266,6 +267,7 @@ fn links(
     engine: &ForwarderEngine,
     key: Arc<dyn LinkKeySource>,
     trust: Trust,
+    peers: Vec<PeerSpec>,
     bind: Option<SocketAddr>,
     cancel: &CancellationToken,
 ) -> (Arc<Links>, Option<SocketAddr>) {
@@ -276,7 +278,7 @@ fn links(
     let bound = socket.as_ref().map(|s| s.local_addr().unwrap());
     let links = Links::start(
         LinkSetup {
-            peers: Vec::new(),
+            peers,
             key,
             trust: Arc::new(trust),
             faces: Arc::new(EngineFaces(engine.clone())),
@@ -412,6 +414,7 @@ impl Root {
                 chain,
                 ca_keys,
             },
+            Vec::new(),
             Some(loopback()),
             &cancel,
         );
@@ -561,6 +564,7 @@ impl Hub {
                 chain,
                 ca_keys: Vec::new(),
             },
+            Vec::new(),
             Some(loopback()),
             &cancel,
         );
@@ -623,6 +627,7 @@ impl NewComputer {
                 chain: Vec::new(),
                 ca_keys: Vec::new(),
             },
+            Vec::new(),
             None,
             &cancel,
         );
@@ -1033,19 +1038,67 @@ async fn escrow_word_kit_recovers_through_the_hub(hub_routes: Vec<Name>, validat
     .await;
 
     // 6. It recovers, and agree with the old key answers as before.
-    if let Err(e) = &recovered {
-        panic!(
+    let recovered = match recovered {
+        Ok(recovered) => recovered.recovered,
+        Err(e) => panic!(
             "the recovery through the hub is refused: {} ({}); the hub keeps {:?}",
             e.refusal.code,
             e.refusal.reason,
             kept_enc_names(&hub.pib)
-        );
-    }
+        ),
+    };
     assert_eq!(
         agreed(new_dir.path(), &key),
         before,
         "agree answers as on the root device before the loss"
     );
-    let _ = hub.links.shutdown().await;
     let _ = new.links.shutdown().await;
+
+    // 7. The new computer runs as the person's root device and dials the Hub, as the trust context
+    // has it. The Hub's certificate is of the revoked authority, the new computer's of one the Hub
+    // doesn't know, and the Hub takes the newest version over their link all the same.
+    let chain = [
+        &recovered.device_cert,
+        &recovered.ca_cert,
+        &recovered.anchor,
+    ];
+    let signer = FilePib::open(new_dir.path(), None)
+        .unwrap()
+        .get_signer(&recovered.device_key)
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let (links, _) = links(
+        new.p.engine(),
+        Arc::new(LinkKey::from_signer(signer).unwrap()),
+        Trust {
+            keyring: Arc::clone(new.p.keyring()),
+            chain: chain.iter().map(|c| c.data_wire().unwrap()).collect(),
+            ca_keys: Vec::new(),
+        },
+        vec![PeerSpec {
+            label: "hub".into(),
+            device: Some(n("/home/bob/node/hub")),
+            endpoints: vec![hub.addr.to_string()],
+            persistent: true,
+            ..PeerSpec::default()
+        }],
+        None,
+        &cancel,
+    );
+    let newest = recovered.root_version.context.version();
+    let end = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let refreshed = ndn_namespace::refresh::refresh_contexts(&hub.p, Some(ns())).await;
+        let held = hub.p.keyring().held(&ns()).expect("held").version();
+        if held == newest {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < end,
+            "the hub holds v{held}, not v{newest}: {refreshed:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let _ = links.shutdown().await;
+    let _ = hub.links.shutdown().await;
 }

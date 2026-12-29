@@ -1123,7 +1123,10 @@ impl Links {
         }
         let slot = match &admitted.enrollment {
             Some(
-                Enrollment::Relay(..) | Enrollment::Introduction(_) | Enrollment::Departure(_),
+                Enrollment::Relay(..)
+                | Enrollment::Introduction(_)
+                | Enrollment::Departure(_)
+                | Enrollment::News(_),
             ) => match self.enrollment_slots.reserve(remote.ip()) {
                 Ok(slot) => Some(slot),
                 Err(refusal) => {
@@ -1205,7 +1208,7 @@ impl Links {
         let handle = link.handle;
         let peer_enrollment = link.peer_verdict.enrollment_link.unwrap_or_default();
         let mut enrolling = peer_enrollment.clone();
-        if let Some(Enrollment::Device(ns)) = &admitted.enrollment
+        if let Some(Enrollment::Device(ns) | Enrollment::News(ns)) = &admitted.enrollment
             && !enrolling.contains(ns)
         {
             enrolling.push(ns.clone());
@@ -1226,7 +1229,11 @@ impl Links {
             .zip(peer.as_ref())
             .is_some_and(|(i, p)| self.has_path(i, p));
         let relay_routes = match (admitted.peer, &peer) {
-            (Some(i), Some(p)) if p.relay_use.is_some() && kind == PathKind::Link => {
+            (Some(i), Some(p))
+                if p.relay_use.is_some()
+                    && kind == PathKind::Link
+                    && !matches!(admitted.enrollment, Some(Enrollment::News(_))) =>
+            {
                 Some(RelayRoutes {
                     namespaces: self.judge().relay_routed_namespaces(p),
                     cost: self.relay_cost(i),
@@ -1642,6 +1649,12 @@ impl Links {
                 "linked to {peer} for this device's enrollment in {ns} only: it holds no \
                  certificate in {ns}, so it cannot confirm the device there yet. Enroll it; \
                  the link is made again as a full link then"
+            ),
+            Some(Enrollment::News(ns)) => tracing::warn!(
+                target: "face.quic",
+                face = face.0,
+                "linked to {peer} for the trust context of {ns} alone: its certificate doesn't hold \
+                 in the version held here. If its device is to stay, pair it again"
             ),
             Some(Enrollment::Introduction(_)) => tracing::info!(
                 target: "face.quic",

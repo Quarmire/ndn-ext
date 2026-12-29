@@ -36,7 +36,8 @@ pub(crate) struct RelayRoutes {
 /// ([`issuer_routes`]); and the sync group of each namespace the peer was
 /// admitted in, held here or served ([`group_routes`]). An enrollment
 /// link: none on the relay (answers return the way their Interests came),
-/// the namespace on the enrolling device. A prefix may appear twice (a
+/// the namespace on the enrolling device; one for the news of a namespace
+/// ([`Enrollment::News`]): that namespace, on both. A prefix may appear twice (a
 /// relay namespace that is also a default route): the forwarder keeps one
 /// route per prefix and face, and a namespace no longer routed keeps the
 /// route its other entry needs. A link admitted by a live grant entry also
@@ -64,6 +65,14 @@ pub(crate) fn routes_for(
             return vec![Route {
                 prefix: ns.clone(),
                 cost: 0,
+            }];
+        }
+        // Behind every other route of the namespace: the link answers for its
+        // trust context alone, and refuses the rest at once.
+        Some(Enrollment::News(ns)) => {
+            return vec![Route {
+                prefix: ns.clone(),
+                cost: JOINED_ROUTE_COST,
             }];
         }
         None => {}

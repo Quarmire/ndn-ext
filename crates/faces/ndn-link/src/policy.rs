@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use ndn_cert::MAX_CATCH_UP_MISSES;
 use ndn_cert::approval::MAX_STATUS_HOLD;
 use ndn_face_quic::RateLimit;
 
@@ -76,6 +77,15 @@ pub const ENROLLMENT_IDLE: Duration = Duration::from_secs(2 * MAX_STATUS_HOLD.as
 /// which an enrollment sends a handful of.
 pub const ENROLLMENT_INTERESTS: RateLimit = RateLimit {
     burst: 32,
+    per_sec: 4,
+};
+/// What either device takes on a link for the news of a namespace
+/// ([`Enrollment::News`](crate::admission::Enrollment)): Interests. After a
+/// recovery the versions are numbered on by some sixty, and a device that
+/// missed it looks for each in between, over the sync group and then by name,
+/// at most [`MAX_CATCH_UP_MISSES`] times each way.
+pub const NEWS_INTERESTS: RateLimit = RateLimit {
+    burst: 2 * MAX_CATCH_UP_MISSES as u32 + 32,
     per_sec: 4,
 };
 /// What a device takes from the relay on its enrollment link: answers, one

@@ -44,6 +44,7 @@ fn n(s: &str) -> Name {
 // ---- the rig ------------------------------------------------------------------------------------
 
 struct Home {
+    name: Name,
     root: SecurityManager,
     root_key: Name,
     anchor: Certificate,
@@ -52,16 +53,22 @@ struct Home {
 
 impl Home {
     fn new() -> Self {
+        Self::of(NS)
+    }
+
+    fn of(name: &str) -> Self {
+        let name = n(name);
         let root = SecurityManager::new();
-        let root_key = n(&format!("{NS}/KEY/root"));
+        let root_key = name.clone().append("KEY").append("root");
         root.generate_ed25519(root_key.clone()).unwrap();
         let signer = root.get_signer_sync(&root_key).unwrap();
         let anchor = root
             .issue_self_signed(&root_key, signer.public_key().unwrap(), u64::MAX)
             .unwrap();
-        let context = SignedTrustContext::hierarchical(n(NS)).with_version(1);
+        let context = SignedTrustContext::hierarchical(name.clone()).with_version(1);
         context.add_anchor(anchor.clone());
         Self {
+            name,
             root,
             root_key,
             anchor,
@@ -71,7 +78,7 @@ impl Home {
 
     /// The next version of its trust context, which revokes `device`'s key.
     fn revoking(&self, device: &Device) -> Arc<SignedTrustContext> {
-        let context = SignedTrustContext::hierarchical(n(NS))
+        let context = SignedTrustContext::hierarchical(self.name.clone())
             .with_version(2)
             .with_revocation(device.key_name.clone());
         context.add_anchor(self.anchor.clone());
@@ -194,7 +201,7 @@ impl Drop for Device {
 }
 
 async fn device(home: &Home, name: &str, listen: bool, peers: Vec<PeerSpec>) -> Device {
-    let name = n(&format!("{NS}{name}"));
+    let name = n(&format!("{}{name}", home.name));
     let keys = SecurityManager::new();
     let key_name = keys
         .generate_ed25519(name.clone().append("KEY").append("1"))
@@ -1024,7 +1031,7 @@ async fn a_device_revoked_while_it_sleeps_is_held_for_no_more() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sleeping_device_that_is_refused_when_it_dials_in_is_held_for_no_more() {
     let relay = device(&Home::new(), "/node/relay", true, Vec::new()).await;
-    let bob = device(&Home::new(), "/member/bob", false, Vec::new()).await;
+    let bob = device(&Home::of("/bobs"), "/member/bob", false, Vec::new()).await;
     let id = held_for_by_key(&relay, &bob).await;
     let to_relay = bob.links.report().links[0].peer.unwrap();
     bob.links.set_mode(to_relay, LinkMode::Off);
@@ -1242,7 +1249,7 @@ async fn a_known_key_revoked_while_its_dial_in_is_admitted_is_not_linked() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_removed_while_its_dial_in_is_admitted_is_not_linked() {
     let ann = device(&Home::new(), "/member/ann", true, Vec::new()).await;
-    let bob = device(&Home::new(), "/member/bob", false, Vec::new()).await;
+    let bob = device(&Home::of("/bobs"), "/member/bob", false, Vec::new()).await;
     let id = ann.links.add_peer(by_key(&bob, None));
     ann.gate.shut();
     bob.links.add_peer(by_key(&ann, Some(ann.addr)));

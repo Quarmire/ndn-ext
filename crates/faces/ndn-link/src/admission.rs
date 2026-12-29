@@ -31,7 +31,9 @@ use crate::grants::{Grant, GrantOutcome, Grants, is_data_ask};
 use crate::host::{LinkTrust, OwnMembership};
 use crate::introduce::Introductions;
 use crate::peer::{PeerId, Peers};
-use crate::policy::{DATA_ASKS, ENROLLMENT_ANSWERS, ENROLLMENT_INTERESTS, MAX_CHAIN};
+use crate::policy::{
+    DATA_ASKS, ENROLLMENT_ANSWERS, ENROLLMENT_INTERESTS, MAX_CHAIN, NEWS_INTERESTS,
+};
 use crate::serving::{Limits, QuotaSlot, QuotaState, ServePolicy, Serving};
 
 /// Who the peer is, from its certificate validated in a held namespace —
@@ -226,6 +228,17 @@ pub(crate) enum Unidentified {
 }
 
 impl Unidentified {
+    /// Whether the peer may be a device of a version of the trust context that
+    /// isn't held here.
+    fn may_be_news(&self) -> bool {
+        match self {
+            Self::NoCertificate => true,
+            Self::Unusable(why) => {
+                why.is(code::CERTIFICATE_INVALID) || why.is(code::CERTIFICATE_CHAIN_UNKNOWN)
+            }
+        }
+    }
+
     pub(crate) fn detail(&self) -> LinkDetail {
         match self {
             Self::NoCertificate => LinkDetail::new(code::NO_CERTIFICATE, "it sent no certificate"),
@@ -270,6 +283,15 @@ pub(crate) enum Enrollment {
     /// device and answers toward the peer. Holds the marks the person was
     /// told of.
     Departure(Vec<crate::departures::Departure>),
+    /// The peer shows a certificate of a device of this held namespace that
+    /// doesn't hold in the version held here, and that nothing here says is
+    /// revoked itself: one of the two may lack a newer version (after a
+    /// recovery every device's certificate is of a revoked authority, and
+    /// the recovered device's of one the others don't know). The link
+    /// carries the namespace's trust context, both ways, and nothing else.
+    /// It admits nobody: whoever has the old authority's key can show such a
+    /// certificate for any device, so it neither enrolls nor renews.
+    News(Name),
 }
 
 pub(crate) struct Admitted {
@@ -307,6 +329,25 @@ pub(crate) struct Admitted {
     /// What closes the link from its own scope once the reason it was admitted for is gone
     /// (an enrollment link at this device's CA, §8.1): bound to the link once it is up.
     pub(crate) end: Arc<LinkEnd>,
+}
+
+impl Admitted {
+    /// A link for `ns`'s trust context alone ([`Enrollment::News`]).
+    fn for_news(fingerprint: KeyFingerprint, peer: Option<PeerId>, ns: Name) -> Self {
+        Self {
+            fingerprint,
+            identities: Vec::new(),
+            proved: Vec::new(),
+            peer,
+            enrollment: Some(Enrollment::News(ns)),
+            quota: None,
+            quotas: Vec::new(),
+            grant: None,
+            follows: Vec::new(),
+            ca: Vec::new(),
+            end: Arc::default(),
+        }
+    }
 }
 
 /// Closes a link from inside its scope: the scope finds, at a packet, that what admitted the
@@ -1260,7 +1301,18 @@ impl Judge<'_> {
         dialed: Option<PeerId>,
     ) -> Result<Admitted, Refusal> {
         let fingerprint = key.fingerprint();
-        let proven = self.identify(key, hello, channel).await?;
+        let proven = match self.identify(key, hello, channel).await {
+            Err(refusal)
+                if refusal.detail.is(code::ISSUER_REVOKED)
+                    || refusal.detail.is(code::ROOT_COLLIDES) =>
+            {
+                let ns = self.news_of(hello, &fingerprint, dialed);
+                return ns
+                    .map(|ns| Admitted::for_news(fingerprint, dialed, ns))
+                    .ok_or(refusal);
+            }
+            proven => proven?,
+        };
         // A device name only a root this device does not hold vouches for
         // finds no peer entry.
         let devices: Vec<&Name> = proven
@@ -1285,13 +1337,33 @@ impl Judge<'_> {
                 .find_any(revoked.is_none().then_some(fingerprint), &devices),
         };
         let ca = proven.ca;
+        let unproven = proven.identities.is_empty() && proven.why.may_be_news();
+        let listed = peer.is_some_and(|id| self.peers.get(id).is_some_and(|p| !p.remembered));
+        // Who dialled in and shows a certificate that doesn't hold here isn't
+        // enrolling: his hello would carry none.
+        if unproven
+            && dialed.is_none()
+            && !listed
+            && !hello.certificates.is_empty()
+            && let Some(ns) = self.news_of(hello, &fingerprint, None)
+        {
+            return Ok(Admitted::for_news(fingerprint, None, ns));
+        }
         let identities = if proven.identities.is_empty() {
             Err(proven.why)
         } else {
             Ok(proven.identities.clone())
         };
         let proved = devices.into_iter().cloned().collect();
-        let mut admitted = decide_identified(self, fingerprint, identities, peer, dialed)?;
+        let mut admitted = match decide_identified(self, fingerprint, identities, peer, dialed) {
+            Err(refusal) if unproven => {
+                let ns = self.news_of(hello, &fingerprint, peer);
+                return ns
+                    .map(|ns| Admitted::for_news(fingerprint, peer, ns))
+                    .ok_or(refusal);
+            }
+            decided => decided?,
+        };
         // An identity the hello proved kept a revoked key from being refused
         // above, and then admitted nothing: the key alone would.
         if let Some(refusal) = revoked
@@ -1313,6 +1385,47 @@ impl Judge<'_> {
             admitted.ca = ca.into_iter().filter(of_held).collect();
         }
         Ok(admitted)
+    }
+
+    /// The held namespace whose news a link with the device of `hello` may
+    /// carry ([`Enrollment::News`]): it shows a certificate of a device there
+    /// that is valid now and not revoked itself, its key (`key`) isn't known
+    /// as a revoked one, and it is what the entry `peer` stands for, if any.
+    /// Or it shows none and has the key the entry has for that device: one
+    /// that holds the newer version shows no certificate of an authority
+    /// revoked there. Not over the dial of a code, which reaches whoever the
+    /// code names.
+    fn news_of(
+        &self,
+        hello: &LinkHello,
+        key: &KeyFingerprint,
+        peer: Option<PeerId>,
+    ) -> Option<Name> {
+        let entry = peer.and_then(|id| self.peers.get(id));
+        if self.revoked_key(key).is_some()
+            || (entry.as_ref()).is_some_and(|e| {
+                e.unidentified_routes.is_some() || e.key.is_some_and(|expected| expected != *key)
+            })
+        {
+            return None;
+        }
+        let Some(shown) = hello.certificates.first() else {
+            let entry = entry.filter(|e| e.key.is_some())?;
+            let ctx = self.keyring().held_for(entry.device.as_ref()?)?;
+            return Some(ctx.namespace().clone()).filter(|ns| !ns.is_empty());
+        };
+        let (_, leaf) = decode_with_data(shown).ok()?;
+        let ctx = self.keyring().held_for(&leaf.name)?;
+        let ns = ctx.namespace().clone();
+        parse_device_key(&ns, &leaf.name)?;
+        if ns.is_empty() || ctx.is_revoked(&leaf.name) || !leaf.is_valid_now() {
+            return None;
+        }
+        let expected = entry.as_ref().and_then(|e| e.device.as_ref());
+        if expected.is_some_and(|d| device_of(&leaf.name).as_ref() != Some(d)) {
+            return None;
+        }
+        Some(ns)
     }
 
     /// What a link to a peer this device dialled from an introduction code
@@ -1652,6 +1765,35 @@ impl Judge<'_> {
                             } else {
                                 ""
                             }
+                        ),
+                    }),
+                    ..Admission::default()
+                }
+            }
+            Some(Enrollment::News(ns)) => {
+                let context = rdr_prefix(ns);
+                Admission {
+                    verdict: LinkVerdict::default(),
+                    scope: Some(LinkScope {
+                        receives: Carries::Everything,
+                        sends: Carries::Everything,
+                        names: Box::new(move |name: &Name| name.has_prefix(&context)),
+                        rate: ENROLLMENT_ANSWERS,
+                        bandwidth: None,
+                        rated: Vec::new(),
+                        interests: Some(NEWS_INTERESTS),
+                        answered: None,
+                        shared: None,
+                        answers_in: None,
+                        interests_in: None,
+                        counts: None,
+                        narrowing: None,
+                        explain: format!(
+                            "the certificate of the device with key {} doesn't hold in the trust \
+                             context of {ns} held here, so its link carries that trust context \
+                             alone, for whichever of the two has the older one; it links fully \
+                             once it is paired again",
+                            admitted.fingerprint
                         ),
                     }),
                     ..Admission::default()
@@ -3502,6 +3644,106 @@ mod tests {
         );
         assert_eq!(rated_for("/a/member/laptop/32=log/abc"), None);
         assert_eq!(rated_for("/b/member/phone/seal"), None);
+    }
+
+    /// After a recovery the recovered device and every other one hold versions in which the other's
+    /// certificate doesn't stand. Each links with the other for the trust context alone, whoever
+    /// dialled, and as nobody.
+    #[tokio::test]
+    async fn devices_on_two_sides_of_a_recovery_link_for_the_trust_context_alone() {
+        let (old, new) = (namespace("/a", 10).await, namespace("/a", 40).await);
+        let (hub, hub_chain) = old.device("node", "hub", 21).await;
+        let (desk, desk_chain) = new.device("admin", "desk", 22).await;
+        let (_, own) = old.device("member", "laptop", 23).await;
+        let entry = |device: &str| PeerSpec {
+            endpoints: vec!["127.0.0.1:1".into()],
+            ..spec(None, Some(device))
+        };
+        // The recovered device's version: the old authority is revoked, the old root still
+        // known, as a kit's version keeps it.
+        let revoked = || old.context().with_revocation(n("/a/CA/KEY/ca"));
+        let worlds = [
+            (revoked(), &hub, hub_chain, "/a/node/hub"),
+            (old.context(), &desk, desk_chain, "/a/admin/desk"),
+        ];
+        for (ctx, peer, chain, name) in worlds {
+            let keyring = Arc::new(keyring_with(ctx));
+            let trust = || Bare(Arc::clone(&keyring), None, own.clone());
+            let world = World::new(trust(), vec![entry(name)], ServePolicy::Own);
+            let stranger = World::new(trust(), Vec::new(), ServePolicy::Own);
+            for (world, dialed) in [(&world, Some(PeerId(0))), (&world, None), (&stranger, None)] {
+                let judge = world.judge();
+                let admitted = judge
+                    .decide(peer, &hello(chain.clone()), &CH, dialed)
+                    .await
+                    .unwrap_or_else(|r| panic!("{name}: {}", r.detail.text));
+                assert_eq!(admitted.enrollment, Some(Enrollment::News(n("/a"))));
+                assert!(admitted.identities.is_empty() && admitted.proved.is_empty());
+                let admission = judge.admission_for(&admitted);
+                assert!(!admission.channel.carry);
+                let scope = admission.scope.expect("bounded");
+                let news = rdr_prefix(&n("/a"));
+                assert!((scope.names)(&news.clone().append_version(9)));
+                for other in [
+                    "/a/32=obj/x",
+                    "/a/CA/NEW",
+                    "/a/admin/desk/KEY/k",
+                    "/a/32=enc/KEY/0011223344556677",
+                    "/b/32=trust-context/v=1",
+                ] {
+                    assert!(!(scope.names)(&n(other)), "{other} crosses");
+                }
+            }
+        }
+    }
+
+    /// A device that has taken the recovery shows no certificate until it is paired again. Who
+    /// has an entry with its key and dials it, as a laptop its Hub, still gets the news of it; an
+    /// entry without a key, which anybody at the address would meet, gives none.
+    #[tokio::test]
+    async fn a_device_that_took_the_recovery_gives_its_news_with_no_certificate() {
+        let a = namespace("/a", 10).await;
+        let (hub, _) = a.device("node", "hub", 21).await;
+        let (_, own) = a.device("member", "laptop", 22).await;
+        for (key, gives) in [(Some(hub.fingerprint()), true), (None, false)] {
+            let trust = Bare(Arc::new(keyring_with(a.context())), None, own.clone());
+            let entry = PeerSpec {
+                remembered: key.is_some(),
+                ..spec(key, Some("/a/node/hub"))
+            };
+            let world = World::new(trust, vec![entry], ServePolicy::Own);
+            let (judge, hello) = (world.judge(), hello(Vec::new()));
+            let decided = judge.decide(&hub, &hello, &CH, Some(PeerId(0))).await;
+            let news = decided.is_ok_and(|a| a.enrollment == Some(Enrollment::News(n("/a"))));
+            assert_eq!(news, gives);
+        }
+    }
+
+    /// The news go to no device that is revoked itself, whatever it shows, nor in place of the
+    /// device an entry names.
+    #[tokio::test]
+    async fn a_revoked_device_and_one_in_anothers_place_get_no_news() {
+        let a = namespace("/a", 10).await;
+        let (phone, chain) = a.device("member", "phone", 21).await;
+        let ca = || a.context().with_revocation(n("/a/CA/KEY/ca"));
+        let certificate = decode_with_data(&chain[0]).unwrap().1;
+        let both = Arc::new(keyring_with(ca().with_revocation(certificate.key_name())));
+        let shown = Bare(Arc::clone(&both), None, Vec::new());
+        let known = Bare(both, Some(certificate), Vec::new());
+        for trust in [shown, known] {
+            let world = World::new(trust, Vec::new(), ServePolicy::Own);
+            let (judge, hello) = (world.judge(), hello(chain.clone()));
+            let refused = judge.decide(&phone, &hello, &CH, None).await;
+            let refused = refused.err().expect("a revoked device is refused");
+            assert_eq!(refused.reason, CloseReason::Revoked);
+        }
+        for entry in [spec(Some(THEIRS), None), spec(None, Some("/a/node/hub"))] {
+            let trust = Bare(Arc::new(keyring_with(ca())), None, Vec::new());
+            let world = World::new(trust, vec![entry], ServePolicy::Own);
+            let (judge, hello) = (world.judge(), hello(chain.clone()));
+            let refused = judge.decide(&phone, &hello, &CH, Some(PeerId(0))).await;
+            assert!(refused.is_err(), "in another's place");
+        }
     }
 
     /// Which links carry channel frames (ndn-link.md §17A): an own namespace's
