@@ -357,6 +357,13 @@ impl Host for TestHost {
         })
     }
 
+    fn links_told(&self) -> BoxFuture<'_, ()> {
+        if let Some(t) = &self.teller {
+            t.tell_now();
+        }
+        Box::pin(std::future::ready(()))
+    }
+
     fn carry(&self, persons: &BTreeSet<Name>) {
         if !self.carries {
             return;

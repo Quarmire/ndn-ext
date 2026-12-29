@@ -60,6 +60,15 @@ impl Teller {
         }
     }
 
+    /// Tell what the codes and joins say that was not told yet.
+    pub fn tell_now(&self) {
+        if let Some(joins) = self.joins.get() {
+            let mut said = self.said.lock();
+            let now = said.telling.changes(joins, &Changed::All);
+            self.tell(&mut said, &now);
+        }
+    }
+
     /// Tell what `joins` say, now and at every change, until they are gone.
     pub fn follow(self: &Arc<Self>, joins: Surface, notices: &Notices) {
         self.joins.set(joins.clone()).unwrap();
@@ -67,11 +76,7 @@ impl Teller {
         let me = Arc::clone(self);
         tokio::spawn(async move {
             while joins.person().is_some() {
-                {
-                    let mut said = me.said.lock();
-                    let now = said.telling.changes(&joins, &Changed::All);
-                    me.tell(&mut said, &now);
-                }
+                me.tell_now();
                 tokio::select! {
                     r = changes.changed() => if r.is_err() { break },
                     r = arrivals.changed() => if r.is_err() { break },
