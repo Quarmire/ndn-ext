@@ -4,7 +4,8 @@
 //! | way | layer | how a frame gets from the sender to a reader |
 //! |---|---|---|
 //! | `core-shm` | `ndn-channel` | through the forwarder, on each program's shared-memory face |
-//! | `heap-shm` | `ndn-heap` | the same |
+//! | `core-socket` | `ndn-channel` | through the forwarder, on each program's socket |
+//! | `heap-shm` | `ndn-heap` | the same as `core-shm` |
 //! | `heap-ring` | `ndn-heap` | straight, on the sender's ring (`ndn-ring-host`); only asks and sessions cross the forwarder |
 //!
 //! | row | what |
@@ -274,16 +275,19 @@ mod linux {
         Core(Arc<Channels>),
     }
 
-    async fn connection(socket: &str) -> Arc<dyn Connection> {
-        ndn_ipc_shm::install();
+    async fn connection(way: &str, socket: &str) -> Arc<dyn Connection> {
+        let shm = way != "core-socket";
+        if shm {
+            ndn_ipc_shm::install();
+        }
         let client = ForwarderClient::connect(socket).await.expect("connects");
-        assert!(client.is_shm(), "the connection is shared memory");
+        assert_eq!(client.is_shm(), shm, "how the connection carries frames");
         Arc::new(IpcConnection::new(client))
     }
 
     /// Device `me` (0 sends) and `places` collections, over connections to the forwarder.
     async fn program(way: &str, socket: &str, me: usize, places: usize) -> (Vec<Place>, Keep) {
-        if way == "core-shm" {
+        if way.starts_with("core") {
             let device = match me {
                 0 => name("/bob/phone"),
                 i => name(&format!("/carol/tablet{i}")),
@@ -296,7 +300,8 @@ mod linux {
                 counters: Default::default(),
                 ticks: watch::Sender::new(0),
             });
-            let channels = Channels::open(core, signer, connection(socket).await, device, now_ms)
+            let over = connection(way, socket).await;
+            let channels = Channels::open(core, signer, over, device, now_ms)
                 .await
                 .expect("the channels open");
             let at = |i| {
@@ -309,8 +314,8 @@ mod linux {
         }
         let (device, keys, validator) = heap_device(me).await;
         let transport = ndn_heap::Transport {
-            node: ndn_app::Node::from_connection(connection(socket).await),
-            sync: connection(socket).await,
+            node: ndn_app::Node::from_connection(connection(way, socket).await),
+            sync: connection(way, socket).await,
         };
         let config = ndn_heap::Config {
             first_look: Duration::from_millis(50),
