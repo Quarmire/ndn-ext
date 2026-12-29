@@ -215,12 +215,13 @@ impl Links {
     }
 
     /// Whether peer `id` is an entry of the host's: one it listed, or a relay a namespace of its advertises. The others
-    /// are what this library dials as: a code's ([`dial_by_key`](Self::dial_by_key), [`dial_first`](Self::dial_first);
-    /// they alone have `unidentified_routes`) and the link memory's.
+    /// are what this library dials as: a code's ([`dial_by_key`](Self::dial_by_key), [`dial_first`](Self::dial_first))
+    /// and the link memory's.
     pub(crate) fn is_hosts(&self, id: PeerId) -> bool {
-        self.peers
-            .get(id)
-            .is_some_and(|p| !p.remembered && p.unidentified_routes.is_none())
+        // In this order: an entry of a code's dial is in `introduced` for as long as it is among the peers
+        // ([`add_dialled`](Self::add_dialled), [`forget_dialled`](Self::forget_dialled)).
+        let dialled = self.introduced.lock().contains_key(&id);
+        !dialled && self.peers.get(id).is_some_and(|p| !p.remembered)
     }
 
     /// The host's entries for the device with key `key` (`None`: not known), or with one of the names `devices`.

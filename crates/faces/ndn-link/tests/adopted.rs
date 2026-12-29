@@ -211,6 +211,49 @@ async fn the_node_routes_its_entry_routes_over_the_link_its_peer_gives_way_to() 
     laptop.close().await;
 }
 
+/// A node that linked here first is added as the relay: its link is made again as the relay's as it is added, whichever
+/// key has precedence, and not once the relay's dial was refused for it and waited: what comes next uses the link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accepted_link_is_made_again_as_its_entry_is_added() {
+    let alice = Person::new("/alice").await;
+    let hub_device: Name = format!("{}/node/hub", alice.ns).parse().unwrap();
+    let ns = alice.ns.to_string();
+    for hub_first in [true, false] {
+        let mut took = Vec::new();
+        // The best of three: a busy machine is slow, a wait is slow each time.
+        for _ in 0..3 {
+            let (low, high) = seeds_low_high();
+            let (of_hub, of_laptop) = if hub_first { (low, high) } else { (high, low) };
+            let device = alice.device("laptop");
+            let laptop = embedded_seeded(&alice, &device, Setup::inviter(), of_laptop).await;
+            let hub = &hub_device.to_string();
+            let hub = embedded_seeded(&alice, hub, Setup::inviter(), of_hub).await;
+            hub.links.add_peer(entry("master", &laptop, None));
+            until("the hub links to the laptop", LONG, async || {
+                linked(&laptop, hub.key) && linked(&hub, laptop.key)
+            })
+            .await;
+            let added = std::time::Instant::now();
+            laptop.links.add_peer(relay_entry(&hub, hub_device.clone()));
+            until("the link is the relay's", LONG, async || {
+                routed_over(&laptop, hub.key).contains(&ns)
+            })
+            .await;
+            took.push(added.elapsed());
+            let link = faces_to(&laptop, hub.key);
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            assert_eq!(faces_to(&laptop, hub.key), link, "it was made once more");
+            hub.close().await;
+            laptop.close().await;
+        }
+        let best = took.iter().min().unwrap();
+        assert!(
+            *best < std::time::Duration::from_millis(400),
+            "hub's key first {hub_first}: only after {took:?}"
+        );
+    }
+}
+
 /// The entry of [`a_served_device_a_peer_entry_gives_way_to_gains_no_route_to_its_namespace`] is
 /// there before the device dials in: the link is that entry's, with its routes, though it says what
 /// to route while the device is not identified, as a code's entry does.

@@ -998,11 +998,12 @@ impl Links {
 
     /// Peer `id`, added by [`dial_by_key`](Self::dial_by_key), is over.
     pub(crate) fn forget_dialled(&self, id: PeerId) {
+        // First: an entry not in `introduced` is taken for the host's.
+        self.peers.remove(id);
         self.introduced.lock().remove(&id);
         self.first_contacts.lock().remove(&id);
         self.relinked.lock().remove(&id);
         self.ctls.lock().remove(&id);
-        self.peers.remove(id);
         self.watch_forget(id);
     }
 

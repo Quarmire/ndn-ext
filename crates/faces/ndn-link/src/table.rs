@@ -967,14 +967,15 @@ impl LinkTable {
     /// the link is made again as that peer's whichever side dials it (an
     /// accepted link of a key an entry names is that entry's). So is one the
     /// link memory's entry made (`memorys`). A link of another peer, or with
-    /// no full link path (an enrollment link), is left alone.
+    /// no full link path (an enrollment link), is left alone. Returns the
+    /// link closed.
     pub(crate) fn relink_unowned(
         &self,
         fingerprint: &KeyFingerprint,
         peer: PeerId,
         memorys: impl Fn(PeerId) -> bool,
         text: &str,
-    ) {
+    ) -> Option<LinkHandle> {
         let closing = {
             let live = self.live.lock();
             live.get(fingerprint)
@@ -982,14 +983,13 @@ impl LinkTable {
                 .filter(|p| p.path.full && p.peer.is_none_or(&memorys))
                 .map(|p| (p.path.handle.clone(), p.path.face))
         };
-        let Some((handle, face)) = closing else {
-            return;
-        };
+        let (handle, face) = closing?;
         // Marked before closing, so the dial loop that sees the close dials
         // again.
         self.relink.lock().insert(peer);
         tracing::info!(target: "face.quic", face = face.0, "{text}");
         handle.close(CloseReason::Enrolled, text);
+        Some(handle)
     }
 
     /// Whether `peer` is to be dialled again once.

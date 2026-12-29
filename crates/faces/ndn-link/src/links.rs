@@ -916,13 +916,16 @@ impl Links {
         // registration of its link ([`DialTurns`]): the dial that waited for another's turn and
         // finds that link up is the second of a pair made together, and the first stays. So does
         // a link that is up when a code's or the memory's dial comes to its turn, waited or not:
-        // those dial a device that has no link, and one came up during the handshake. The second is
+        // those dial a device that has no link, and one came up during the handshake; and one that
+        // is the dialling entry's own, made meanwhile by the memory's dial ([`Self::dials_for`]):
+        // it is in use, and the second would be no other. The second is
         // refused here, before its hello, so the device that accepted it never has the two to
         // choose between.
         let dial_turn = match origin {
             Origin::Dialed(id) => {
                 let (turn, waited) = self.dial_turns.take(peer_fp).await;
-                if (waited || !self.is_hosts(id)) && self.table.has_dialed_link(&peer_fp) {
+                let own = || self.table.link_to(id).is_some_and(|link| !link.is_closed());
+                if (waited || !self.is_hosts(id) || own()) && self.table.has_dialed_link(&peer_fp) {
                     hs.refuse(CloseReason::Replaced, ALREADY_LINKED);
                     return Err(NotLinked::refused_here(
                         CloseReason::Replaced,
@@ -990,7 +993,7 @@ impl Links {
             // A relay this device uses is told the namespaces it follows,
             // so that it routes their sync groups here (ndn-link.md §10).
             let relay = match origin {
-                Origin::Dialed(id) => Some(id),
+                Origin::Dialed(id) => Some(self.dials_for(id, &peer_fp)),
                 // Who it is is not known yet, and an entry for a revoked key may be one that counts for nothing.
                 Origin::Accepted if self.judge().revoked_key(&peer_fp).is_some() => None,
                 Origin::Accepted => self.peers.find(peer_fp, None),
@@ -1779,6 +1782,29 @@ impl Links {
         Err(last)
     }
 
+    /// The entry a dial made as `id`, which reached the device with key `key`, is made for: the host's for that device,
+    /// when it wants its link, and a code or the memory dials it. What the hello says is said once, so such a dial says
+    /// what the entry's own would: its link can then be the entry's, and nothing has to take its place while it is in
+    /// use.
+    fn dials_for(&self, id: PeerId, key: &KeyFingerprint) -> PeerId {
+        if self.is_hosts(id) {
+            return id;
+        }
+        // A record's name was proven with this key; a code's is what the code says.
+        let dialled = self.peers.get(id);
+        let named = dialled
+            .as_ref()
+            .filter(|p| p.remembered)
+            .and_then(|p| p.device.as_ref());
+        let named: Vec<&Name> = named.into_iter().collect();
+        self.hosts_entry(key, &named)
+            .filter(|owner| {
+                let entry = self.peers.get(*owner);
+                entry.is_some_and(|p| self.wants_link(*owner, &p, &self.ctl(*owner)))
+            })
+            .unwrap_or(id)
+    }
+
     /// Whether peer `id`'s link is to be made now: it has a path, it is a
     /// chosen relay (when it is one), and its mode says so.
     pub(crate) fn wants_link(&self, id: PeerId, peer: &PeerSpec, ctl: &PeerCtl) -> bool {
@@ -2002,6 +2028,8 @@ pub(crate) async fn dial_loop(links: Weak<Links>, id: PeerId, ctl: Arc<PeerCtl>)
     // The link of a dial of the same device made at the same time that this peer's dial gave
     // way to: it is this peer's link as well (the next turn of the loop keeps it).
     let mut sibling: Option<LinkHandle> = None;
+    // Nothing was dialled for this entry yet: a link its device has is older than the entry.
+    let mut new = true;
     loop {
         let Some(this) = links.upgrade() else { return };
         let cancel = this.cancel.clone();
@@ -2034,15 +2062,17 @@ pub(crate) async fn dial_loop(links: Weak<Links>, id: PeerId, ctl: Arc<PeerCtl>)
         let path = this.table.link_path(id);
         if let Some((handle, gone)) = path.map(|(h, gone)| (h, Some(gone))).or(adopted) {
             backoff.reset();
-            // Its mode turned off closed it, here or where the mode was set: not a drop.
+            // Its mode turned off closed it, here or where the mode was set: not a drop. Nor is it when it was another's
+            // link, closed below to be made again as this entry's.
+            let anothers = gone.is_none();
             let closed_here = this.keep(id, &ctl, &handle).await
-                || matches!(
-                    handle.closed().await,
-                    LinkError::RefusedHere {
-                        reason: CloseReason::Asleep,
-                        ..
+                || match handle.closed().await {
+                    LinkError::RefusedHere { reason, .. } => {
+                        reason == CloseReason::Asleep
+                            || (anothers && reason == CloseReason::Enrolled)
                     }
-                );
+                    _ => false,
+                };
             // A relay that closed its link saying it shuts down is not
             // there to redial: it counts as failed now, so the next relay
             // stands in at once while this one is dialled again with
@@ -2072,7 +2102,8 @@ pub(crate) async fn dial_loop(links: Weak<Links>, id: PeerId, ctl: Arc<PeerCtl>)
                 continue;
             }
             // A code's entry is over with its link, unless the link was closed to be made again.
-            if (!closed_here || codes) && !relink_once(&links, id) && one_shot {
+            let again = relink_once(&links, id);
+            if (!closed_here || codes) && !again && one_shot {
                 decided(&links, id, Next::Gone);
                 return;
             }
@@ -2120,6 +2151,22 @@ pub(crate) async fn dial_loop(links: Weak<Links>, id: PeerId, ctl: Arc<PeerCtl>)
             continue;
         }
 
+        let relink = format!(
+            "this device added the device of this link as its peer {}; it links again as that peer's link",
+            peer.label
+        );
+        // A link the device made before the host added this entry is not the entry's, and has to be made again. Now, as
+        // it is added: the device may keep refusing this entry's dial for its own link, and what the host does next goes
+        // over the link.
+        if std::mem::take(&mut new)
+            && this.is_hosts(id)
+            && let Some(key) = peer.key
+            && let Some(older) = this.table.relink_unowned(&key, id, |_| false, &relink)
+        {
+            sibling = Some(older);
+            continue;
+        }
+
         let turn = if ctl.take_staggered() {
             this.dial_turn().await
         } else {
@@ -2144,16 +2191,7 @@ pub(crate) async fn dial_loop(links: Weak<Links>, id: PeerId, ctl: Arc<PeerCtl>)
             // redials would close each other's links round after round.
             if !peer.remembered {
                 let memorys = |id| this.peers.get(id).is_some_and(|p| p.remembered);
-                this.table.relink_unowned(
-                    &key,
-                    id,
-                    memorys,
-                    &format!(
-                        "this device added the device of this link as its peer {}; it links again \
-                     as that peer's link",
-                        peer.label
-                    ),
-                );
+                this.table.relink_unowned(&key, id, memorys, &relink);
             }
             sibling = Some(handle);
             ctl.dialled(None);

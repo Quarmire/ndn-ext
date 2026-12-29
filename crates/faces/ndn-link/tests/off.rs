@@ -27,7 +27,9 @@ use ndn_link::{
 };
 use ndn_packet::Name;
 use ndn_packet::encode::{DataBuilder, InterestBuilder};
-use ndn_security::{Certificate, Keyring, SecurityManager, SecurityProfile, SignedTrustContext};
+use ndn_security::{
+    AdvertisedRelay, Certificate, Keyring, SecurityManager, SecurityProfile, SignedTrustContext,
+};
 use ndn_transport::{Face, FaceId};
 use parking_lot::Mutex;
 use tokio::net::UdpSocket;
@@ -76,6 +78,20 @@ impl Home {
             anchor,
             context: Arc::new(context),
         }
+    }
+
+    /// The next version of its trust context, which advertises `relay` at `endpoint`.
+    fn advertising(&self, relay: &Device, endpoint: SocketAddr) -> Arc<SignedTrustContext> {
+        let context = SignedTrustContext::hierarchical(self.name.clone())
+            .with_version(2)
+            .with_relays(vec![AdvertisedRelay {
+                device: relay.name.clone(),
+                key: Some(relay.key.0),
+                endpoints: vec![endpoint.to_string()],
+                preference: 0,
+            }]);
+        context.add_anchor(self.anchor.clone());
+        Arc::new(context)
     }
 
     /// The next version of its trust context, which revokes `device`'s key.
@@ -705,6 +721,99 @@ async fn the_memory_dials_no_standby_relay() {
     stays_unlinked(&bob, &second).await;
     first.links.shutdown().await.unwrap();
     until("the second stands in", || linked(&bob, &second)).await;
+}
+
+/// How `bob`'s host comes to list `hub` as its relay, at `endpoint`: it adds it, or his namespace advertises it.
+fn lists_relay(home: &Home, bob: &Device, hub: &Device, endpoint: SocketAddr, advertised: bool) {
+    if advertised {
+        let context = home.advertising(hub, endpoint);
+        bob.keyring.adopt_update(context).unwrap();
+        return;
+    }
+    bob.links.add_peer(PeerSpec {
+        key: Some(hub.key),
+        relay_use: Some(RelayUse {
+            source: RelaySource::User,
+            preference: 0,
+        }),
+        ..entry(hub, Some(endpoint), LinkMode::Always)
+    });
+}
+
+/// The link of `on` to `whom`, a relay it uses, stays the one it is for longer than a redial takes, and is the entry's.
+async fn keeps_its_relay_link(on: &Device, whom: &Device, what: &str) {
+    let (link, given) = (faces(on, whom), on.gate.given());
+    tokio::time::sleep(STAYS).await;
+    assert_eq!(faces(on, whom), link, "{what}: another link took its place");
+    assert_eq!(on.gate.given(), given, "{what}: another link came up");
+    let report = on.links.report();
+    // A device may have a row for each entry: the path is in that of its own.
+    let relay = report.links.iter().find(|l| l.relay.is_some());
+    let relay = relay.and_then(|l| l.peer).expect("the relay is listed");
+    assert!(is_the_hosts(on, relay), "{what}: {report:#?}");
+}
+
+/// A relay the host lists is dialled from memory as well. The memory's link is the relay's from its hello on, so the
+/// relay's own dial, which comes later, puts no other in its place: it is in use by then. Whichever was first, the
+/// memory's dial or the entry, and whether the host added the relay or a namespace advertises it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_memorys_link_to_a_listed_relay_is_not_replaced() {
+    for (advertised, listed_first) in [(false, true), (false, false), (true, true), (true, false)] {
+        let what = format!("advertised {advertised}, listed first {listed_first}");
+        let home = Home::new();
+        let hub = device(&home, "/node/hub", true, Vec::new()).await;
+        let bob = device(&home, "/member/bob", false, Vec::new()).await;
+        let (memorys, entrys) = (Slow::to(hub.addr).await, Slow::to(hub.addr).await);
+        let lists = || lists_relay(&home, &bob, &hub, entrys.addr, advertised);
+        if listed_first {
+            lists();
+            entrys.dialled().await;
+        }
+        remembers(&bob, &hub, memorys.addr);
+        memorys.dialled().await;
+        if !listed_first {
+            lists();
+            entrys.dialled().await;
+        }
+        memorys.let_through();
+        until("the memory's dial links", || linked(&bob, &hub)).await;
+        entrys.let_through();
+        keeps_its_relay_link(&bob, &hub, &what).await;
+    }
+}
+
+/// The memory's link was up before the host listed the relay: it told the relay nothing of what this device follows, so
+/// the relay's own dial takes its place, at once and once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_older_than_the_relays_entry_is_made_again_once() {
+    for advertised in [false, true] {
+        let home = Home::new();
+        let hub = device(&home, "/node/hub", true, Vec::new()).await;
+        let bob = device(&home, "/member/bob", false, Vec::new()).await;
+        remembers(&bob, &hub, hub.addr);
+        until("the memory links", || linked(&bob, &hub)).await;
+        let (before, given) = (faces(&bob, &hub), bob.gate.given());
+        lists_relay(&home, &bob, &hub, hub.addr, advertised);
+        until("the relay's own", || {
+            linked(&bob, &hub) && faces(&bob, &hub) != before
+        })
+        .await;
+        assert_eq!(bob.gate.given(), given + 1);
+        keeps_its_relay_link(&bob, &hub, &format!("advertised {advertised}")).await;
+    }
+}
+
+/// An entry the host made is the host's word though it says what to route while the device is not identified, as a
+/// code's does: turned off, the device has no link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hosts_entry_with_routes_for_a_stranger_turns_the_device_off() {
+    let (ann, bob) = two().await;
+    bob.links.add_peer(PeerSpec {
+        unidentified_routes: Some(Vec::new()),
+        ..entry(&ann, None, LinkMode::Off)
+    });
+    remembers(&bob, &ann, ann.addr);
+    stays_unlinked(&bob, &ann).await;
 }
 
 /// What the host wants and cannot dial itself is still linked from memory, as the host's own link.

@@ -330,8 +330,9 @@ impl Links {
             }
         }
         for a in advertised {
-            if current.iter().any(|(_, p)| same(p, &a)) || self.dismissed.lock().contains(&a.label)
-            {
+            // One a code or the memory dials is no word of the host's: the relay gets its entry beside it.
+            let listed = |(id, p): &(PeerId, Arc<PeerSpec>)| same(p, &a) && self.is_hosts(*id);
+            if current.iter().any(listed) || self.dismissed.lock().contains(&a.label) {
                 continue;
             }
             let Some(RelaySource::Namespace(ns)) = a.relay_use.as_ref().map(|u| u.source.clone())
