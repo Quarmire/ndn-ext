@@ -1211,7 +1211,7 @@ impl Judge<'_> {
         admitted.identities.is_empty()
             && !matches!(
                 admitted.enrollment,
-                Some(Enrollment::Introduction(_) | Enrollment::Departure(_))
+                Some(Enrollment::Introduction(_) | Enrollment::Departure(_) | Enrollment::News(..))
             )
             && admitted
                 .peer
@@ -1329,6 +1329,7 @@ impl Judge<'_> {
         let proven = match self.identify(key, hello, channel).await {
             Err(refusal)
                 if refusal.detail.is(code::ISSUER_REVOKED)
+                    || refusal.detail.is(code::KEY_REVOKED)
                     || refusal.detail.is(code::ROOT_COLLIDES) =>
             {
                 let ns = self.news_of(hello, &fingerprint, dialed);
@@ -1430,8 +1431,12 @@ impl Judge<'_> {
 
     /// The held namespace whose news a link with the device of `hello` may
     /// carry ([`Enrollment::News`]): it shows a certificate of a device there
-    /// that is valid now and not revoked itself, its key (`key`) isn't known
-    /// as a revoked one, and it is what the entry `peer` stands for, if any.
+    /// that is valid now, and it is what the entry `peer` stands for, if any.
+    /// A device revoked itself (or whose `key` is known as a revoked one) gets
+    /// them only if an issuer it shows is revoked too: a recovery cuts off
+    /// every device of the old authority, some by their keys. That it was made
+    /// by that issuer isn't checked: the news are public, and a stranger with
+    /// a key nobody revoked gets them as well.
     /// Or it shows none and has the key the entry has for that device: one
     /// that holds the newer version shows no certificate of an authority
     /// revoked there. Not over the dial of a code, which reaches whoever the
@@ -1443,14 +1448,16 @@ impl Judge<'_> {
         peer: Option<PeerId>,
     ) -> Option<Name> {
         let entry = peer.and_then(|id| self.peers.get(id));
-        if self.revoked_key(key).is_some()
-            || (entry.as_ref()).is_some_and(|e| {
-                e.unidentified_routes.is_some() || e.key.is_some_and(|expected| expected != *key)
-            })
-        {
+        if (entry.as_ref()).is_some_and(|e| {
+            e.unidentified_routes.is_some() || e.key.is_some_and(|expected| expected != *key)
+        }) {
             return None;
         }
-        let Some(shown) = hello.certificates.first() else {
+        let known_revoked = self.revoked_key(key).is_some();
+        let Some((shown, issuers)) = hello.certificates.split_first() else {
+            if known_revoked {
+                return None;
+            }
             let entry = entry.filter(|e| e.key.is_some())?;
             let ctx = self.keyring().held_for(entry.device.as_ref()?)?;
             return Some(ctx.namespace().clone()).filter(|ns| !ns.is_empty());
@@ -1459,7 +1466,13 @@ impl Judge<'_> {
         let ctx = self.keyring().held_for(&leaf.name)?;
         let ns = ctx.namespace().clone();
         parse_device_key(&ns, &leaf.name)?;
-        if ns.is_empty() || ctx.is_revoked(&leaf.name) || !leaf.is_valid_now() {
+        if ns.is_empty() || !leaf.is_valid_now() {
+            return None;
+        }
+        let of_revoked = |issuer: &Bytes| {
+            decode_with_data(issuer).is_ok_and(|(_, issuer)| ctx.is_revoked(&issuer.name))
+        };
+        if (known_revoked || ctx.is_revoked(&leaf.name)) && !issuers.iter().any(of_revoked) {
             return None;
         }
         let expected = entry.as_ref().and_then(|e| e.device.as_ref());
@@ -3800,23 +3813,34 @@ mod tests {
         }
     }
 
-    /// The news go to no device that is revoked itself, whatever it shows, nor in place of the
-    /// device an entry names.
+    /// The news go to a device revoked itself if its authority is revoked too, as a recovery does
+    /// it, and to no device removed for itself, nor in place of the device an entry names.
     #[tokio::test]
-    async fn a_revoked_device_and_one_in_anothers_place_get_no_news() {
+    async fn a_removed_device_and_one_in_anothers_place_get_no_news() {
         let a = namespace("/a", 10).await;
         let (phone, chain) = a.device("member", "phone", 21).await;
         let ca = || a.context().with_revocation(n("/a/CA/KEY/ca"));
         let certificate = decode_with_data(&chain[0]).unwrap().1;
-        let both = Arc::new(keyring_with(ca().with_revocation(certificate.key_name())));
-        let shown = Bare(Arc::clone(&both), None, Vec::new());
-        let known = Bare(both, Some(certificate), Vec::new());
-        for trust in [shown, known] {
-            let world = World::new(trust, Vec::new(), ServePolicy::Own);
-            let (judge, hello) = (world.judge(), hello(chain.clone()));
-            let refused = judge.decide(&phone, &hello, &CH, None).await;
-            let refused = refused.err().expect("a revoked device is refused");
-            assert_eq!(refused.reason, CloseReason::Revoked);
+        for (ctx, cut_off) in [(ca(), true), (a.context(), false)] {
+            let ctx = Arc::new(keyring_with(ctx.with_revocation(certificate.key_name())));
+            let shown = Bare(Arc::clone(&ctx), None, Vec::new());
+            let known = Bare(ctx, Some(certificate.clone()), Vec::new());
+            for trust in [shown, known] {
+                let world = World::new(trust, Vec::new(), ServePolicy::Own);
+                let judge = world.judge();
+                match judge.decide(&phone, &hello(chain.clone()), &CH, None).await {
+                    Ok(admitted) => {
+                        assert!(cut_off, "a removed device gets the news");
+                        let news = Some(Enrollment::News(n("/a"), None));
+                        assert_eq!(admitted.enrollment, news);
+                        assert!(!judge.rests_on_key(&admitted));
+                    }
+                    Err(refused) => {
+                        assert!(!cut_off, "{}", refused.detail.text);
+                        assert_eq!(refused.reason, CloseReason::Revoked);
+                    }
+                }
+            }
         }
         for entry in [spec(Some(THEIRS), None), spec(None, Some("/a/node/hub"))] {
             let trust = Bare(Arc::new(keyring_with(ca())), None, Vec::new());

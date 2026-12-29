@@ -1146,14 +1146,17 @@ impl Links {
             Some(Enrollment::News(..)) => dialed.is_none().then_some(&self.news_slots),
             _ => None,
         };
-        let mut reserved = slots.map(|slots| slots.reserve(remote.ip()));
+        // Who shows no certificate and gets the news is a device this one knows, and may be joining by a code: its link
+        // isn't given to another.
+        let yields = !theirs.certificates.is_empty();
+        let mut reserved = slots.map(|slots| slots.reserve(remote.ip(), yields));
         // Anybody may take the few slots for news. The joiner of an open code, whose key is known
         // here, does without the news then, and has what a stranger with a code has.
         if let (Some(Err(_)), Some(Enrollment::News(_, Some(surface)))) =
             (&reserved, &admitted.enrollment)
         {
             admitted.enrollment = Some(Enrollment::Introduction(surface.clone()));
-            reserved = Some(self.enrollment_slots.reserve(remote.ip()));
+            reserved = Some(self.enrollment_slots.reserve(remote.ip(), false));
         }
         let slot = match reserved {
             Some(reserved) => match reserved {
@@ -1430,13 +1433,19 @@ impl Links {
         }
         if matches!(admitted.enrollment, Some(Enrollment::News(..))) {
             let news = handle.clone();
+            // One this device dialled has no place to lose.
+            let lost = slot.as_ref().map(|slot| slot.lost()).unwrap_or_default();
             self.spawn(async move {
-                if tokio::time::timeout(NEWS_LIFE, news.closed())
-                    .await
-                    .is_err()
-                {
-                    let text = "a link for a trust context's news stays no longer; dial again";
-                    news.close(CloseReason::Idle, text);
+                tokio::select! {
+                    _ = news.closed() => {}
+                    () = lost.cancelled() => news.close(
+                        CloseReason::Busy,
+                        "another device asks for a trust context's news; dial again",
+                    ),
+                    () = tokio::time::sleep(NEWS_LIFE) => news.close(
+                        CloseReason::Idle,
+                        "a link for a trust context's news stays no longer; dial again",
+                    ),
                 }
             });
         }
