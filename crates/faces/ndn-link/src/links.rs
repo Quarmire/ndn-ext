@@ -1152,7 +1152,9 @@ impl Links {
             && !self.hosts_list(&admitted.fingerprint, &id.device)
         {
             let own = admitted.identities.iter().map(|id| id.device.clone());
-            admission.scope = Some(judge.dialled_scope(admitted.fingerprint, own.collect()));
+            let served = Arc::clone(&self.introductions);
+            let scope = judge.dialled_scope(admitted.fingerprint, own.collect(), served);
+            admission.scope = Some(scope);
         }
         if let Some(scope) = &mut admission.scope {
             scope.counts = Some(Arc::clone(&self.scope_counts));

@@ -167,10 +167,11 @@ pub trait Introductions: Send + Sync {
     }
 
     /// Whether a link this device dialled by a code, or dials again, carries
-    /// from its start only what the entries of its key give, and nothing once
-    /// there is none (ndn-link.md §8.10): so for collections, whose inviter is
-    /// a stranger until the join is done and again once it is over. By default
-    /// such a link carries everything.
+    /// nothing while its key has no entry (ndn-link.md §8.10): so for
+    /// collections, whose inviter is a stranger until the join is done and
+    /// again once it is over. By default such a link carries everything. What
+    /// one with an entry carries goes by the kinds of its entries, whatever
+    /// this says.
     fn narrows_dialled(&self) -> bool {
         false
     }
@@ -297,6 +298,11 @@ impl PairingCodes for ndn_namespace::pair::ca::Pairing {
 #[derive(Default)]
 pub(crate) struct Served {
     surface: RwLock<Option<Arc<dyn Introductions>>>,
+    /// The last surface that was not of collections: what a link to the
+    /// inviter of an old space carries for it, while collections are served
+    /// too.
+    #[cfg(feature = "collections")]
+    spaces: RwLock<Option<Arc<dyn Introductions>>>,
     /// Joins are to be served and aren't yet
     /// ([`LinkHints::expect_joins`](crate::LinkHints::expect_joins)).
     expects_joins: AtomicBool,
@@ -305,6 +311,19 @@ pub(crate) struct Served {
 impl Served {
     fn now(&self) -> Option<Arc<dyn Introductions>> {
         self.surface.read().clone()
+    }
+
+    fn set(&self, surface: Arc<dyn Introductions>) {
+        #[cfg(feature = "collections")]
+        if !surface.narrows_dialled() {
+            *self.spaces.write() = Some(Arc::clone(&surface));
+        }
+        *self.surface.write() = Some(surface);
+    }
+
+    #[cfg(feature = "collections")]
+    pub(crate) fn spaces(&self) -> Option<Arc<dyn Introductions>> {
+        self.spaces.read().clone()
     }
 
     #[cfg(feature = "collections")]
@@ -438,7 +457,7 @@ impl Links {
     /// this device's; links already up stay until they end. Call it once, on
     /// the device that makes offers.
     pub fn set_introductions(&self, surface: Arc<dyn Introductions>) {
-        *self.introductions.surface.write() = Some(surface);
+        self.introductions.set(surface);
     }
 
     /// This device runs its namespace's CA and makes pairing codes: while one is listed

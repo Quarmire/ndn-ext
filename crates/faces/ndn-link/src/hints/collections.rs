@@ -129,7 +129,6 @@ impl LinkHints {
                     },
                     until: None,
                 });
-                links.look_again(&KeyFingerprint(g.key));
             }
             Entry::Revoke { key, folder } => revoke(&links, KeyFingerprint(*key), folder),
             // The policy version that lets a person go, for their device to be

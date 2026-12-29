@@ -529,8 +529,8 @@ pub(crate) fn not_redialled(
 impl Links {
     /// Why the peer `device` of another person, which this device dialled
     /// once, isn't dialled again though it might be ([`not_redialled`]): its
-    /// links carry only what the entries of its key give
-    /// ([`Introductions::narrows_dialled`]), and there is none.
+    /// key has no entry, neither for a collection nor for an old space, and
+    /// its links carry nothing then ([`Introductions::narrows_dialled`]).
     pub(crate) fn no_entry(&self, key: &KeyFingerprint, device: &Name) -> Option<String> {
         let none = self.introductions.narrows_dialled()
             && !self.is_in_namespace_of(device)
@@ -550,7 +550,6 @@ impl Links {
     }
 
     /// The peer of `key` has a new entry: its redial looks again.
-    #[cfg(feature = "collections")]
     pub(crate) fn look_again(&self, key: &KeyFingerprint) {
         if let Some(memory) = self.memory.get() {
             memory.wake(key);

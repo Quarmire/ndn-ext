@@ -504,6 +504,7 @@ impl Links {
             // an earlier record no longer describes them.
             self.departures.remove(&key, &grant.folder);
             self.route_grant_groups(&key);
+            self.look_again(&key);
         }
         match replaced {
             Some((previous, How::Expired, true)) => {
@@ -903,6 +904,17 @@ fn is_chan_name_of(ns: &Name, name: &Name) -> bool {
         })
 }
 
+/// Whether `name` is `<device>/32=chan[/…]`: an ask for a live channel of
+/// `device`, or its session.
+#[cfg(feature = "collections")]
+fn is_live_of(device: &Name, name: &Name) -> bool {
+    name.has_prefix(device)
+        && name
+            .components()
+            .get(device.len())
+            .is_some_and(|c| c.typ == ndn_packet::tlv_type::KEYWORD && c.value.as_ref() == b"chan")
+}
+
 impl Judge<'_> {
     /// The names the link of the person holding `key` carries, judged at
     /// every packet in both directions (§8.7 rule 5) against the entries
@@ -966,43 +978,84 @@ impl Judge<'_> {
     }
 
     /// What the link this device dialled by a code to the device `own` of
-    /// another person carries: as a grant link, and with no entry for that key
-    /// only the names of that device, under which an ask goes, where the
-    /// surface says so ([`Introductions::narrows_dialled`], ndn-link.md §8.10)
-    /// or the key has an entry for a collection; else everything. Judged at
-    /// every packet: the entry is made after the link is up.
+    /// another person carries (ndn-link.md §8.10), by the entries of that key,
+    /// judged at every packet:
+    ///
+    /// - none: only the names of that device, under which an ask goes, where
+    ///   this device serves or expects collections
+    ///   ([`Introductions::narrows_dialled`]); else everything;
+    /// - for old spaces alone: everything;
+    /// - for a collection: as a grant link. With an old space beside it, that
+    ///   space's names too, and this device's own live channels.
     #[cfg(feature = "collections")]
-    pub(crate) fn dialled_scope(&self, key: KeyFingerprint, own: Vec<Name>) -> LinkScope {
+    pub(crate) fn dialled_scope(
+        &self,
+        key: KeyFingerprint,
+        own: Vec<Name>,
+        served: Arc<crate::introduce::Served>,
+    ) -> LinkScope {
         let narrows = {
-            let (table, surface) = (self.grants.clone(), self.introductions.clone());
+            let (table, served) = (self.grants.clone(), Arc::clone(&served));
             move || {
-                surface.as_ref().is_some_and(|s| s.narrows_dialled())
-                    || holds_collection(&table.live_entries(&key, SystemTime::now()))
+                let entries = table.live_entries(&key, SystemTime::now());
+                match entries.is_empty() {
+                    true => served.narrows_dialled(),
+                    false => holds_collection(&entries),
+                }
             }
         };
         let ended = {
-            let (table, narrows) = (self.grants.clone(), narrows.clone());
-            move || narrows() && !table.has_live(&key, SystemTime::now())
+            let (table, served) = (self.grants.clone(), Arc::clone(&served));
+            move || !table.has_live(&key, SystemTime::now()) && served.narrows_dialled()
         };
-        let when = |carries: NameFilter| -> NameFilter {
-            let (narrows, own) = (narrows.clone(), own.clone());
+        let own_live = {
+            let devices = self.own_devices();
+            move |name: &Name| devices.iter().any(|d| is_live_of(d, name))
+        };
+        // `taken`: Data the peer sends, which this device's own never is.
+        let of_spaces = |taken: bool| {
+            let (table, served) = (self.grants.clone(), Arc::clone(&served));
+            let own_live = own_live.clone();
+            move |name: &Name| {
+                let entries = table.live_entries(&key, SystemTime::now());
+                let mut spaces = entries
+                    .iter()
+                    .filter(|e| !is_collection(&e.folder))
+                    .peekable();
+                if spaces.peek().is_none() {
+                    return false;
+                }
+                let surface = served.spaces();
+                (!taken && own_live(name))
+                    || spaces.any(|e| {
+                        (!taken || e.role == GrantRole::Writer)
+                            && entry_carries(surface.as_ref(), e, name)
+                            && !beside_collections(e, name, taken)
+                    })
+            }
+        };
+        let when = |taken: bool, carries: NameFilter| -> NameFilter {
+            let (narrows, own, of_spaces) = (narrows.clone(), own.clone(), of_spaces(taken));
             Box::new(move |name: &Name| {
-                !narrows() || own.iter().any(|d| name.has_prefix(d)) || carries(name)
+                !narrows()
+                    || own.iter().any(|d| name.has_prefix(d))
+                    || carries(name)
+                    || of_spaces(name)
             })
         };
         LinkScope {
             receives: Carries::Everything,
             sends: Carries::Everything,
-            names: when(self.grant_names(key, own.clone())),
+            names: when(false, self.grant_names(key, own.clone())),
             rate: UNRATED,
             bandwidth: None,
             rated: Vec::new(),
             interests: None,
             answered: None,
             shared: None,
-            answers_in: Some(when(self.grant_pushes(key, own.clone()))),
+            answers_in: Some(when(true, self.grant_pushes(key, own.clone()))),
             interests_in: Some(InterestsIn {
-                names: when(self.grant_asks(key, own.clone()).names),
+                names: when(false, self.grant_asks(key, own.clone()).names),
                 by_hint: false,
             }),
             // Channel frames, which no name is judged for, stop with the last
@@ -1015,8 +1068,8 @@ impl Judge<'_> {
             counts: None,
             explain: format!(
                 "the link to key {key}, dialled by a code of another person, carries the names of \
-                 the collections that person let this device into and of their people, and else \
-                 only that device's own"
+                 the collections and spaces that person let this device into and of their people, \
+                 and else only that device's own"
             ),
         }
     }

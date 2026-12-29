@@ -1,6 +1,7 @@
 //! jl1–jl12 of ndn-rs join.md: collections over real links. Bob and Carol know only Alice's
 //! laptop, and link with nobody else.
 
+mod old;
 mod people;
 mod told;
 mod world;
