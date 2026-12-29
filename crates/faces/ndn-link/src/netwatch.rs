@@ -43,7 +43,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::links::Links;
 use crate::policy::{
-    ADDRESS_BURSTS_PER_MINUTE, ADDRESS_COALESCE, ADDRESS_POLL, ADDRESS_POLL_MIN,
+    ADDRESS_BURSTS_PER_MINUTE, ADDRESS_COALESCE, ADDRESS_POLL, ADDRESS_POLL_MIN, ADDRESS_POLL_TOLD,
     ADDRESS_REMOVAL_PERSISTS,
 };
 use crate::table::Gone;
@@ -52,8 +52,9 @@ use crate::table::Gone;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AddressWatch {
     /// How often the addresses are read (at least [`ADDRESS_POLL_MIN`], a
-    /// second); on Linux a netlink subscription tells sooner. Five seconds by
-    /// default.
+    /// second). Five seconds by default. While the kernel tells of changes to
+    /// them ([`AddressSource::kernel_tells`]) they are read when it does, and
+    /// otherwise each [`ADDRESS_POLL_TOLD`] at most.
     pub poll: Duration,
     /// Watch at all. On by default; off, a host calls
     /// [`Links::network_changed`] itself.
@@ -82,6 +83,14 @@ pub trait AddressSource: Send + Sync + 'static {
     /// at: not loopback, not link-local, and none that is about to go (a
     /// deprecated or temporary one) where the host can tell.
     fn addresses(&self) -> Vec<IpAddr>;
+
+    /// Whether these are the addresses of this machine's interfaces, so that the
+    /// kernel tells of every change to them: they are then read when it does
+    /// (Linux), not at every poll. `false` by default: a source with a set of
+    /// its own changes without the kernel's knowledge.
+    fn kernel_tells(&self) -> bool {
+        false
+    }
 }
 
 /// The addresses of this device's interfaces that are up, loopback and
@@ -95,6 +104,10 @@ pub trait AddressSource: Send + Sync + 'static {
 pub struct InterfaceAddresses;
 
 impl AddressSource for InterfaceAddresses {
+    fn kernel_tells(&self) -> bool {
+        true
+    }
+
     fn addresses(&self) -> Vec<IpAddr> {
         let unsettled = unsettled_v6();
         crate::candidates::interfaces()
@@ -389,6 +402,18 @@ impl Notices {
         std::future::pending().await
     }
 
+    /// How long until the addresses are read without a notice; `tells`: the
+    /// kernel tells of every change to them, which it does while the
+    /// subscription is open.
+    fn poll(&self, poll: Duration, tells: bool) -> Duration {
+        #[cfg(target_os = "linux")]
+        if tells && self.netlink.is_some() {
+            return poll.max(ADDRESS_POLL_TOLD);
+        }
+        let _ = tells;
+        poll
+    }
+
     /// Throw away what queued up while the watcher waited.
     fn drain(&self) {
         #[cfg(target_os = "linux")]
@@ -457,6 +482,7 @@ async fn address_loop(
     source: Arc<dyn AddressSource>,
     stop: CancellationToken,
 ) {
+    let tells = source.kernel_tells();
     let mut notices = Notices::open();
     let mut reader = Reader { source, last: None };
     let mut bursts = Bursts::default();
@@ -481,7 +507,7 @@ async fn address_loop(
                 Ok(()) => Woke::Notice,
                 Err(e) => Woke::Broken(e),
             },
-            () = tokio::time::sleep(poll) => Woke::Poll,
+            () = tokio::time::sleep(notices.poll(poll, tells)) => Woke::Poll,
             () = until(due_at) => Woke::Poll,
         };
         match woke {
@@ -567,7 +593,9 @@ mod netlink {
     }
 
     impl Subscription {
-        /// Subscribe to IPv4 and IPv6 address changes; `Err` says why where
+        /// Subscribe to IPv4 and IPv6 address changes, and to those of the
+        /// interfaces: one that goes down keeps its IPv4 addresses, and no
+        /// address notice says that they lead nowhere. `Err` says why where
         /// the system does not allow it (the poll goes on alone).
         #[allow(unsafe_code)] // `AsyncFd` has no safe constructor.
         pub(super) fn open() -> io::Result<Self> {
@@ -578,7 +606,9 @@ mod netlink {
                 SockProtocol::NetlinkRoute,
             )
             .map_err(io::Error::from)?;
-            let groups = (nix::libc::RTMGRP_IPV4_IFADDR | nix::libc::RTMGRP_IPV6_IFADDR) as u32;
+            let groups = (nix::libc::RTMGRP_LINK
+                | nix::libc::RTMGRP_IPV4_IFADDR
+                | nix::libc::RTMGRP_IPV6_IFADDR) as u32;
             bind(fd.as_raw_fd(), &NetlinkAddr::new(0, groups)).map_err(io::Error::from)?;
             // SAFETY: the `AsyncFd` owns the open descriptor, and nothing replaces or closes
             // it before the `AsyncFd` is dropped.

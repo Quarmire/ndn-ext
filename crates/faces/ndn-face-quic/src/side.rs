@@ -1068,8 +1068,9 @@ async fn side_writer(side: Arc<SideCarrier>) {
 }
 
 /// Empty the link's record pool of what no record has used, for the life of the link: a
-/// timer of its own, not the reader's, since the buffers of the last frames come back after
-/// the reader has stopped (the peer finished its stream, the link stopped carrying, the
+/// timer of its own, running while the pool holds any, not the reader's, since the buffers of
+/// the last frames come back after the reader has stopped (the peer finished its stream, the
+/// link stopped carrying, the
 /// reader is held up handing a frame on) and nothing else would free them. When the link
 /// ends the pool is **closed**: a buffer still held in a frame (the heap keeps one for its
 /// checkpoint) comes back after the end, and with no timer left it would sit in the pool for
@@ -1077,7 +1078,10 @@ async fn side_writer(side: Arc<SideCarrier>) {
 async fn side_pool_sweeper(side: Arc<SideCarrier>) {
     loop {
         tokio::select! {
-            () = tokio::time::sleep(SWEEP_EVERY) => {
+            () = async {
+                side.record_pool.holds_idle().await;
+                tokio::time::sleep(SWEEP_EVERY).await;
+            } => {
                 side.record_pool.sweep();
             }
             _ = side.connection.closed() => {

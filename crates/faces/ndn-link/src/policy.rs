@@ -17,9 +17,12 @@ pub const MESSAGE_DEADLINE: Duration = Duration::from_secs(10);
 /// its two messages, so two dials that began together are registered within it.
 pub const DIAL_RACE_WINDOW: Duration = MESSAGE_DEADLINE;
 /// How often the address watcher reads the interface addresses when the
-/// host does not say (§17D.3); on Linux a netlink subscription tells at once
-/// and the poll is the backstop.
+/// host does not say (§17D.3), where nothing tells it of a change.
 pub const ADDRESS_POLL: Duration = Duration::from_secs(5);
+/// How often it reads them at most where the kernel tells of a change
+/// ([`AddressSource::kernel_tells`](crate::AddressSource::kernel_tells)): the
+/// backstop of the netlink subscription.
+pub const ADDRESS_POLL_TOLD: Duration = Duration::from_secs(300);
 /// The shortest poll interval the address watcher takes.
 pub const ADDRESS_POLL_MIN: Duration = Duration::from_secs(1);
 /// A change of the device's addresses is acted on this long after the

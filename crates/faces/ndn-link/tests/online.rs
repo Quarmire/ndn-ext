@@ -1673,6 +1673,55 @@ async fn a_burst_of_netlink_notices_costs_one_read_per_window() {
     );
 }
 
+/// Where the kernel tells of every change, the addresses are read when it does
+/// and not at the poll: an address that comes, and an interface that goes down
+/// and keeps its address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_interfaces_are_read_when_the_kernel_says_so_and_not_at_the_poll() {
+    if !in_a_namespace("the_interfaces_are_read_when_the_kernel_says_so_and_not_at_the_poll") {
+        return;
+    }
+    ip(&["link", "set", "lo", "up"], None);
+    /// The interfaces, with the reads counted and the last one kept.
+    #[derive(Default)]
+    struct Interfaces(AtomicUsize, parking_lot::Mutex<Vec<IpAddr>>);
+    impl AddressSource for Interfaces {
+        fn addresses(&self) -> Vec<IpAddr> {
+            let read = ndn_link::InterfaceAddresses.addresses();
+            *self.1.lock() = read.clone();
+            self.0.fetch_add(1, Ordering::SeqCst);
+            read
+        }
+        fn kernel_tells(&self) -> bool {
+            true
+        }
+    }
+    let source = Arc::new(Interfaces::default());
+    let home = Home::new();
+    let alice = dev(&home, "alice", 1, "127.0.0.2:0", Vec::new()).await;
+    alice.links.watch_addresses_from(
+        AddressWatch {
+            poll: Duration::from_secs(1),
+            enabled: true,
+            ..watching(Duration::from_secs(1))
+        },
+        Arc::clone(&source) as _,
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before = source.0.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let polled = source.0.load(Ordering::SeqCst) - before;
+    assert_eq!(polled, 0, "reads with nothing changed");
+
+    let here: IpAddr = "10.1.0.1".parse().unwrap();
+    ip(&["addr", "add", "10.1.0.1/32", "dev", "lo"], None);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(source.1.lock().contains(&here), "it was not seen to come");
+    ip(&["link", "set", "lo", "down"], None);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!source.1.lock().contains(&here), "nor to go");
+}
+
 /// Informational (M2): deprecated IPv6 addresses (preferred lifetime 0) are
 /// no part of the set the default source reads; the preferred ones are.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
