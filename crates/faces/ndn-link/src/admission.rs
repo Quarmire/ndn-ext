@@ -1497,7 +1497,10 @@ impl Judge<'_> {
                 interests: None,
                 answered: None,
                 shared: None,
-                answers_in: Some(Box::new(move |name: &Name| in_dialled(&answered, name))),
+                answers_in: Some(ndn_face_quic::AnswersIn {
+                    names: Box::new(move |name: &Name| in_dialled(&answered, name)),
+                    asked: false,
+                }),
                 interests_in: Some(ndn_face_quic::InterestsIn {
                     names: Box::new(move |name: &Name| allowed.iter().any(|d| name.has_prefix(d))),
                     by_hint: false,
@@ -1638,10 +1641,12 @@ impl Judge<'_> {
                             interests,
                             answered,
                             shared: Some(shared),
-                            answers_in: admitted
-                                .grant
-                                .as_ref()
-                                .map(|grant| self.grant_pushes(grant.key, own.clone())),
+                            answers_in: admitted.grant.as_ref().map(|grant| {
+                                ndn_face_quic::AnswersIn {
+                                    names: self.grant_pushes(grant.key, own.clone()),
+                                    asked: false,
+                                }
+                            }),
                             interests_in: admitted
                                 .grant
                                 .as_ref()
@@ -1813,9 +1818,14 @@ impl Judge<'_> {
                         interests: Some(NEWS_INTERESTS),
                         answered: None,
                         shared: None,
-                        answers_in: Some(Box::new(move |name: &Name| {
-                            name.has_prefix(&taken) && !name.has_prefix(&pointer)
-                        })),
+                        // Asked for over it, it is refused here at once: what
+                        // looks for a newer version goes on by name then.
+                        answers_in: Some(ndn_face_quic::AnswersIn {
+                            names: Box::new(move |name: &Name| {
+                                name.has_prefix(&taken) && !name.has_prefix(&pointer)
+                            }),
+                            asked: true,
+                        }),
                         interests_in: None,
                         counts: None,
                         narrowing: None,
@@ -3718,7 +3728,9 @@ mod tests {
                 assert!(!admission.channel.carry);
                 let scope = admission.scope.expect("bounded");
                 let news = rdr_prefix(&n("/a"));
-                let taken = scope.answers_in.as_ref().expect("bounded");
+                let within = scope.answers_in.as_ref().expect("bounded");
+                assert!(within.asked);
+                let taken = &within.names;
                 for version in [
                     news.clone().append_version(9),
                     n("/a/32=trust-context/32=sync/x/seg=9"),
@@ -5780,7 +5792,8 @@ mod tests {
             .await
             .expect("the entries serve bob");
         let scope = judge.admission_for(&admitted).scope.expect("a scope");
-        let (names, pushes) = (scope.names, scope.answers_in.expect("pushes are judged"));
+        let pushes = scope.answers_in.expect("pushes are judged");
+        let (names, pushes) = (scope.names, pushes.names);
         let narrowing = scope.narrowing.expect("a grant link narrows in place");
         assert!(!(narrowing.when)(), "entries stand");
 
@@ -6344,6 +6357,7 @@ mod tests {
             .expect("the peer's Interests are judged")
             .names;
         let answers = scope.answers_in.expect("the peer's answers are judged");
+        let answers = answers.names;
         let held = n("/a/member/laptop/32=held/x");
         let own_name = n("/b/member/phone/32=seal/x");
         let other = n("/c/private");

@@ -592,8 +592,9 @@ pub struct LinkScope {
     /// When set, an answer (Data or Nack) the peer sends is carried only
     /// within it, besides being within `names`: a peer whose Interests go
     /// everywhere may answer for some names only. What this side sends is
-    /// judged by `names` alone.
-    pub answers_in: Option<NameFilter>,
+    /// judged by `names` alone, unless it asks within it only
+    /// ([`AnswersIn::asked`]).
+    pub answers_in: Option<AnswersIn>,
     /// When set, an Interest the peer sends is carried only within it,
     /// besides being within `names`: a link whose names are wide (the names
     /// this side's own Interests go out under) may let the peer ask for some
@@ -605,6 +606,17 @@ pub struct LinkScope {
     /// Where this link counts what it drops for rate and Nacks, with the
     /// host's other links.
     pub counts: Option<Arc<ScopeCounts>>,
+}
+
+/// Which answers the peer sends a scope carries ([`LinkScope::answers_in`]).
+pub struct AnswersIn {
+    /// An answer of a name within it is carried.
+    pub names: NameFilter,
+    /// Whether this side also asks for names within it only: an Interest of
+    /// another is Nacked at once here, for its answer would not be taken and
+    /// whoever asks would wait for it. Set only where every answer to such an
+    /// Interest is outside `names` too, not just one of its name.
+    pub asked: bool,
 }
 
 /// Which Interests the peer sends a scope carries ([`LinkScope::interests_in`]).
@@ -906,7 +918,7 @@ impl ScopeState {
             self.carries(|n| n.receives, self.scope.receives),
             &self.inbound,
             interests_in,
-            self.scope.answers_in.as_deref(),
+            self.scope.answers_in.as_ref().map(|within| &*within.names),
         )
     }
 
@@ -983,6 +995,19 @@ impl ScopeState {
                     }
             )
         );
+        if let Some(Packet::Network {
+            kind: Kind::Interest,
+            name,
+            whole,
+            ..
+        }) = &packet
+            && let Some(within) = self.scope.answers_in.as_ref().filter(|a| a.asked)
+            && !(within.names)(name)
+        {
+            self.note_drop("an Interest whose answer is not taken", Some(name));
+            let nack = whole.clone().map(|i| (NackReason::NoRoute, i));
+            return Judged::Drop(nack);
+        }
         let name = match &packet {
             Some(Packet::Network { name, .. }) if self.scope.answered.is_some() => {
                 Some(name.clone())
@@ -1327,7 +1352,10 @@ mod tests {
             answered: None,
             shared: None,
             explain: "test".into(),
-            answers_in: Some(Box::new(move |n: &Name| n.has_prefix(&own))),
+            answers_in: Some(AnswersIn {
+                names: Box::new(move |n: &Name| n.has_prefix(&own)),
+                asked: false,
+            }),
             interests_in: None,
             narrowing: None,
             counts: None,
@@ -1353,6 +1381,29 @@ mod tests {
             Judged::Pass,
             "what this side sends is not held to answers_in"
         );
+        assert_eq!(
+            s.sending(&lp(&interest("/bob/32=sync/probe"))),
+            Judged::Pass
+        );
+    }
+
+    /// Where this side asks for what it takes only, an Interest whose answer would be dropped is
+    /// Nacked here, and nobody waits for it.
+    #[test]
+    fn an_interest_whose_answer_is_not_taken_is_nacked_at_once() {
+        let pointer: Name = "/home/CA/newest".parse().unwrap();
+        let mut s = scope(Carries::Everything, Carries::Everything);
+        s.scope.answers_in = Some(AnswersIn {
+            names: Box::new(move |n: &Name| !n.has_prefix(&pointer)),
+            asked: true,
+        });
+        let lp = |p: &Bytes| ndn_packet::lp::encode_lp_packet(p);
+        let asked = interest("/home/CA/newest");
+        let nacked = Judged::Drop(Some((NackReason::NoRoute, asked.clone())));
+        assert_eq!(s.sending(&lp(&asked)), nacked);
+        assert_eq!(s.sending(&lp(&interest("/home/CA/9"))), Judged::Pass);
+        assert_eq!(s.sending(&lp(&data("/home/CA/newest/1", 10))), Judged::Pass);
+        assert_eq!(s.received(&lp(&asked)), Judged::Pass, "the peer may ask");
     }
 
     /// A scope with `interests_in` carries the peer's Interests only within
@@ -1378,7 +1429,10 @@ mod tests {
             answered: None,
             shared: None,
             explain: "test".into(),
-            answers_in: Some(Box::new(move |n: &Name| n.has_prefix(&asked_in))),
+            answers_in: Some(AnswersIn {
+                names: Box::new(move |n: &Name| n.has_prefix(&asked_in)),
+                asked: false,
+            }),
             interests_in: Some(InterestsIn {
                 names: Box::new(move |n: &Name| n.has_prefix(&own_in)),
                 by_hint: false,

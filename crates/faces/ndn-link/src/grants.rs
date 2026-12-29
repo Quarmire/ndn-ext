@@ -455,7 +455,8 @@ impl Links {
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,
-                    () = grants.inner.wake.notified() => continue,
+                    // A notice never skips what is due.
+                    () = grants.inner.wake.notified() => {}
                     () = sleep => {}
                 }
                 let Some(links) = weak.upgrade() else { return };
@@ -1062,7 +1063,10 @@ impl Judge<'_> {
             interests: None,
             answered: None,
             shared: None,
-            answers_in: Some(when(true, self.grant_pushes(key, own.clone()))),
+            answers_in: Some(ndn_face_quic::AnswersIn {
+                names: when(true, self.grant_pushes(key, own.clone())),
+                asked: false,
+            }),
             interests_in: Some(InterestsIn {
                 names: when(false, self.grant_asks(key, own.clone()).names),
                 by_hint: false,
