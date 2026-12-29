@@ -482,12 +482,13 @@ impl Links {
     pub fn grant(&self, grant: Grant) {
         let key = grant.key;
         let now = SystemTime::now();
-        let replaced = {
+        let (first, replaced) = {
             let mut state = self.grants.inner.state.lock();
+            let first = !state.live.contains_key(&key);
             state
                 .ended
                 .retain(|e| !(e.key == key && e.folder == grant.folder));
-            if grant.over(now) {
+            let replaced = if grant.over(now) {
                 // Granted already over: it ends what it replaces.
                 let previous = state.remove(&key, &grant.folder);
                 state.end(&grant, How::Expired);
@@ -497,7 +498,8 @@ impl Links {
                 previous
                     .filter(|p| p.namespaces != grant.namespaces)
                     .map(|p| (p, How::Replaced, false))
-            }
+            };
+            (first, replaced)
         };
         self.grants.inner.wake.notify_one();
         if !grant.over(now) {
@@ -506,6 +508,10 @@ impl Links {
             self.departures.remove(&key, &grant.folder);
             self.route_grant_groups(&key);
             self.look_again(&key);
+            // With an entry before this one the device had this one's too, and served it.
+            if first {
+                self.relink_joined(&key);
+            }
         }
         match replaced {
             Some((previous, How::Expired, true)) => {

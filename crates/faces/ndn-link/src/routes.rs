@@ -69,7 +69,7 @@ pub(crate) fn routes_for(
         }
         // Behind every other route of the namespace: the link answers for its
         // trust context alone, and refuses the rest at once.
-        Some(Enrollment::News(ns)) => {
+        Some(Enrollment::News(ns, _)) => {
             return vec![Route {
                 prefix: ns.clone(),
                 cost: JOINED_ROUTE_COST,

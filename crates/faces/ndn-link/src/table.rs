@@ -143,6 +143,8 @@ struct LivePath {
     terms: Vec<Terms>,
     /// [`Registration::by_key`].
     by_key: bool,
+    /// [`Registration::by_code`].
+    by_code: bool,
     /// The CA endpoints it routes toward the peer, by the CA key the peer
     /// proved: a revocation of their certificates ends those routes.
     ca: Vec<CaHolding>,
@@ -224,6 +226,8 @@ pub(crate) struct Registration {
     pub(crate) terms: Vec<Terms>,
     /// Nothing but its key holds the link up ([`Judge::rests_on_key`](crate::admission::Judge::rests_on_key)).
     pub(crate) by_key: bool,
+    /// A code's dial made it, and it was not made again since.
+    pub(crate) by_code: bool,
     /// The devices it proved to be in namespaces held here, whether or not they admitted the link: what the host's word
     /// on a device is looked up by.
     pub(crate) devices: Vec<Name>,
@@ -384,6 +388,7 @@ impl LinkTable {
             identities: link.identities,
             terms: link.terms,
             by_key: link.by_key,
+            by_code: link.by_code,
             ca: link.ca,
             grant: link.grant,
         };
@@ -916,6 +921,27 @@ impl LinkTable {
         });
     }
 
+    /// The peer whose link to `fingerprint` a code's dial made, and which has shown
+    /// this device to be the one dialled.
+    pub(crate) fn proven_code_dial(&self, fingerprint: &KeyFingerprint) -> Option<PeerId> {
+        let live = self.live.lock();
+        let path = live.get(fingerprint)?.link()?;
+        (path.by_code && !path.identities.is_empty()).then_some(path.peer)?
+    }
+
+    /// The join by whose code this device dialled `peer` is through: close the
+    /// link and mark the peer to be dialled again, so that the device admits
+    /// this one by what the join gave it.
+    pub(crate) fn relink_joined(&self, peer: PeerId) {
+        self.relink_where(|_, path| {
+            (path.by_code && path.peer == Some(peer)).then(|| {
+                "this device joined by the code it dialled this link for; it links again as what \
+                 the join made it"
+                    .to_string()
+            })
+        });
+    }
+
     /// Close the link path of each link `why` gives a reason for, with
     /// [`CloseReason::Enrolled`], marking its peer to be dialled again.
     fn relink_where(&self, why: impl Fn(&LiveLink, &LivePath) -> Option<String>) {
@@ -1407,6 +1433,7 @@ mod tests {
                 },
                 terms: vec![Terms::default(); identities.len()],
                 by_key: identities.is_empty(),
+                by_code: false,
                 identities,
                 grant: None,
                 ca: Vec::new(),

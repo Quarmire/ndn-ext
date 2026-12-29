@@ -304,6 +304,36 @@ async fn jl5_let_go() {
     until("her link closes", LONG, async || !laptop.linked(carol.key)).await;
 }
 
+/// Who left the only collection the two shared and is let in again: he holds her namespace from the first time, so nothing
+/// is adopted that would have the code's link made again.
+#[tokio::test(flavor = "multi_thread")]
+async fn who_left_and_joins_again_hears_at_once() {
+    let w = World::new().await;
+    let laptop = w.device("/alice", "laptop").await;
+    let p = laptop.collection("photos", false).await;
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Write).await;
+    bob.gets(&laptop.write(&p, "one").await, SOON).await;
+    for round in ["two", "three"] {
+        bob.joins.leave(&p).await.unwrap();
+        until("apart", LONG, async || {
+            !laptop.linked(bob.key) && !bob.linked(laptop.key)
+        })
+        .await;
+        bob.join(&laptop.code(&p, Role::Write).await).await;
+        bob.gets(&laptop.write(&p, round).await, SOON).await;
+        laptop.gets(&bob.write(&p, round).await, SOON).await;
+        let at_hers = laptop.links.report();
+        let link = at_hers.links.iter().find(|l| l.key == Some(bob.key));
+        assert_eq!(link.unwrap().device, Some(bob.name()), "who he is to her");
+    }
+    // The next code of hers finds a full link, which stays.
+    let up = (laptop.face(bob.key), bob.face(laptop.key));
+    let more = laptop.collection("letters", false).await;
+    bob.join(&laptop.code(&more, Role::Write).await).await;
+    bob.gets(&laptop.write(&more, "a letter").await, SOON).await;
+    assert_eq!((laptop.face(bob.key), bob.face(laptop.key)), up);
+}
+
 /// Something of `dev`'s own that anyone with a full link could read by name.
 async fn own_note(dev: &Dev) -> Name {
     let own = dev.collection("own", true).await;

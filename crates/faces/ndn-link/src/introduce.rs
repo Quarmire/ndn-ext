@@ -665,6 +665,25 @@ impl Links {
         );
     }
 
+    /// This device joined by a code of the device with `key`, which has no other entry here. That
+    /// device took the code's dial for a stranger's, on an introduction link, and what the join
+    /// changed there says nothing to a link that is up; this device cannot tell from its side. So
+    /// the link is made again, now with the full hello, unless an adoption had it made again
+    /// before ([`relink_identified`](Self::relink_identified)). Not to a party that has shown no
+    /// certificate of the device dialled: to it this device goes on saying nothing.
+    pub(crate) fn relink_joined(&self, key: &KeyFingerprint) {
+        let Some(peer) = self.table.proven_code_dial(key) else {
+            return;
+        };
+        // Before the link closes, so the dial that follows sends it.
+        self.first_contacts.lock().remove(&peer);
+        // The link may be the host's entry's, which was never a code's.
+        if self.introduced.lock().contains_key(&peer) {
+            self.relinked.lock().insert(peer);
+        }
+        self.table.relink_joined(peer);
+    }
+
     /// Judge the first contact `id` by the hello its party sent, when this
     /// device holds the namespace of the device it was dialled for (else, or
     /// with no hello yet, nothing): on every link made of it and on every

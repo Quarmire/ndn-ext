@@ -1136,7 +1136,7 @@ impl Links {
                 Enrollment::Relay(..) | Enrollment::Introduction(_) | Enrollment::Departure(_),
             ) => Some(&self.enrollment_slots),
             // One this device dialled is asked for by nobody else.
-            Some(Enrollment::News(_)) => dialed.is_none().then_some(&self.news_slots),
+            Some(Enrollment::News(..)) => dialed.is_none().then_some(&self.news_slots),
             _ => None,
         };
         let slot = match slots {
@@ -1221,7 +1221,7 @@ impl Links {
         let handle = link.handle;
         let peer_enrollment = link.peer_verdict.enrollment_link.unwrap_or_default();
         let mut enrolling = peer_enrollment.clone();
-        if let Some(Enrollment::Device(ns) | Enrollment::News(ns)) = &admitted.enrollment
+        if let Some(Enrollment::Device(ns) | Enrollment::News(ns, _)) = &admitted.enrollment
             && !enrolling.contains(ns)
         {
             enrolling.push(ns.clone());
@@ -1245,7 +1245,7 @@ impl Links {
             (Some(i), Some(p))
                 if p.relay_use.is_some()
                     && kind == PathKind::Link
-                    && !matches!(admitted.enrollment, Some(Enrollment::News(_))) =>
+                    && !matches!(admitted.enrollment, Some(Enrollment::News(..))) =>
             {
                 Some(RelayRoutes {
                     namespaces: self.judge().relay_routed_namespaces(p),
@@ -1308,7 +1308,7 @@ impl Links {
             told,
             enrolling: enrolling.clone(),
             news: match &admitted.enrollment {
-                Some(Enrollment::News(ns)) => Some(ns.clone()),
+                Some(Enrollment::News(ns, _)) => Some(ns.clone()),
                 _ => None,
             },
             path: LinkPath {
@@ -1408,7 +1408,7 @@ impl Links {
                 self.ctl(owner).poke();
             }
         }
-        if matches!(admitted.enrollment, Some(Enrollment::News(_))) {
+        if matches!(admitted.enrollment, Some(Enrollment::News(..))) {
             let news = handle.clone();
             self.spawn(async move {
                 if tokio::time::timeout(NEWS_LIFE, news.closed())
@@ -1682,7 +1682,7 @@ impl Links {
                  certificate in {ns}, so it cannot confirm the device there yet. Enroll it; \
                  the link is made again as a full link then"
             ),
-            Some(Enrollment::News(ns)) => tracing::warn!(
+            Some(Enrollment::News(ns, _)) => tracing::warn!(
                 target: "face.quic",
                 face = face.0,
                 "linked to {peer} for the trust context of {ns} alone: its certificate doesn't hold \

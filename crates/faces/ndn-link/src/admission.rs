@@ -290,8 +290,11 @@ pub(crate) enum Enrollment {
     /// the recovered device's of one the others don't know). The link
     /// carries the namespace's trust context, both ways, and nothing else.
     /// It admits nobody: whoever has the old authority's key can show such a
-    /// certificate for any device, so it neither enrolls nor renews.
-    News(Name),
+    /// certificate for any device, so it neither enrolls nor renews. The peer
+    /// may as well be the joiner of an open offer, whose first contact shows
+    /// nothing though its key is known here: while one is open, a link it
+    /// dialled carries the introduction's surface too.
+    News(Name, Option<crate::introduce::Surface>),
 }
 
 pub(crate) struct Admitted {
@@ -333,13 +336,18 @@ pub(crate) struct Admitted {
 
 impl Admitted {
     /// A link for `ns`'s trust context alone ([`Enrollment::News`]).
-    fn for_news(fingerprint: KeyFingerprint, peer: Option<PeerId>, ns: Name) -> Self {
+    fn for_news(
+        fingerprint: KeyFingerprint,
+        peer: Option<PeerId>,
+        ns: Name,
+        introductions: Option<crate::introduce::Surface>,
+    ) -> Self {
         Self {
             fingerprint,
             identities: Vec::new(),
             proved: Vec::new(),
             peer,
-            enrollment: Some(Enrollment::News(ns)),
+            enrollment: Some(Enrollment::News(ns, introductions)),
             quota: None,
             quotas: Vec::new(),
             grant: None,
@@ -1305,15 +1313,17 @@ impl Judge<'_> {
         dialed: Option<PeerId>,
     ) -> Result<Admitted, Refusal> {
         let fingerprint = key.fingerprint();
+        let for_news = |peer: Option<PeerId>, ns: Name| {
+            let introductions = dialed.is_none().then(|| self.open_introductions());
+            Admitted::for_news(fingerprint, peer, ns, introductions.flatten())
+        };
         let proven = match self.identify(key, hello, channel).await {
             Err(refusal)
                 if refusal.detail.is(code::ISSUER_REVOKED)
                     || refusal.detail.is(code::ROOT_COLLIDES) =>
             {
                 let ns = self.news_of(hello, &fingerprint, dialed);
-                return ns
-                    .map(|ns| Admitted::for_news(fingerprint, dialed, ns))
-                    .ok_or(refusal);
+                return ns.map(|ns| for_news(dialed, ns)).ok_or(refusal);
             }
             proven => proven?,
         };
@@ -1351,7 +1361,7 @@ impl Judge<'_> {
             && !hello.certificates.is_empty()
             && let Some(ns) = self.news_of(hello, &fingerprint, None)
         {
-            return Ok(Admitted::for_news(fingerprint, None, ns));
+            return Ok(for_news(None, ns));
         }
         let identities = if proven.identities.is_empty() {
             Err(proven.why)
@@ -1381,9 +1391,7 @@ impl Judge<'_> {
             None => match decide_identified(self, fingerprint, identities, peer, dialed) {
                 Err(refusal) if unproven => {
                     let ns = self.news_of(hello, &fingerprint, peer);
-                    return ns
-                        .map(|ns| Admitted::for_news(fingerprint, peer, ns))
-                        .ok_or(refusal);
+                    return ns.map(|ns| for_news(peer, ns)).ok_or(refusal);
                 }
                 decided => decided?,
             },
@@ -1799,7 +1807,8 @@ impl Judge<'_> {
                     ..Admission::default()
                 }
             }
-            Some(Enrollment::News(ns)) => {
+            Some(Enrollment::News(ns, introductions)) => {
+                let introduced = introductions.clone();
                 let context = rdr_prefix(ns);
                 // Which version is the newest is unsigned: anybody could say
                 // that the held one is, and what is held would count as
@@ -1811,7 +1820,10 @@ impl Judge<'_> {
                     scope: Some(LinkScope {
                         receives: Carries::Everything,
                         sends: Carries::Everything,
-                        names: Box::new(move |name: &Name| name.has_prefix(&context)),
+                        names: Box::new(move |name: &Name| {
+                            name.has_prefix(&context)
+                                || introduced.as_ref().is_some_and(|s| s.0.carries(name))
+                        }),
                         rate: ENROLLMENT_ANSWERS,
                         bandwidth: None,
                         rated: Vec::new(),
@@ -1832,9 +1844,14 @@ impl Judge<'_> {
                         explain: format!(
                             "the certificate of the device with key {} doesn't hold in the trust \
                              context of {ns} held here, so its link carries that trust context \
-                             alone, for whichever of the two has the older one; it links fully \
+                             alone, for whichever of the two has the older one{}; it links fully \
                              once it is paired again",
-                            admitted.fingerprint
+                            admitted.fingerprint,
+                            if introductions.is_some() {
+                                ", and the Interests of the introduction an open offer needs"
+                            } else {
+                                ""
+                            }
                         ),
                     }),
                     ..Admission::default()
@@ -3722,7 +3739,7 @@ mod tests {
                     .decide(peer, &hello(chain.clone()), &CH, dialed)
                     .await
                     .unwrap_or_else(|r| panic!("{name}: {}", r.detail.text));
-                assert_eq!(admitted.enrollment, Some(Enrollment::News(n("/a"))));
+                assert_eq!(admitted.enrollment, Some(Enrollment::News(n("/a"), None)));
                 assert!(admitted.identities.is_empty() && admitted.proved.is_empty());
                 let admission = judge.admission_for(&admitted);
                 assert!(!admission.channel.carry);
@@ -3773,7 +3790,7 @@ mod tests {
             let world = World::new(trust, vec![entry], ServePolicy::Own);
             let (judge, hello) = (world.judge(), hello(Vec::new()));
             let decided = judge.decide(&hub, &hello, &CH, Some(PeerId(0))).await;
-            let news = decided.is_ok_and(|a| a.enrollment == Some(Enrollment::News(n("/a"))));
+            let news = decided.is_ok_and(|a| a.enrollment == Some(Enrollment::News(n("/a"), None)));
             assert_eq!(news, gives);
         }
     }
