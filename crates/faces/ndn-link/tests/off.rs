@@ -118,6 +118,8 @@ struct Gate {
     faces: EngineFaces,
     /// The faces given to the forwarder: a link gets its own once it is in the table, however soon it closes.
     given: AtomicUsize,
+    /// The links admitted, whether or not the table took them.
+    admitted: AtomicUsize,
     shut: AtomicBool,
     shut_at_face: AtomicBool,
     held: AtomicBool,
@@ -150,6 +152,7 @@ impl Gate {
 
 impl FaceSink for Gate {
     fn alloc_face_id(&self) -> FaceId {
+        self.admitted.fetch_add(1, Ordering::SeqCst);
         if self.shut.swap(false, Ordering::SeqCst) {
             self.hold();
         }
@@ -245,6 +248,7 @@ async fn device(home: &Home, name: &str, listen: bool, peers: Vec<PeerSpec>) -> 
     let gate = Arc::new(Gate {
         faces: EngineFaces(engine),
         given: AtomicUsize::new(0),
+        admitted: AtomicUsize::new(0),
         shut: AtomicBool::new(false),
         shut_at_face: AtomicBool::new(false),
         held: AtomicBool::new(false),
@@ -1254,6 +1258,72 @@ async fn a_peer_removed_while_its_dial_in_is_admitted_is_not_linked() {
     ann.gate.shut();
     bob.links.add_peer(by_key(&ann, Some(ann.addr)));
     off_at_the_gate(&ann, &bob, || ann.links.remove_peer(id)).await;
+}
+
+/// `ann` dials `bob` by a code at an address where nobody answers for `within`, and he dials her meanwhile: his link is
+/// held at her gate, admitted, while the code's entry for him is there. The way to that address, and her dial.
+async fn meets_a_codes_dial(
+    ann: &Device,
+    bob: &Device,
+    within: Duration,
+) -> (Slow, tokio::task::JoinHandle<bool>) {
+    let slow = Slow::to(bob.addr).await;
+    let (links, key, at) = (Arc::clone(&ann.links), bob.key, slow.addr);
+    ann.gate.shut();
+    let dial = tokio::spawn(async move {
+        let dialled = links.dial_by_key(key, None, vec![at], within, Vec::new());
+        dialled.await.is_ok()
+    });
+    slow.dialled().await;
+    bob.links.add_peer(by_key(ann, Some(ann.addr)));
+    until("he is admitted", || ann.gate.holds()).await;
+    (slow, dial)
+}
+
+/// A device that dials in while this one dials it by a code has a link of its own right: when the code's dial ends, and
+/// its entry with it, that is no removal by the host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dial_in_stays_when_the_codes_dial_it_met_is_over() {
+    let home = Home::new();
+    let ann = device(&home, "/member/ann", true, Vec::new()).await;
+    let bob = device(&home, "/member/bob", true, Vec::new()).await;
+    let (_slow, dial) = meets_a_codes_dial(&ann, &bob, Duration::from_secs(1)).await;
+    assert!(!dial.await.unwrap(), "it was to be given up");
+    let admitted = || ann.gate.admitted.load(Ordering::SeqCst);
+    let before = admitted();
+    ann.gate.open();
+    until("his link is up", || {
+        linked(&ann, &bob) && linked(&bob, &ann)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(admitted(), before, "it was closed, and made again");
+}
+
+/// A stranger only the code's entry lets in is not linked once the join that dialled takes the dial back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stranger_let_in_by_a_code_is_not_linked_when_its_dial_is_undone() {
+    let ann = device(&Home::new(), "/member/ann", true, Vec::new()).await;
+    let bob = device(&Home::new(), "/member/bob", true, Vec::new()).await;
+    let _dial = meets_a_codes_dial(&ann, &bob, LONG).await;
+    let undone = || ann.links.undial_by_key(bob.key, "the join failed");
+    off_at_the_gate(&ann, &bob, undone).await;
+}
+
+/// The host's entry for a device of its own namespace, removed while the device's dial in is admitted: no link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_the_host_removes_while_its_dial_in_is_admitted_is_not_linked() {
+    let (ann, bob) = two().await;
+    let id = ann.links.add_peer(entry(&bob, None, LinkMode::Always));
+    ann.gate.shut();
+    let to_ann = entry(&ann, Some(ann.addr), LinkMode::Always);
+    let own = bob.links.add_peer(to_ann);
+    let ended = || {
+        ann.links.remove_peer(id);
+        // Dialled again, he would be linked as a member that no entry names.
+        bob.links.set_mode(own, LinkMode::Off);
+    };
+    off_at_the_gate(&ann, &bob, ended).await;
 }
 
 /// A removed peer's direct path closes with its link. (Here a member may have a direct path without an entry too: it is

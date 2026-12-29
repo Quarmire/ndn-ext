@@ -321,25 +321,29 @@ impl Peers {
 
     /// The first peer expecting key `fingerprint` (`None`: the key counts for
     /// nothing), or naming one of `devices` (the names a device proved, in
-    /// each of its namespaces). An entry the host listed is found before a remembered one
-    /// ([`PeerSpec::remembered`]) whatever their slots: a redial's entry, made
-    /// before the host added its own, must not hide it.
+    /// each of its namespaces). An entry the host listed is found before one this library
+    /// dials as, a code's or a remembered one ([`PeerSpec::remembered`]), whatever their
+    /// slots: such an entry, made before the host added its own, must not hide it.
     pub(crate) fn find_any(
         &self,
         fingerprint: Option<KeyFingerprint>,
         devices: &[&Name],
     ) -> Option<PeerId> {
         let slots = self.slots.read();
-        let matching = |remembered: bool| {
+        let matching = |remembered: bool, codes: bool| {
             slots.iter().position(|p| {
                 p.as_ref().is_some_and(|p| {
                     p.remembered == remembered
+                        && p.unidentified_routes.is_some() == codes
                         && (fingerprint.is_some() && p.key == fingerprint
                             || p.device.as_ref().is_some_and(|d| devices.contains(&d)))
                 })
             })
         };
-        matching(false).or_else(|| matching(true)).map(PeerId)
+        matching(false, false)
+            .or_else(|| matching(false, true))
+            .or_else(|| matching(true, false))
+            .map(PeerId)
     }
 
     /// The peers reached through `relay`.

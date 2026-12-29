@@ -1355,14 +1355,32 @@ impl Judge<'_> {
             Ok(proven.identities.clone())
         };
         let proved = devices.into_iter().cloned().collect();
-        let mut admitted = match decide_identified(self, fingerprint, identities, peer, dialed) {
-            Err(refusal) if unproven => {
-                let ns = self.news_of(hello, &fingerprint, peer);
-                return ns
-                    .map(|ns| Admitted::for_news(fingerprint, peer, ns))
-                    .ok_or(refusal);
-            }
-            decided => decided?,
+        // An entry this device made to dial by a code stands for that dial and
+        // ends with it. An identified device that dialled in while it lasts is
+        // linked for itself, when it is without the entry; else its link would
+        // end with the entry, as that of a peer the host removed.
+        let codes = peer.filter(|id| {
+            let entry = self.peers.get(*id);
+            dialed.is_none() && entry.is_some_and(|p| p.unidentified_routes.is_some())
+        });
+        let itself = (codes.is_some() && !proven.identities.is_empty())
+            .then(|| {
+                let identities = Ok(proven.identities.clone());
+                decide_identified(self, fingerprint, identities, None, None).ok()
+            })
+            .flatten()
+            .filter(|a| a.enrollment.is_none() && !a.identities.is_empty());
+        let mut admitted = match itself {
+            Some(admitted) => admitted,
+            None => match decide_identified(self, fingerprint, identities, peer, dialed) {
+                Err(refusal) if unproven => {
+                    let ns = self.news_of(hello, &fingerprint, peer);
+                    return ns
+                        .map(|ns| Admitted::for_news(fingerprint, peer, ns))
+                        .ok_or(refusal);
+                }
+                decided => decided?,
+            },
         };
         // An identity the hello proved kept a revoked key from being refused
         // above, and then admitted nothing: the key alone would.
