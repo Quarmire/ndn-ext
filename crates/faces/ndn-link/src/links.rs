@@ -1430,19 +1430,13 @@ impl Links {
         }
         if matches!(admitted.enrollment, Some(Enrollment::News(..))) {
             let news = handle.clone();
-            // One this device dialled has no place to lose.
-            let lost = slot.as_ref().map(|slot| slot.lost()).unwrap_or_default();
             self.spawn(async move {
-                tokio::select! {
-                    _ = news.closed() => {}
-                    () = lost.cancelled() => news.close(
-                        CloseReason::Busy,
-                        "another device asks for a trust context's news; dial again",
-                    ),
-                    () = tokio::time::sleep(NEWS_LIFE) => news.close(
-                        CloseReason::Idle,
-                        "a link for a trust context's news stays no longer; dial again",
-                    ),
+                if tokio::time::timeout(NEWS_LIFE, news.closed())
+                    .await
+                    .is_err()
+                {
+                    let text = "a link for a trust context's news stays no longer; dial again";
+                    news.close(CloseReason::Idle, text);
                 }
             });
         }
@@ -1917,11 +1911,6 @@ impl Links {
 }
 
 async fn accept_loop(links: Weak<Links>, listener: Arc<LinkEndpoint>) {
-    let host = Weak::clone(&links);
-    listener.let_in_while(move || {
-        host.upgrade()
-            .is_some_and(|links| links.introduction_surface().is_some())
-    });
     loop {
         let Some(cancel) = links.upgrade().map(|l| l.cancel.clone()) else {
             return;
