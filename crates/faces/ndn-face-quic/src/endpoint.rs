@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use rustls::crypto::CryptoProvider;
@@ -213,8 +213,12 @@ pub struct HandshakeLimits {
     /// Refusals of one source address within `refusal_window` before it is
     /// refused outright…
     pub refusals_before_cooldown: u32,
-    /// …for this long.
+    /// …for this long, but for one attempt each `opened_every` while the
+    /// host awaits a stranger ([`LinkEndpoint::let_in_while`]).
     pub cooldown: Duration,
+    /// Those attempts, `opened_burst` of them at once.
+    pub opened_every: Duration,
+    pub opened_burst: u32,
     /// Refusals older than this are forgotten: the count starts again at
     /// the first refusal after the window of the previous first one ends.
     pub refusal_window: Duration,
@@ -231,6 +235,8 @@ impl Default for HandshakeLimits {
             max_in_flight_per_source: 4,
             refusals_before_cooldown: 8,
             cooldown: Duration::from_secs(60),
+            opened_every: Duration::from_secs(1),
+            opened_burst: 4,
             refusal_window: Duration::from_secs(60),
             max_links: 1024,
         }
@@ -244,7 +250,12 @@ struct Source {
     /// When the first of `refusals` was counted.
     window_start: Option<Instant>,
     cooldown_until: Option<Instant>,
+    /// When the attempts let in during the cooldown are paid for.
+    opened_until: Option<Instant>,
 }
+
+/// Whether the host awaits a stranger now.
+type Awaits = Box<dyn Fn() -> bool + Send + Sync>;
 
 pub(crate) struct Gate {
     limits: HandshakeLimits,
@@ -252,6 +263,7 @@ pub(crate) struct Gate {
     /// Inbound links admitted whose connection is still up.
     links: AtomicUsize,
     sources: Mutex<HashMap<IpAddr, Source>>,
+    awaits: OnceLock<Awaits>,
 }
 
 /// One inbound connection's place under the [`HandshakeLimits`], held until
@@ -305,6 +317,7 @@ impl Gate {
             in_flight: AtomicUsize::new(0),
             links: AtomicUsize::new(0),
             sources: Mutex::new(HashMap::new()),
+            awaits: OnceLock::new(),
         })
     }
 
@@ -336,17 +349,30 @@ impl Gate {
     }
 
     fn admit(self: &Arc<Self>, ip: IpAddr) -> Result<Permit, &'static str> {
-        let now = Instant::now();
+        self.admit_at(ip, Instant::now())
+    }
+
+    fn admit_at(self: &Arc<Self>, ip: IpAddr, now: Instant) -> Result<Permit, &'static str> {
+        // Asked before the lock is taken: it is the host's.
+        let awaited = self.awaits.get().is_some_and(|awaits| awaits());
         let mut sources = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
         if sources.len() > 4096 {
             sources.retain(|_, s| s.in_flight > 0 || s.cooldown_until.is_some_and(|t| t > now));
         }
         let source = sources.entry(ip).or_default();
+        let mut opened = None;
         if let Some(until) = source.cooldown_until {
             if until > now {
-                return Err("too many of its link attempts were refused recently");
+                let every = self.limits.opened_every;
+                let paid = source.opened_until.map_or(now, |t| t.max(now)) + every;
+                if !awaited || paid > now + every * self.limits.opened_burst {
+                    return Err("too many of its link attempts were refused recently");
+                }
+                opened = Some(paid);
+            } else {
+                source.cooldown_until = None;
+                source.opened_until = None;
             }
-            source.cooldown_until = None;
         }
         if source.in_flight >= self.limits.max_in_flight_per_source {
             return Err("too many of its link attempts are in progress");
@@ -361,6 +387,7 @@ impl Gate {
                  until one of them closes (raise the host's link cap to admit more devices)",
             );
         }
+        source.opened_until = opened.or(source.opened_until);
         source.in_flight += 1;
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         Ok(Permit {
@@ -519,6 +546,16 @@ impl LinkEndpoint {
     /// (ndn-link.md §17D) turns it off.
     pub fn set_accepting(&self, accepting: bool) {
         self.accepting.store(accepting, Ordering::SeqCst);
+    }
+
+    /// While `awaits` says so, the host awaits a device it doesn't know (a
+    /// code of its is open): an address whose attempts were refused too often
+    /// ([`HandshakeLimits::cooldown`]) then still gets a handshake now and
+    /// then, since that device may be behind the same router, or be the one
+    /// that was refused. Asked for each attempt, so it must be cheap. The
+    /// first call counts.
+    pub fn let_in_while(&self, awaits: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.gate.awaits.set(Box::new(awaits));
     }
 
     /// Dial `addr`. With `expected`, the handshake fails unless the listener
@@ -1027,6 +1064,30 @@ mod tests {
             cooling(&gate, ip),
             "8 refusals within the window cool the source down"
         );
+    }
+
+    /// A device cut off by a recovery dials until its address is refused outright. A code made
+    /// for it must still work from there; without one the address stays refused, and with one
+    /// it gets a handshake a second and no more.
+    #[test]
+    fn a_source_cooling_down_gets_some_handshakes_while_a_stranger_is_awaited() {
+        let gate = Gate::new(HandshakeLimits::default());
+        let awaited = Arc::new(AtomicBool::new(false));
+        let asked = Arc::clone(&awaited);
+        let awaits: Awaits = Box::new(move || asked.load(Ordering::SeqCst));
+        assert!(gate.awaits.set(awaits).is_ok());
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let now = Instant::now();
+        for _ in 0..gate.limits.refusals_before_cooldown {
+            gate.refused(ip, now);
+        }
+        assert!(gate.admit_at(ip, now).is_err());
+        awaited.store(true, Ordering::SeqCst);
+        let let_in = |at: Instant| (0..20).filter(|_| gate.admit_at(ip, at).is_ok()).count();
+        assert_eq!(let_in(now), 4);
+        assert_eq!(let_in(now + Duration::from_secs(2)), 2);
+        awaited.store(false, Ordering::SeqCst);
+        assert_eq!(let_in(now + Duration::from_secs(30)), 0);
     }
 
     #[test]

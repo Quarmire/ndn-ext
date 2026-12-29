@@ -1523,6 +1523,33 @@ mod tests {
         assert!(joiner.faces.prefixes().is_empty());
     }
 
+    /// Devices at one address were refused until it cooled down. Once an offer is open, the
+    /// joiner behind the same address is linked at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_offer_is_reached_from_an_address_refused_too_often() {
+        let cancel = CancellationToken::new();
+        let listener = party(11, true, false, &cancel);
+        let dial = |joiner: Arc<Links>| {
+            let at = listener.addr.unwrap();
+            async move {
+                let device = n("/alice/member/laptop");
+                let within = Duration::from_secs(10);
+                joiner.dial_first(device, at, within, routes()).await
+            }
+        };
+        let stranger = party(12, false, false, &cancel);
+        let mut last = String::new();
+        for _ in 0..9 {
+            let refused = dial(Arc::clone(&stranger.links)).await;
+            last = refused.expect_err("no offer is open").text;
+        }
+        assert!(last.contains("from this address"), "{last}");
+        listener.links.set_introductions(Arc::new(Offers(true)));
+        let joiner = party(13, false, false, &cancel);
+        let linked = dial(Arc::clone(&joiner.links)).await;
+        assert_eq!(linked.expect("linked").key, listener.key);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_offline_device_dials_nobody() {
         let cancel = CancellationToken::new();

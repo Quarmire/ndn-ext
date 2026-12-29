@@ -1911,6 +1911,11 @@ impl Links {
 }
 
 async fn accept_loop(links: Weak<Links>, listener: Arc<LinkEndpoint>) {
+    let host = Weak::clone(&links);
+    listener.let_in_while(move || {
+        host.upgrade()
+            .is_some_and(|links| links.introduction_surface().is_some())
+    });
     loop {
         let Some(cancel) = links.upgrade().map(|l| l.cancel.clone()) else {
             return;
