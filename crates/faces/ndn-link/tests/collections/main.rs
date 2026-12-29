@@ -334,6 +334,40 @@ async fn who_left_and_joins_again_hears_at_once() {
     assert_eq!((laptop.face(bob.key), bob.face(laptop.key)), up);
 }
 
+/// The slots for news are few, one for an address: whoever has the last one keeps nobody from joining again.
+#[tokio::test(flavor = "multi_thread")]
+async fn who_joins_again_needs_no_slot_for_news() {
+    let w = World::new().await;
+    let laptop = w.device("/alice", "laptop").await;
+    let p = laptop.collection("photos", false).await;
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Write).await;
+    let carol = lets_in(&laptop, &p, "/carol", "d", Role::Write).await;
+    for dev in [&bob, &carol] {
+        until("she remembers him", LONG, async || {
+            laptop.remembers(dev.key)
+        })
+        .await;
+        dev.joins.leave(&p).await.unwrap();
+        // Her memory dials him then: his key is of an entry of hers.
+        until("she dials him", LONG, async || {
+            let all = laptop.links.report().links;
+            let of = |l: &&ndn_link::LinkStatus| l.key == Some(dev.key);
+            all.iter()
+                .find(of)
+                .is_some_and(|l| l.peer.is_some() && l.paths.is_empty())
+        })
+        .await;
+    }
+    let code = laptop.code(&p, Role::Write).await;
+    let (inviter, at) = (laptop.name(), laptop.addr);
+    let first = carol.links.dial_first(inviter, at, LONG, Vec::new());
+    first.await.unwrap();
+    until("Carol has it", LONG, async || laptop.linked(carol.key)).await;
+    bob.join(&code).await;
+    bob.gets(&laptop.write(&p, "two").await, SOON).await;
+    assert!(laptop.linked(carol.key), "not at her cost");
+}
+
 /// Something of `dev`'s own that anyone with a full link could read by name.
 async fn own_note(dev: &Dev) -> Name {
     let own = dev.collection("own", true).await;

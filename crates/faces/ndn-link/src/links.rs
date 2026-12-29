@@ -1139,8 +1139,17 @@ impl Links {
             Some(Enrollment::News(..)) => dialed.is_none().then_some(&self.news_slots),
             _ => None,
         };
-        let slot = match slots {
-            Some(slots) => match slots.reserve(remote.ip()) {
+        let mut reserved = slots.map(|slots| slots.reserve(remote.ip()));
+        // Anybody may take the few slots for news. The joiner of an open code, whose key is known
+        // here, does without the news then, and has what a stranger with a code has.
+        if let (Some(Err(_)), Some(Enrollment::News(_, Some(surface)))) =
+            (&reserved, &admitted.enrollment)
+        {
+            admitted.enrollment = Some(Enrollment::Introduction(surface.clone()));
+            reserved = Some(self.enrollment_slots.reserve(remote.ip()));
+        }
+        let slot = match reserved {
+            Some(reserved) => match reserved {
                 Ok(slot) => Some(slot),
                 Err(refusal) => {
                     tracing::warn!(

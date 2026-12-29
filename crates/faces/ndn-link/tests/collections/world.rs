@@ -184,7 +184,7 @@ pub struct Dev {
     pub engine: ForwarderEngine,
     pub links: Arc<Links>,
     pub key: KeyFingerprint,
-    addr: SocketAddr,
+    pub addr: SocketAddr,
     pub objects: Arc<Objects>,
     pub policy: Arc<Policy>,
     pub access: Arc<Access>,
