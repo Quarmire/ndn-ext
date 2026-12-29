@@ -368,7 +368,11 @@ async fn jl5_a_join_that_comes_to_nothing_opens_nothing() {
     joined.unwrap_err();
     assert!(read.is_err(), "while he asks");
     until("the link goes", SOON, async || !laptop.linked(bob.key)).await;
-    assert!(!bob.remembers(laptop.key));
+    // The link's end does not wait for the store.
+    until("her record goes", SOON, async || !bob.remembers(laptop.key)).await;
+    sleep(Duration::from_secs(1)).await;
+    assert!(!bob.remembers(laptop.key), "nor does it come back");
+    assert!(!laptop.linked(bob.key), "nor the link");
 }
 
 #[tokio::test(flavor = "multi_thread")]

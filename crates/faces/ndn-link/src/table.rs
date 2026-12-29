@@ -476,9 +476,20 @@ impl LinkTable {
             .map(|p| p.path.face)
     }
 
-    /// Whether the device with key `fingerprint` is linked (over any path).
+    /// Whether the device with key `fingerprint` is linked (over any path). A link that has
+    /// closed counts until it has left the table; see [`is_up`](Self::is_up).
     pub(crate) fn is_linked(&self, fingerprint: &KeyFingerprint) -> bool {
         self.live.lock().contains_key(fingerprint)
+    }
+
+    /// Whether a link to the device with key `fingerprint` is up: what a dial of that device
+    /// may leave it at. One that closed, by this side or the other, is not, even before its
+    /// end is handled.
+    pub(crate) fn is_up(&self, fingerprint: &KeyFingerprint) -> bool {
+        self.live
+            .lock()
+            .get(fingerprint)
+            .is_some_and(|l| l.paths.iter().any(|p| !p.path.handle.is_closed()))
     }
 
     /// Whether this device holds a link path to the device with key `fingerprint` that it

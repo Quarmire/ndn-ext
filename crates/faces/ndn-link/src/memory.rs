@@ -950,25 +950,39 @@ impl Memory {
     }
 
     /// The peer `key` is not remembered any more: its record is removed from
-    /// memory, its loop stopped, its removal from the store queued (and made
-    /// by [`Self::forget`] before it returns).
-    fn drop_record(&self, key: &KeyFingerprint) -> bool {
-        let mut inner = self.inner.lock();
-        let had = inner.book.remove(key);
-        if let Some(r) = inner.redials.remove(key) {
-            r.stop.cancel();
+    /// memory and its loop stopped, and a dial of it under way makes no link:
+    /// its peer entry goes now, and the link table takes no link of an entry
+    /// that is gone. [`Self::forget`] removes it from the store.
+    pub(crate) fn drop_record(&self, key: &KeyFingerprint) {
+        {
+            let mut inner = self.inner.lock();
+            inner.book.remove(key);
+            if let Some(r) = inner.redials.remove(key) {
+                r.stop.cancel();
+            }
+            inner.dirty.remove(key);
+            inner.saved_at.remove(key);
         }
-        inner.dirty.remove(key);
-        inner.saved_at.remove(key);
-        had
+        if let Some(links) = self.links.upgrade() {
+            links.end_remembered_peer(key);
+        }
     }
 
     /// Forget the peer `key`: no record, no redial, no address; the store's
     /// record removed before this returns.
     pub(crate) async fn forget(&self, key: &KeyFingerprint) {
         self.drop_record(key);
+        self.unstore(key).await;
+    }
+
+    /// Remove the record of `key`, dropped before, from the store; unless the
+    /// peer is remembered again by now.
+    pub(crate) async fn unstore(&self, key: &KeyFingerprint) {
         self.inner.lock().doomed.remove(key);
         let _io = self.io.lock().await;
+        if self.record(key).is_some() {
+            return;
+        }
         let result = self.store.remove(key).await;
         self.note(result, "remove a peer from");
     }
@@ -1300,7 +1314,8 @@ impl Links {
     }
 
     /// Forget the peer with `key`: its record is removed (durably, before
-    /// this returns), no redial is made and any address learned is dropped.
+    /// this returns), no redial is made, one under way makes no link, and any
+    /// address learned is dropped.
     /// A link already up stays up while a held context admits it: the layer,
     /// not this call, ends the links of removed members (§8.7, §17C). A peer
     /// that links in again is remembered again.
@@ -1585,6 +1600,10 @@ async fn redial_loop(
             addresses: addresses.clone(),
             ..record.clone()
         });
+        // Forgotten before there was an entry to take away ([`Memory::drop_record`]).
+        if stop.is_cancelled() {
+            break;
+        }
         let outcome = links.dial_race(id, key, &addresses, DIAL_WITHIN).await;
         drop(turn);
         match outcome {

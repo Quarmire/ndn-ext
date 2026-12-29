@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
+use ndn_app::EngineAppExt as _;
 use ndn_engine::{EngineBuilder, EngineConfig, ShutdownHandle};
 use ndn_face_quic::{KeyFingerprint, LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
 use ndn_link::{
@@ -25,6 +26,7 @@ use ndn_link::{
     PeerRecord, PeerSpec, RelayService, RelaySource, RelayUse, RememberedState, Route,
 };
 use ndn_packet::Name;
+use ndn_packet::encode::{DataBuilder, InterestBuilder};
 use ndn_security::{Certificate, Keyring, SecurityManager, SecurityProfile, SignedTrustContext};
 use ndn_transport::{Face, FaceId};
 use parking_lot::Mutex;
@@ -135,9 +137,13 @@ impl Gate {
     }
     fn hold(&self) {
         self.held.store(true, Ordering::SeqCst);
-        while !self.open.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        // The runtime must know that this worker blocks: it may be the one that drives the timers, and the test that
+        // is to open the gate waits by one.
+        tokio::task::block_in_place(|| {
+            while !self.open.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
     }
     fn holds(&self) -> bool {
         self.held.load(Ordering::SeqCst)
@@ -599,6 +605,29 @@ async fn a_memory_dial_in_its_handshake_when_the_device_is_turned_off_makes_no_l
     bob.links.set_mode(id, LinkMode::Off);
     slow.let_through();
     stays_unlinked(&bob, &ann).await;
+}
+
+/// A device forgotten while the memory dials it is not linked by that dial, however far it got: nobody would own the
+/// link, and nothing that ends this device's part in the other would end it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_memory_dial_under_way_when_the_device_is_forgotten_makes_no_link() {
+    let (ann, bob) = two().await;
+    let slow = Slow::to(ann.addr).await;
+    remembers(&bob, &ann, slow.addr);
+    slow.dialled().await;
+    bob.links.forget(&ann.key).await;
+    slow.let_through();
+    stays_unlinked(&bob, &ann).await;
+
+    let (ann, bob) = two().await;
+    bob.gate.shut();
+    remembers(&bob, &ann, ann.addr);
+    until("its link is admitted", || bob.gate.holds()).await;
+    let given = bob.gate.given();
+    bob.links.forget(&ann.key).await;
+    bob.gate.open();
+    stays_unlinked(&bob, &ann).await;
+    assert_eq!(bob.gate.given(), given, "linked, and then closed");
 }
 
 /// Turned off once the memory's dial is admitted, before its link is in the table: the closing found no link yet, and
@@ -1304,10 +1333,74 @@ async fn a_dial_in_stays_when_the_codes_dial_it_met_is_over() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stranger_let_in_by_a_code_is_not_linked_when_its_dial_is_undone() {
     let ann = device(&Home::new(), "/member/ann", true, Vec::new()).await;
-    let bob = device(&Home::new(), "/member/bob", true, Vec::new()).await;
+    let bob = device(&Home::of("/bobs"), "/member/bob", true, Vec::new()).await;
     let _dial = meets_a_codes_dial(&ann, &bob, LONG).await;
     let undone = || ann.links.undial_by_key(bob.key, "the join failed");
     off_at_the_gate(&ann, &bob, undone).await;
+}
+
+/// The same of a stranger whose certificate says he is of her own namespace, by another authority: so a device looks
+/// that a recovery parted from her. What the code let in is not linked; dialling again he has a link for the trust
+/// context, as anybody of that kind has, and gets nothing else over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stranger_of_the_same_name_gets_the_trust_context_alone_when_the_codes_dial_is_undone() {
+    let ann = device(&Home::new(), "/member/ann", true, Vec::new()).await;
+    let bob = device(&Home::new(), "/member/bob", true, Vec::new()).await;
+    let news = n("/home/32=trust-context").append_version(1);
+    let (own, shared) = (ann.name.clone().append("x"), n("/home/shared/x"));
+    let node = ann.gate.faces.0.app_node(ann.cancel.child_token());
+    let mut served = Vec::new();
+    for name in [&news, &own, &shared] {
+        let answer = DataBuilder::new(name.clone(), b"hers").sign_digest_sha256();
+        let answers = node.serve(name.clone(), move |_, reply| {
+            let answer = answer.clone();
+            async move {
+                let _ = reply.respond_bytes(answer).await;
+            }
+        });
+        served.push(answers.await.unwrap());
+    }
+
+    let _dial = meets_a_codes_dial(&ann, &bob, LONG).await;
+    let admitted = ann.gate.admitted.load(Ordering::SeqCst);
+    let given = ann.gate.given();
+    ann.links.undial_by_key(bob.key, "the join failed");
+    ann.gate.open();
+    until("he dials again", || {
+        ann.gate.admitted.load(Ordering::SeqCst) > admitted
+    })
+    .await;
+    until("and is linked", || linked(&ann, &bob) && linked(&bob, &ann)).await;
+    assert_eq!(ann.gate.given(), given + 1, "the held one was linked too");
+    let mut consumer = (bob.gate.faces.0).app_consumer(bob.cancel.child_token());
+    let face = faces(&bob, &ann)[0];
+    for (name, gets) in [(&news, true), (&own, false), (&shared, false)] {
+        let ask = InterestBuilder::new(name.clone()).lifetime(Duration::from_secs(2));
+        let got = consumer.fetch_with_on(face, ask).await;
+        assert_eq!(got.is_ok(), gets, "{name}: {got:?}");
+    }
+}
+
+/// A link this device closed is none to whoever dials the device again at once, though it is on its way out still: the
+/// dial makes one, and does not say that there is one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dial_right_after_an_undial_links_again() {
+    let ann = device(&Home::new(), "/member/ann", true, Vec::new()).await;
+    let bob = device(&Home::of("/bobs"), "/member/bob", false, Vec::new()).await;
+    ann.links.add_peer(by_key(&bob, None));
+    for round in 0..20 {
+        let dial = (bob.links).dial_by_key(ann.key, None, vec![ann.addr], LONG, Vec::new());
+        dial.await.unwrap();
+        let face = faces(&bob, &ann);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            faces(&bob, &ann),
+            face,
+            "round {round}: the link was a closed one"
+        );
+        assert_eq!(face.len(), 1, "round {round}");
+        bob.links.undial_by_key(ann.key, "the next");
+    }
 }
 
 /// The host's entry for a device of its own namespace, removed while the device's dial in is admitted: no link.

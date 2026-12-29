@@ -416,6 +416,10 @@ pub(crate) struct Judge<'a> {
     /// device came to hold their namespace: a party that answers such a dial
     /// must show a certificate of that namespace.
     pub(crate) relinked: &'a parking_lot::Mutex<std::collections::HashSet<PeerId>>,
+    /// The peers this device's own dials added, a code's and the link
+    /// memory's: what tells them from the entries of the host.
+    pub(crate) introduced:
+        &'a parking_lot::Mutex<std::collections::HashMap<PeerId, Vec<std::net::SocketAddr>>>,
     /// The first contacts this device dialled ([`Links::dial_first`](crate::Links::dial_first)),
     /// each with whether it reached a relay of a namespace this device follows:
     /// such a link carries that namespace's public key material beside its
@@ -1359,11 +1363,13 @@ impl Judge<'_> {
         // ends with it. An identified device that dialled in while it lasts is
         // linked for itself, when it is without the entry; else its link would
         // end with the entry, as that of a peer the host removed.
-        let codes = peer.filter(|id| {
-            let entry = self.peers.get(*id);
-            dialed.is_none() && entry.is_some_and(|p| p.unidentified_routes.is_some())
-        });
-        let itself = (codes.is_some() && !proven.identities.is_empty())
+        let codes = dialed.is_none()
+            && peer.is_some_and(|id| {
+                let entry = self.peers.get(id);
+                entry.is_some_and(|p| p.unidentified_routes.is_some())
+                    && self.introduced.lock().contains_key(&id)
+            });
+        let itself = (codes && !proven.identities.is_empty())
             .then(|| {
                 let identities = Ok(proven.identities.clone());
                 decide_identified(self, fingerprint, identities, None, None).ok()
@@ -3142,6 +3148,8 @@ mod tests {
         introductions: Option<Arc<dyn Introductions>>,
         pairing_codes: Option<Arc<dyn crate::introduce::PairingCodes>>,
         relinked: parking_lot::Mutex<std::collections::HashSet<PeerId>>,
+        introduced:
+            parking_lot::Mutex<std::collections::HashMap<PeerId, Vec<std::net::SocketAddr>>>,
         first_contacts: parking_lot::Mutex<
             std::collections::HashMap<PeerId, crate::introduce::FirstContactState>,
         >,
@@ -3160,6 +3168,7 @@ mod tests {
                 introductions: None,
                 pairing_codes: None,
                 relinked: Default::default(),
+                introduced: Default::default(),
                 first_contacts: Default::default(),
                 followed_groups: Default::default(),
             }
@@ -3169,6 +3178,7 @@ mod tests {
             Judge {
                 trust: self.trust.as_ref(),
                 relinked: &self.relinked,
+                introduced: &self.introduced,
                 first_contacts: &self.first_contacts,
                 peers: &self.peers,
                 serve: &self.serve,

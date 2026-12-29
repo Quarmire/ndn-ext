@@ -837,6 +837,7 @@ impl Links {
             trust: self.trust.as_ref(),
             peers: &self.peers,
             relinked: &self.relinked,
+            introduced: &self.introduced,
             first_contacts: &self.first_contacts,
             serve: &self.service.serve,
             quotas: &self.quotas,

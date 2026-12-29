@@ -807,13 +807,13 @@ impl Links {
         }
         // Already linked to that key (an earlier dial, or the device dialled
         // this one): nothing to dial; a join asked again finds its path.
-        if self.table.is_linked(&key) && !self.table.only_news(&key) {
+        if self.table.is_up(&key) && !self.table.only_news(&key) {
             return Ok(());
         }
         if let Some(off) = self.turned_off(Some(&key), device.as_ref().as_slice()) {
             return Err(off);
         }
-        let id = self.peers.add(PeerSpec {
+        let entry = PeerSpec {
             label,
             key: Some(key),
             device,
@@ -821,8 +821,8 @@ impl Links {
             direct: false,
             unidentified_routes: Some(routes),
             ..PeerSpec::default()
-        });
-        self.introduced.lock().insert(id, addrs.clone());
+        };
+        let id = self.add_dialled(entry, addrs.clone());
         match self.dial_race(id, key, &addrs, within).await {
             Ok(_handle) => {
                 self.keep_dialled(id);
@@ -830,7 +830,7 @@ impl Links {
             }
             // Another dial of this device to the same key came up first and its link is the
             // one this dial asked for ([`DialTurns`](crate::table::DialTurns)).
-            Err(e) if link_exists(&e) && self.table.is_linked(&key) => {
+            Err(e) if link_exists(&e) && self.table.is_up(&key) => {
                 self.forget_dialled(id);
                 Ok(())
             }
@@ -926,14 +926,14 @@ impl Links {
         }
         // Already linked to that key: this connection is the second of a
         // pair, and the first stays.
-        if self.table.is_linked(&key) && !self.table.only_news(&key) {
+        if self.table.is_up(&key) && !self.table.only_news(&key) {
             hs.refuse(
                 CloseReason::Replaced,
                 "a link between these two devices already exists",
             );
             return Ok(FirstContact { key, added: None });
         }
-        let id = self.peers.add(PeerSpec {
+        let entry = PeerSpec {
             label: device.to_string(),
             key: Some(key),
             device: Some(device),
@@ -941,8 +941,8 @@ impl Links {
             direct: false,
             unidentified_routes: Some(routes),
             ..PeerSpec::default()
-        });
-        self.introduced.lock().insert(id, vec![addr]);
+        };
+        let id = self.add_dialled(entry, vec![addr]);
         self.first_contacts
             .lock()
             .insert(id, FirstContactState::default());
@@ -952,7 +952,7 @@ impl Links {
                 Ok(FirstContact { key, added })
             }
             // Another dial of this device to the same key came up first (the same as above).
-            Err(e) if link_exists(&e.detail) && self.table.is_linked(&key) => {
+            Err(e) if link_exists(&e.detail) && self.table.is_up(&key) => {
                 self.forget_dialled(id);
                 Ok(FirstContact { key, added: None })
             }
@@ -964,6 +964,15 @@ impl Links {
         }
     }
 
+    /// Add the entry of a code's dial to `addrs`. Whoever finds it among the peers finds it among
+    /// the dialled ones too: a link that comes in meanwhile must not take it for the host's.
+    fn add_dialled(&self, entry: PeerSpec, addrs: Vec<SocketAddr>) -> PeerId {
+        let mut introduced = self.introduced.lock();
+        let id = self.peers.add(entry);
+        introduced.insert(id, addrs);
+        id
+    }
+
     /// Peer `id`, added by a dial by key, has its link: keep it as a peer
     /// that is not persistent, dialled again by its key at the address it
     /// was dialled at while the link drops, until that ends. `false` when the
@@ -971,7 +980,7 @@ impl Links {
     /// is, and the peer is forgotten.
     fn keep_dialled(self: &Arc<Self>, id: PeerId) -> bool {
         let key = self.peers.get(id).and_then(|p| p.key);
-        let linked = key.is_some_and(|key| self.table.is_linked(&key));
+        let linked = key.is_some_and(|key| self.table.is_up(&key));
         if linked && self.table.link_to(id).is_none() {
             self.forget_dialled(id);
             return false;
@@ -1008,6 +1017,7 @@ impl Links {
     /// and keeps no route.
     pub fn undial_by_key(&self, key: KeyFingerprint, why: &str) {
         let ids: Vec<PeerId> = self.introduced.lock().keys().copied().collect();
+        let mut undone = false;
         for id in ids {
             if self.peers.get(id).and_then(|p| p.key) != Some(key) {
                 continue;
@@ -1017,6 +1027,10 @@ impl Links {
             }
             self.drop_peer(id, why);
             self.forget_dialled(id);
+            undone = true;
+        }
+        // Last: it takes away the memory's entry, whose link is to be closed above.
+        if undone {
             self.forget_soon(key);
         }
     }
@@ -1033,7 +1047,8 @@ impl Links {
     /// store.
     pub(crate) fn forget_soon(&self, key: KeyFingerprint) {
         if let Some(memory) = self.memory.get().cloned() {
-            self.spawn(async move { memory.forget(&key).await });
+            memory.drop_record(&key);
+            self.spawn(async move { memory.unstore(&key).await });
         }
     }
 

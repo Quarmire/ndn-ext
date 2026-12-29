@@ -211,6 +211,44 @@ async fn the_node_routes_its_entry_routes_over_the_link_its_peer_gives_way_to() 
     laptop.close().await;
 }
 
+/// The entry of [`a_served_device_a_peer_entry_gives_way_to_gains_no_route_to_its_namespace`] is
+/// there before the device dials in: the link is that entry's, with its routes, though it says what
+/// to route while the device is not identified, as a code's entry does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_served_device_that_dials_in_has_the_routes_of_the_hosts_entry_for_it() {
+    let (sr, sx) = (Person::new("/r").await, Person::with_ca("/x").await);
+    let relay = embedded(&sr, &sr.device("relay"), Setup::open()).await;
+    let k = embedded(&sx, "/x/node/k", Setup::inviter()).await;
+    let marker = n("/r/for-k");
+    let id = relay.links.add_peer(PeerSpec {
+        device: Some(n("/x/node/k")),
+        unidentified_routes: Some(vec![marker.clone()]),
+        endpoints: Vec::new(),
+        ..entry("k", &k, None)
+    });
+    k.links.add_peer(PeerSpec {
+        label: "relay".into(),
+        device: None,
+        ..relay_entry(&relay, n("/r/relay"))
+    });
+    until("k links to the relay", LONG, async || {
+        linked(&relay, k.key) && linked(&k, relay.key)
+    })
+    .await;
+    assert_eq!(routed_over(&relay, k.key), [marker.to_string()]);
+    let report = relay.links.report();
+    assert!(
+        report
+            .links
+            .iter()
+            .any(|l| l.peer == Some(id) && l.paths.len() == 1),
+        "the entry's link: {:#?}",
+        report.links
+    );
+    k.close().await;
+    relay.close().await;
+}
+
 /// A device of another namespace, served by an open relay, links to it; the
 /// relay's host then adds that device by key with routes for a device it
 /// cannot identify. The link the relay's dial gives way to is judged as the
