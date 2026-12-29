@@ -20,14 +20,16 @@
 //!   a Data; the consumer's validation refuses it.
 //! - **Deterministic.** Each link's arrivals draw from the profile's stream for the
 //!   direction `peer key → this device's key`, so the same seed, the same devices
-//!   and the same packets give the same fates. A packet the verdict drops or passes
+//!   and the same packets give the same fates. A link made again goes on where the one
+//!   before it stopped: begun afresh, the draws would hit the same packet of every
+//!   attempt of a device that dials and asks again. A packet the verdict drops or passes
 //!   draws nothing, so the fates of the packets that meet the profile do not depend on
 //!   how many others were dropped or passed.
 //! - **Links already up.** A plan installed by [`Links::inject_faults`] applies to
 //!   every link, those already up included, from the next packet that arrives.
 
 use std::cmp::{Ordering as Cmp, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -175,6 +177,8 @@ impl Counts {
 /// An installed plan, with its own counters.
 struct Plan {
     profile: Faults,
+    /// The draws of each direction ([`end`]s), over all its links.
+    draws: parking_lot::Mutex<HashMap<(u64, u64), FaultStream>>,
     verdict: Option<FaultJudge>,
     counts: Counts,
 }
@@ -196,6 +200,7 @@ impl FaultLayer {
         );
         *self.plan.write() = Some(Arc::new(Plan {
             profile: plan.profile,
+            draws: Default::default(),
             verdict: plan.verdict,
             counts: Counts::default(),
         }));
@@ -302,13 +307,11 @@ impl Ord for Held {
     }
 }
 
-/// The receive side of one link's face: what it holds back, and the draws it makes.
+/// The receive side of one link's face: what it holds back.
 #[derive(Default)]
 struct Rx {
     held: BinaryHeap<Reverse<Held>>,
     seq: u64,
-    /// The plan `stream` draws for, and its draws for this link's direction.
-    drawing: Option<(Arc<Plan>, FaultStream)>,
     /// The link ended: what the face says once what it holds is delivered.
     ended: Option<FaceError>,
 }
@@ -387,18 +390,12 @@ impl Faulted {
                 }
             }
         }
-        if !rx
-            .drawing
-            .as_ref()
-            .is_some_and(|(drawn, _)| Arc::ptr_eq(drawn, &plan))
-        {
-            let stream = plan.profile.stream(self.from, self.to);
-            rx.drawing = Some((Arc::clone(&plan), stream));
-        }
-        let Some((_, stream)) = rx.drawing.as_mut() else {
-            return;
-        };
-        let fate = stream.fate(frame.clone());
+        let fate = plan
+            .draws
+            .lock()
+            .entry((self.from, self.to))
+            .or_insert_with(|| plan.profile.stream(self.from, self.to))
+            .fate(frame.clone());
         Counts::bump(&counts.met);
         if fate.copies == 0 {
             Counts::bump(&counts.dropped);
@@ -738,6 +735,26 @@ mod tests {
         assert_eq!(report, want_report);
         assert!(report.dropped > 0 && report.forged > 0 && report.duplicated > 0);
         assert!(frames.iter().any(|f| carries_data(f)));
+    }
+
+    /// A link made again meets the network as it goes on, not the first link's fates once more: a
+    /// device that asks again over it would else lose the same packet every time.
+    #[tokio::test]
+    async fn a_link_made_again_goes_on_in_the_draws() {
+        let profile = Faults::parse("drop=0.3,dup=0.2,forge=0.3,seed=7").unwrap();
+        let layer = Arc::new(FaultLayer::default());
+        layer.install(FaultPlan::new(profile));
+        let frames: Vec<Bytes> = (0..40).map(|_| data("/again")).collect();
+        let mut got = Vec::new();
+        for of_one_link in frames.chunks(10) {
+            let (tx, face) = link(&layer);
+            for f in of_one_link {
+                tx.send(f.clone()).unwrap();
+            }
+            drop(tx);
+            got.extend(all(&face).await);
+        }
+        assert_eq!(got, expected(&profile, &frames).0);
     }
 
     /// The same seed and the same packets give the same fates; another seed, others.
