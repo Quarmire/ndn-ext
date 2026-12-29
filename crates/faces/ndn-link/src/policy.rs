@@ -80,7 +80,7 @@ pub const ENROLLMENT_INTERESTS: RateLimit = RateLimit {
     per_sec: 4,
 };
 /// What either device takes on a link for the news of a namespace
-/// ([`Enrollment::News`](crate::admission::Enrollment)): Interests. After a
+/// (ndn-link.md §8.11): Interests. After a
 /// recovery the versions are numbered on by some sixty, and a device that
 /// missed it looks for each in between, over the sync group and then by name,
 /// at most [`MAX_CATCH_UP_MISSES`] times each way.
