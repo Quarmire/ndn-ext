@@ -243,6 +243,11 @@ impl ndn_namespace::root::SecretSource for NoSecrets {
 /// `/home/bob` made as a host makes a namespace (`root::init`): its root in a `file` store, its
 /// person encryption key listed.
 async fn laptop(dir: &Path, cancel: &CancellationToken) -> Laptop {
+    laptop_with(dir, false, cancel).await
+}
+
+/// [`laptop`], where a recovery was made (`recovered`) that lets devices ask again.
+async fn laptop_with(dir: &Path, recovered: bool, cancel: &CancellationToken) -> Laptop {
     use ndn_namespace::root::init::{InitNamespace, InitRequest, RootStoreChoice, init};
     let made = init(
         InitRequest {
@@ -265,6 +270,10 @@ async fn laptop(dir: &Path, cancel: &CancellationToken) -> Laptop {
     .expect("namespace init")
     .persisted;
     let pib = FilePib::open(dir, None).unwrap();
+    if recovered {
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        ndn_cert::asked_again::open_after_recovery(dir, &n("/home/bob"), 1, None, now).unwrap();
+    }
     let cfg = CaHostConfig {
         identity: n("/home/bob/CA"),
         prefix: n("/home/bob"),
@@ -861,6 +870,37 @@ async fn a_home_network_code_pairs_a_phone_over_real_links_to_enrolled() {
         Ok(Joined::Enrolled { namespace, .. }) => assert_eq!(namespace, n("/home/bob")),
         other => panic!("the phone is not enrolled: {other:?}"),
     }
+}
+
+/// After a recovery anybody may link to ask to be let in again. Strangers who take what places
+/// there are for that keep nobody from pairing by a code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strangers_who_may_ask_again_block_no_code() {
+    let cancel = CancellationToken::new();
+    common::log_to_file();
+    let dirs = [(); 5].map(|()| tempfile::tempdir().unwrap());
+    let laptop = laptop_with(dirs[0].path(), true, &cancel).await;
+    let own = LinkHints::new(Arc::clone(&laptop.links)).hint().unwrap();
+    let mut strangers = Vec::new();
+    let mut linked = Vec::new();
+    for dir in &dirs[1..4] {
+        let stranger = phone(dir.path(), &cancel).await;
+        let dialled = stranger.links.dial_by_key(
+            KeyFingerprint(own.key),
+            None,
+            laptop.links.listen_endpoints(),
+            Duration::from_secs(5),
+            vec![n("/home/bob")],
+        );
+        linked.push(dialled.await.is_ok());
+        strangers.push(stranger);
+    }
+    assert_eq!(linked, [true, true, false], "two from one address");
+    let phone = phone(dirs[4].path(), &cancel).await;
+    let yes = ndn_cert::Decision::Approve;
+    let joined = pair(&laptop, &phone, Role::Member, "phone", own, yes, &cancel).await;
+    assert!(matches!(joined, Ok(Joined::Enrolled { .. })), "{joined:?}");
+    cancel.cancel();
 }
 
 /// The person denies: the phone ends `request-denied` with the person's reason, the status
