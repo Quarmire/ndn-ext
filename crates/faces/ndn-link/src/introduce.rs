@@ -1597,11 +1597,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_dial_that_gave_way_to_a_link_that_ended_is_made_again() {
         let cancel = CancellationToken::new();
-        let listener = party(7, true, true, &cancel);
-        let joiner = party(8, false, false, &cancel);
         let within = Duration::from_secs(5);
-        let (device, at) = (n("/alice/member/laptop"), listener.addr.unwrap());
+        let device = n("/alice/member/laptop");
+        let two = || {
+            let listener = party(7, true, true, &cancel);
+            let at = listener.addr.unwrap();
+            (listener, party(8, false, false, &cancel), at)
+        };
+        let (mut listener, mut joiner, mut at) = two();
         for round in 0..60u64 {
+            // A listener refuses an address that dials so often.
+            if round > 0 && round % 6 == 0 {
+                (listener, joiner, at) = two();
+            }
             let by_key = joiner.links.dial_by_key(
                 listener.key,
                 Some(device.clone()),
