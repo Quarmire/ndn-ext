@@ -1429,8 +1429,8 @@ impl Links {
     pub(crate) fn shares_relay_with(&self, key: &KeyFingerprint) -> bool {
         self.present
             .lock()
-            .iter()
-            .any(|(relay, keys)| keys.contains(key) && self.table.link_to(*relay).is_some())
+            .relays_of(key)
+            .any(|relay| self.table.link_to(relay).is_some())
     }
 
     /// A turn at the dials the link memory staggers, when there is one: the

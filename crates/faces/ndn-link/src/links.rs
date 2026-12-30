@@ -34,7 +34,7 @@ use crate::introduce::Introductions;
 use crate::joined::{CollectionPaths, JoinedRoutes, JoinedSet};
 use crate::peer::{LinkMode, LinkReliability, PeerId, PeerSpec, Peers};
 use crate::policy::{Backoff, ENROLLMENT_IDLE, MESSAGE_DEADLINE, NEWS_LIFE};
-use crate::presence::{DirectOptions, MemberEntry};
+use crate::presence::{DirectOptions, MemberEntry, Present};
 use crate::relays::RelayOptions;
 use crate::rights::Who;
 use crate::routes::{RelayRoutes, collection_grant_routes, grant_group_routes, routes_for};
@@ -142,9 +142,9 @@ pub struct Links {
     /// Members this device punches by presence, by key.
     pub(crate) members: Mutex<HashMap<KeyFingerprint, MemberEntry>>,
     /// The devices each relay this device is linked to lists as linked to it
-    /// too (its presence), by relay: what says a relay both devices use
-    /// exists ([`Links::shares_relay_with`]).
-    pub(crate) present: Mutex<HashMap<PeerId, HashSet<KeyFingerprint>>>,
+    /// too (its presence): what says a relay both devices use exists
+    /// ([`Links::shares_relay_with`]).
+    pub(crate) present: Mutex<Present>,
     /// What strangers' introduction links may carry
     /// ([`Links::set_introductions`]); `None`: this device takes none.
     pub(crate) introductions: Arc<crate::introduce::Served>,
@@ -244,7 +244,7 @@ impl Links {
             dismissed: Mutex::new(HashSet::new()),
             sleepers: Sleepers::default(),
             members: Mutex::new(HashMap::new()),
-            present: Mutex::new(HashMap::new()),
+            present: Mutex::default(),
             introductions: Arc::default(),
             pairing_codes: Mutex::new(None),
             followed_groups: Mutex::new(Vec::new()),
@@ -1489,7 +1489,8 @@ impl Links {
             && enrolling.is_empty()
             && !matches!(admitted.enrollment, Some(Enrollment::Departure(_)))
         {
-            self.link_up(&admitted, peer.as_deref(), &handle).await;
+            self.link_up(&admitted, peer.as_deref(), face_id, &handle)
+                .await;
             // Its entry's loop did not dial it, and keeps it from here as its mode says.
             if let Some(owner) = admitted.peer
                 && dialed.is_some_and(|id| id != owner)
@@ -1724,6 +1725,7 @@ impl Links {
         self: &Arc<Self>,
         admitted: &Admitted,
         peer: Option<&PeerSpec>,
+        face: FaceId,
         handle: &LinkHandle,
     ) {
         self.awake(admitted.fingerprint).await;
@@ -1747,7 +1749,7 @@ impl Links {
                     .allows_relay(i.role.as_str())
             });
             if self.peers.is_relay(id) || relay_role {
-                self.follow_presence(id, handle.clone());
+                self.follow_presence(id, face, handle.clone());
             }
             if self.peers.is_relay(id) {
                 self.reselect_relays();

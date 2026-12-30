@@ -30,10 +30,12 @@
 //!
 //! [`LinkPolicy::allows_direct_path`]: ndn_security::LinkPolicy::allows_direct_path
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ndn_face_quic::{KeyFingerprint, LinkHandle, Presence, PresentDevice};
 use ndn_packet::Name;
+use ndn_transport::FaceId;
 use tokio_util::sync::CancellationToken;
 
 use crate::direct::{Target, Whom, member_loop};
@@ -68,9 +70,68 @@ impl Default for DirectOptions {
 
 /// A member this device punches by presence.
 pub(crate) struct MemberEntry {
+    /// The relay link that lists it, through which it is punched.
+    link: u64,
     relay: PeerId,
+    face: FaceId,
     device: Name,
     cancel: CancellationToken,
+}
+
+/// What the relays this device is linked to list as linked to them too, by
+/// link: two links to one relay may be up at once while the one takes the
+/// other's place, and what the one said must not end with the other.
+#[derive(Default)]
+pub(crate) struct Present {
+    last: u64,
+    /// In the order they came up.
+    links: Vec<RelayLink>,
+}
+
+struct RelayLink {
+    id: u64,
+    relay: PeerId,
+    face: FaceId,
+    /// The devices listed, each with its namespace, in the namespaces this
+    /// device is in.
+    devices: Vec<(Name, PresentDevice)>,
+}
+
+impl Present {
+    /// A link to `relay` is up: the number its lists come under.
+    fn link_up(&mut self, relay: PeerId, face: FaceId) -> u64 {
+        self.last += 1;
+        self.links.push(RelayLink {
+            id: self.last,
+            relay,
+            face,
+            devices: Vec::new(),
+        });
+        self.last
+    }
+
+    /// Link `link` lists `list` now; `None`: it ended.
+    fn lists(&mut self, link: u64, list: Option<Vec<Presence>>, member: impl Fn(&Name) -> bool) {
+        let Some(list) = list else {
+            self.links.retain(|l| l.id != link);
+            return;
+        };
+        if let Some(l) = self.links.iter_mut().find(|l| l.id == link) {
+            l.devices = list
+                .into_iter()
+                .filter(|p| member(&p.namespace))
+                .flat_map(|p| p.devices.into_iter().map(move |d| (p.namespace.clone(), d)))
+                .collect();
+        }
+    }
+
+    /// The relays that list the device with `key`.
+    pub(crate) fn relays_of(&self, key: &KeyFingerprint) -> impl Iterator<Item = PeerId> {
+        self.links
+            .iter()
+            .filter(move |l| l.devices.iter().any(|(_, d)| d.key == *key))
+            .map(|l| l.relay)
+    }
 }
 
 impl Links {
@@ -123,17 +184,23 @@ impl Links {
         }
     }
 
-    /// Follow the presence relay `relay` sends on its link `handle` until
-    /// the link ends.
-    pub(crate) fn follow_presence(self: &Arc<Self>, relay: PeerId, handle: LinkHandle) {
+    /// Follow the presence relay `relay` sends on its link `handle` (face
+    /// `face`) until the link ends.
+    pub(crate) fn follow_presence(
+        self: &Arc<Self>,
+        relay: PeerId,
+        face: FaceId,
+        handle: LinkHandle,
+    ) {
         let weak = Arc::downgrade(self);
         let cancel = self.cancel.clone();
+        let link = self.present.lock().link_up(relay, face);
         self.spawn(async move {
             let mut rx = handle.presence();
             loop {
                 let list = rx.borrow_and_update().clone();
                 if let Some(links) = weak.upgrade() {
-                    links.take_presence(relay, &list);
+                    links.take_presence(link, Some(list));
                 }
                 tokio::select! {
                     biased;
@@ -143,99 +210,85 @@ impl Links {
                 }
             }
             if let Some(links) = weak.upgrade() {
-                links.take_presence(relay, &[]);
+                links.take_presence(link, None);
             }
         });
     }
 
-    /// Relay `relay` lists `list` now: punch the members it newly lists,
-    /// stop punching the ones it no longer does. Each namespace listed is
+    /// The relay link `link` lists `list` now (`None`: it ended): punch the
+    /// members it newly lists, and stop punching the ones no relay link lists
+    /// any more. One that another link lists still, such as the one that took
+    /// this one's place, is punched through that. Each namespace listed is
     /// judged by this device's membership in it.
-    fn take_presence(self: &Arc<Self>, relay: PeerId, list: &[Presence]) {
-        {
-            // Who this relay says is linked to it too, in a namespace this
-            // device is in: a path both devices use (`shares_relay_with`).
-            let judge = self.judge();
-            let keys: std::collections::HashSet<KeyFingerprint> = list
-                .iter()
-                .filter(|p| judge.own_role_in(&p.namespace).is_some())
-                .flat_map(|p| p.devices.iter().map(|d| d.key))
-                .collect();
-            let mut present = self.present.lock();
-            if keys.is_empty() {
-                present.remove(&relay);
-            } else {
-                present.insert(relay, keys);
-            }
-        }
-        let mine = self.my_fingerprint();
-        let own_devices = self.own_devices();
+    fn take_presence(self: &Arc<Self>, link: u64, list: Option<Vec<Presence>>) {
+        // Held to the end: two links' lists are taken one after the other.
+        let mut present = self.present.lock();
         let judge = self.judge();
-        let mut wanted: Vec<(KeyFingerprint, Name)> = Vec::new();
+        present.lists(link, list, |ns| judge.own_role_in(ns).is_some());
+        let own_devices = self.own_devices();
+        // By key: the device, and the links that list it, the newest first.
+        let mut wanted: HashMap<KeyFingerprint, (&Name, Vec<&RelayLink>)> = HashMap::new();
         if self.direct_options.membership
-            && let Some(mine) = mine
+            && let Some(mine) = self.my_fingerprint()
         {
-            for p in list {
-                if judge.own_role_in(&p.namespace).is_none() {
-                    continue;
-                }
-                for d in &p.devices {
-                    if d.key == mine
+            for from in present.links.iter().rev() {
+                for (namespace, d) in &from.devices {
+                    if mine >= d.key
                         || own_devices.contains(&d.device)
-                        || mine > d.key
-                        || !d.device.has_prefix(&p.namespace)
+                        || !d.device.has_prefix(namespace)
                         || self.peers.find_listed(d.key, Some(&d.device)).is_some()
                         || self.pair_off(&d.device).is_some()
-                        || wanted.iter().any(|(k, _)| *k == d.key)
                     {
                         continue;
                     }
-                    wanted.push((d.key, d.device.clone()));
+                    let (_, links) = wanted
+                        .entry(d.key)
+                        .or_insert_with(|| (&d.device, Vec::new()));
+                    links.push(from);
                 }
             }
         }
-        let relay_face = self.table.link_face(relay);
         let mut members = self.members.lock();
-        let gone: Vec<KeyFingerprint> = members
-            .iter()
-            .filter(|(fp, m)| m.relay == relay && !wanted.iter().any(|(w, _)| w == *fp))
-            .map(|(fp, _)| *fp)
-            .collect();
-        for fp in gone {
-            if let Some(m) = members.remove(&fp) {
-                m.cancel.cancel();
-                if let Some(face) = relay_face {
-                    self.faces()
-                        .remove_routes(face, std::slice::from_ref(&m.device));
-                }
+        members.retain(|fp, m| {
+            let listed = wanted.get(fp).map(|(_, links)| links);
+            if listed.is_some_and(|links| links.iter().any(|l| l.id == m.link)) {
+                return true;
+            }
+            m.cancel.cancel();
+            // The routes of a link that ended went with its face.
+            if present.links.iter().any(|l| l.id == m.link) {
+                self.faces()
+                    .remove_routes(m.face, std::slice::from_ref(&m.device));
+            }
+            if listed.is_none() {
                 tracing::info!(
                     target: "face.quic",
                     peer = %m.device,
                     "{} is no longer linked to {}; no more punches to it by membership",
                     m.device,
-                    self.peers.label(relay)
+                    self.peers.label(m.relay)
                 );
             }
-        }
-        for (fp, device) in wanted {
+            false
+        });
+        for (fp, (device, links)) in wanted {
             if members.contains_key(&fp) {
                 continue;
             }
+            let from = links[0];
             let cancel = self.cancel.child_token();
-            if let Some(face) = relay_face {
-                self.faces().add_routes(
-                    face,
-                    &[Route {
-                        prefix: device.clone(),
-                        cost: VIA_RELAY_COST,
-                    }],
-                );
-            }
+            self.faces().add_routes(
+                from.face,
+                &[Route {
+                    prefix: device.clone(),
+                    cost: VIA_RELAY_COST,
+                }],
+            );
             tracing::info!(
                 target: "face.quic",
                 peer = %device,
                 "{device} of this device's namespace is linked to {} too: punching a direct path by membership",
-                self.peers.label(relay)
+                self.peers.label(from.relay)
             );
             let target = Target {
                 whom: Whom::Key(fp),
@@ -247,17 +300,23 @@ impl Links {
             self.spawn(member_loop(
                 Arc::downgrade(self),
                 target,
-                relay,
+                from.relay,
                 cancel.clone(),
             ));
             members.insert(
                 fp,
                 MemberEntry {
-                    relay,
-                    device,
+                    link: from.id,
+                    relay: from.relay,
+                    face: from.face,
+                    device: device.clone(),
                     cancel,
                 },
             );
         }
     }
 }
+
+#[cfg(test)]
+#[path = "presence_tests.rs"]
+mod tests;

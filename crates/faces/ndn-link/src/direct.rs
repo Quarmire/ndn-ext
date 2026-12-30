@@ -1695,9 +1695,14 @@ pub(crate) async fn member_loop(
     relay: PeerId,
     stop: CancellationToken,
 ) {
-    let whom = target.whom;
-    punch_loop(links.clone(), target, relay, stop).await;
+    let (whom, key) = (target.whom, target.key);
+    punch_loop(links.clone(), target, relay, stop.clone()).await;
     if let Some(links) = links.upgrade() {
+        // Stopped for a loop through another link: what is noted is that one's.
+        let members = links.members.lock();
+        if stop.is_cancelled() && key.is_some_and(|key| members.contains_key(&key)) {
+            return;
+        }
         links.direct.entries.lock().remove(&whom);
     }
 }

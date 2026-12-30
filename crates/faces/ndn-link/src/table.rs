@@ -498,15 +498,6 @@ impl LinkTable {
         Some(ended)
     }
 
-    /// The face of the link path to `peer`.
-    pub(crate) fn link_face(&self, peer: PeerId) -> Option<FaceId> {
-        let live = self.live.lock();
-        live.values()
-            .filter_map(LiveLink::link)
-            .find(|p| p.peer == Some(peer))
-            .map(|p| p.path.face)
-    }
-
     /// Whether the device with key `fingerprint` is linked (over any path). A link that has
     /// closed counts until it has left the table; see [`is_up`](Self::is_up).
     pub(crate) fn is_linked(&self, fingerprint: &KeyFingerprint) -> bool {
