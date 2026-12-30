@@ -536,7 +536,11 @@ impl Judge<'_> {
     /// `Err`: why none, for the refusal
     /// ([`NO_ENROLLMENT_LINK`](code::NO_ENROLLMENT_LINK), one cause per
     /// namespace).
-    fn enrollment_namespaces(&self, peer: &KeyFingerprint) -> Result<Vec<Name>, LinkDetail> {
+    fn enrollment_namespaces(
+        &self,
+        peer: &KeyFingerprint,
+        may_ask: bool,
+    ) -> Result<Vec<Name>, LinkDetail> {
         let mut namespaces = Vec::new();
         let mut why_not = Vec::new();
         let runs_ca: Vec<Name> = self
@@ -577,7 +581,7 @@ impl Judge<'_> {
                     && self
                         .pairing_codes
                         .as_deref()
-                        .is_some_and(|codes| ca_admits(codes, ns, peer)) =>
+                        .is_some_and(|codes| ca_admits(codes, ns, peer, may_ask)) =>
                 {
                     namespaces.push(ns.clone())
                 }
@@ -1425,13 +1429,15 @@ impl Judge<'_> {
         let itself = (codes && !proven.identities.is_empty())
             .then(|| {
                 let identities = Ok(proven.identities.clone());
-                decide_identified(self, fingerprint, identities, None, None).ok()
+                decide_known(self, fingerprint, identities, None, None, false).ok()
             })
             .flatten()
             .filter(|a| a.enrollment.is_none() && !a.identities.is_empty());
+        // Who asks again shows no certificate, and isn't known as another person's device.
+        let may_ask = hello.certificates.is_empty() && !self.of_another_person(&fingerprint, peer);
         let mut admitted = match itself {
             Some(admitted) => admitted,
-            None => match decide_identified(self, fingerprint, identities, peer, dialed) {
+            None => match decide_known(self, fingerprint, identities, peer, dialed, may_ask) {
                 Err(refusal) if unproven => {
                     let bare = dialed.is_none() && hello.certificates.is_empty();
                     let known = self.news_of(hello, &fingerprint, peer, dialed);
@@ -1536,6 +1542,34 @@ impl Judge<'_> {
         (self.own_role_in(ns).is_none() && revokes_a_ca(&ctx)).then(|| ns.clone())
     }
 
+    /// The held namespace of the device that `key` is known for here: by the entry `peer`, if it
+    /// has a key, or, of who dialled in, by the links there were.
+    fn namespace_known_of(
+        &self,
+        key: &KeyFingerprint,
+        peer: Option<PeerId>,
+        dialed: Option<PeerId>,
+    ) -> Option<Name> {
+        let entry = peer.and_then(|id| self.peers.get(id));
+        let entry = entry.filter(|e| e.key.is_some());
+        let device = (entry.and_then(|e| e.device.clone()))
+            .or_else(|| self.memory.filter(|_| dialed.is_none())?.device_of(key))?;
+        let ctx = self.keyring().held_for(&device)?;
+        Some(ctx.namespace().clone()).filter(|ns| !ns.is_empty())
+    }
+
+    /// Whether who dialled in with `key` is known as another person's device: by its links, or by
+    /// what it is granted here.
+    fn of_another_person(&self, key: &KeyFingerprint, peer: Option<PeerId>) -> bool {
+        match self.namespace_known_of(key, peer, None) {
+            Some(ns) => self.own_role_in(&ns).is_none(),
+            None => {
+                let now = std::time::SystemTime::now();
+                !self.grants.live_entries(key, now).is_empty()
+            }
+        }
+    }
+
     /// The held namespace whose news a link with the device of `hello` may
     /// carry ([`Enrollment::News`]): it shows a certificate of a device there
     /// that is valid now, and it is what the entry `peer` stands for, if any.
@@ -1569,23 +1603,9 @@ impl Judge<'_> {
             if known_revoked {
                 return None;
             }
-            let entry = entry.filter(|e| e.key.is_some());
-            let device = (entry.and_then(|e| e.device.clone()))
-                .or_else(|| self.memory.filter(|_| dialed.is_none())?.device_of(key));
-            let theirs = device
-                .and_then(|d| self.keyring().held_for(&d))
-                .map(|ctx| ctx.namespace().clone())
-                .filter(|ns| !ns.is_empty());
+            let theirs = self.namespace_known_of(key, peer, dialed);
             // Of another person, who asks for this one's without saying so.
-            let asks = dialed.is_none()
-                && match &theirs {
-                    Some(ns) => self.own_role_in(ns).is_none(),
-                    None => {
-                        let now = std::time::SystemTime::now();
-                        !self.grants.live_entries(key, now).is_empty()
-                    }
-                };
-            return if asks {
+            return if dialed.is_none() && self.of_another_person(key, peer) {
                 let own = self.own_devices();
                 own.first().map(|d| self.namespace_of(d))
             } else {
@@ -2132,13 +2152,16 @@ fn revokes_a_ca(ctx: &SignedTrustContext) -> bool {
 
 /// The admission matrix, once the peer's certificates are judged
 /// (`identities`: every identity it proved, never empty when `Ok`) and its
-/// peer entry found (`peer`).
-fn decide_identified(
+/// peer entry found (`peer`). `may_ask`: it may be a device of this one's person that asks again
+/// after a recovery.
+#[allow(clippy::too_many_arguments, reason = "the matrix's inputs")]
+fn decide_known(
     judge: &Judge<'_>,
     fingerprint: KeyFingerprint,
     identities: Result<Vec<Identity>, Unidentified>,
     peer: Option<PeerId>,
     dialed: Option<PeerId>,
+    may_ask: bool,
 ) -> Result<Admitted, Refusal> {
     // A remembered peer (ndn-link §17C) is a peer entry for the dial this
     // device made and for no link it did not dial: a link that came in is
@@ -2339,7 +2362,7 @@ fn decide_identified(
         Err(why) if !key_expected => {
             // A device this relay does not know may enroll over it.
             let no_enrollment_link = if unasked {
-                match judge.enrollment_namespaces(&fingerprint) {
+                match judge.enrollment_namespaces(&fingerprint, may_ask) {
                     Ok(namespaces) => {
                         return Ok(admitted(
                             Vec::new(),
@@ -2620,7 +2643,7 @@ fn serve(
             if refusal.reason == CloseReason::NotServed
                 && foreign
                 && unasked
-                && let Ok(namespaces) = judge.enrollment_namespaces(&fingerprint)
+                && let Ok(namespaces) = judge.enrollment_namespaces(&fingerprint, false)
             {
                 refusal.detail.append(
                     ". ",
@@ -2859,15 +2882,16 @@ pub(crate) fn in_enrollment(
 
 /// Whether this device, running `ns`'s CA with a role that may not relay, admits the
 /// enrollment link of key `peer` at its CA: a pairing code of `ns` is open, a recovery made here
-/// lets devices ask again, or the CA keeps a
+/// lets devices ask again and the peer may be one (`may_ask`), or the CA keeps a
 /// request a code made whose joiner named `peer` as its link key (§8.1).
 pub(crate) fn ca_admits(
     codes: &dyn crate::introduce::PairingCodes,
     ns: &Name,
     peer: &KeyFingerprint,
+    may_ask: bool,
 ) -> bool {
     codes.code_open_for(ns)
-        || codes.asks_again_for(ns)
+        || (may_ask && codes.asks_again_for(ns))
         || !codes.code_requests_for(ns, peer).is_empty()
 }
 
@@ -2970,9 +2994,9 @@ enum Filter {
 }
 
 /// The namespaces of an enrollment link this device admitted only as their CA's device
-/// (§8.1), judged at every packet. While a code of the namespace is open the link carries its
-/// enrollment at the CA; while only requests of the peer a code made are kept, it carries what
-/// any of them allows: each one's status and the CA's own key and certificates (what validates
+/// (§8.1), judged at every packet. While a code of the namespace is open, or devices may ask
+/// again, the link carries its enrollment at the CA; while requests of the peer a code made are
+/// kept, it carries what any of them allows: each one's status and the CA's own key and certificates (what validates
 /// that status, approved or denied), and, unless it is denied, the NDNCERT exchange its polls
 /// run (`<ns>/CA/NEW`, `<ns>/CA/CHALLENGE/…`, which the CA judges itself), the keys and
 /// certificates of the keys the held context lists as the root device's or as the person
@@ -3001,13 +3025,15 @@ impl AtCa {
         let mut held = false;
         for ns in &self.namespaces {
             let ns_only = std::slice::from_ref(ns);
-            let carried = if codes.code_open_for(ns) || codes.asks_again_for(ns) {
-                held = true;
-                match filter {
+            let open = codes.code_open_for(ns) || codes.asks_again_for(ns);
+            held |= open;
+            let at_ca = open
+                && match filter {
                     Filter::Scope => in_enrollment(&self.keyring, ns_only, name, true),
                     Filter::Interests => at_ca_endpoint(&self.keyring, ns_only, name),
-                }
-            } else {
+                };
+            // Beside that, what a request of the peer's own needs.
+            let carried = at_ca || {
                 let requests = codes.code_requests_for(ns, &self.peer);
                 held |= !requests.is_empty();
                 requests.iter().any(|request| {
@@ -5498,6 +5524,17 @@ mod tests {
         }
     }
 
+    /// As a device that may ask again.
+    fn decide_identified(
+        judge: &Judge<'_>,
+        fingerprint: KeyFingerprint,
+        identities: Result<Vec<Identity>, Unidentified>,
+        peer: Option<PeerId>,
+        dialed: Option<PeerId>,
+    ) -> Result<Admitted, Refusal> {
+        decide_known(judge, fingerprint, identities, peer, dialed, true)
+    }
+
     /// Pairing codes open for each namespace of `open` (each listing the record
     /// `<ns>/CA/32=hint/t`), and the requests made from a code the CA still keeps, by
     /// namespace and the link key their joiner named.
@@ -5554,6 +5591,11 @@ mod tests {
 
     /// The admin device `/a/admin/laptop` running A's CA, making the pairing codes `codes`.
     async fn ca_device_with(codes: Arc<Codes>) -> World {
+        ca_device_among(codes, Vec::new()).await
+    }
+
+    /// [`ca_device_with`], its peer entries `peers`.
+    async fn ca_device_among(codes: Arc<Codes>, peers: Vec<PeerSpec>) -> World {
         let a = namespace("/a", 10).await;
         let keyring = Arc::new(Keyring::new());
         let ctx = namespace_context(&a.name)
@@ -5579,7 +5621,7 @@ mod tests {
         };
         let mut world = World::new(
             RunsCa(Bare(keyring, None, chain), vec![ca]),
-            Vec::new(),
+            peers,
             ServePolicy::Own,
         );
         world.pairing_codes = Some(codes);
@@ -5620,6 +5662,56 @@ mod tests {
             },
         ));
         assert!(!judge.only_asks_again(namespaces, &THEIRS));
+    }
+
+    /// While a recovery lets devices ask again, another person's device gets what it got before:
+    /// the news where it is known here, with no certificate or an old one, never the link for
+    /// asking. A device of this person's, and one nobody knows, gets that link.
+    #[tokio::test]
+    async fn another_persons_device_is_given_no_link_for_asking_again() {
+        let (a, b) = (namespace("/a", 10).await, namespace("/b", 50).await);
+        let (bobs, _) = b.device("member", "phone", 51).await;
+        let (hers, _) = a.device("member", "tablet", 52).await;
+        let entry = |key: &PeerKey, device| PeerSpec {
+            remembered: true,
+            ..spec(Some(key.fingerprint()), Some(device))
+        };
+        let known = vec![
+            entry(&bobs, "/b/member/phone"),
+            entry(&hers, "/a/member/tablet"),
+        ];
+        let codes = Codes::open(&[]);
+        codes
+            .again
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let world = ca_device_among(codes, known).await;
+        let judge = world.judge();
+        judge.keyring().adopt(Arc::new(b.context())).unwrap();
+        let link = async |key: &PeerKey, shows: Vec<Bytes>| {
+            let decided = judge.decide(key, &hello(shows), &CH, None).await;
+            decided.map(|a| a.enrollment).map_err(|r| r.reason)
+        };
+        let news = Ok(Some(Enrollment::News(n("/a"), None)));
+        assert_eq!(link(&bobs, Vec::new()).await, news);
+        let asks = Ok(Some(Enrollment::Relay(vec![n("/a")], None)));
+        assert_eq!(link(&hers, Vec::new()).await, asks);
+        let (nobody, _) = b.device("member", "new", 53).await;
+        assert_eq!(link(&nobody, Vec::new()).await, asks);
+        world
+            .grants
+            .put(granted(&nobody, &["/d"], GrantRole::Writer));
+        assert_eq!(link(&nobody, Vec::new()).await, news, "by a grant alone");
+        // One of a person not held here, by its certificate.
+        let c = namespace("/c", 60).await;
+        let (carols, shows) = c.device("member", "phone", 61).await;
+        let refused = link(&carols, shows).await;
+        assert!(
+            matches!(
+                refused,
+                Err(CloseReason::Unrecognized | CloseReason::NotServed)
+            ),
+            "{refused:?}"
+        );
     }
 
     /// R28: an enrollment link a CA device whose role may not relay admitted while a code was
@@ -5797,21 +5889,25 @@ mod tests {
             "/a/32=enc/KEY/p1",
             "/a/32=enc/KEY/p1/NDNCERT/v=1",
         ];
-        for name in public {
-            assert!(carried(name), "{name} is carried while the request stands");
-        }
-        for name in [
-            "/a/32=enc/32=grant/p1/32=set",
-            "/a/32=enc/32=grant/p1/32=set/v=1",
-            "/a/32=enc/32=grant/p1/rrrrrrrrrrrrrrrr",
-            "/a/shared/KEY/a",
-            "/a/KEY/root",
-            "/a/member/x/KEY/device",
-            "/a/member/x/KEY/device/NDNCERT/v=1",
-            "/a/admin/laptop/KEY/k",
-            "/a/32=enc/KEY/p2/NDNCERT/v=1",
-        ] {
-            assert!(!carried(name), "{name} is not carried");
+        let again = |on| codes.again.store(on, std::sync::atomic::Ordering::Relaxed);
+        for others_ask in [true, false] {
+            again(others_ask);
+            for name in public {
+                assert!(carried(name), "{name} is carried while the request stands");
+            }
+            for name in [
+                "/a/32=enc/32=grant/p1/32=set",
+                "/a/32=enc/32=grant/p1/32=set/v=1",
+                "/a/32=enc/32=grant/p1/rrrrrrrrrrrrrrrr",
+                "/a/shared/KEY/a",
+                "/a/KEY/root",
+                "/a/member/x/KEY/device",
+                "/a/member/x/KEY/device/NDNCERT/v=1",
+                "/a/admin/laptop/KEY/k",
+                "/a/32=enc/KEY/p2/NDNCERT/v=1",
+            ] {
+                assert!(!carried(name), "{name} is not carried");
+            }
         }
         codes.requests.lock()[0].2.poll = None;
         for name in public {
