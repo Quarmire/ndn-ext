@@ -1064,6 +1064,20 @@ impl LinkTable {
             .is_some_and(|l| l.news.is_some())
     }
 
+    /// Whether a dial of ours to `fingerprint` that the other device closed
+    /// for another link has that link here. One for a namespace's news alone
+    /// is none, since the dial was for more; but the other device's first
+    /// contact is one, whatever it carries here: it stays against the dial
+    /// ([`register`](Self::register)).
+    pub(crate) fn stands_for_dial(&self, fingerprint: &KeyFingerprint) -> bool {
+        let live = self.live.lock();
+        live.get(fingerprint).is_some_and(|l| {
+            let theirs = |p: &LivePath| p.first_contact && p.path.direction == Direction::Accepted;
+            let mut up = l.paths.iter().filter(|p| !p.path.handle.is_closed());
+            up.any(|p| l.news.is_none() || theirs(p))
+        })
+    }
+
     /// The dial of peer `peer` gave way to the link up to `fingerprint`, and
     /// no peer entry named that link when it came up (this device accepted
     /// it before the host added the peer): it was judged, told and routed as
@@ -1724,6 +1738,33 @@ mod tests {
             }
             let left = ends.map(|h| !h.is_closed());
             assert_eq!(left, [true, false], "{mine:?} {at_joiner} {contact_first}");
+        }
+    }
+
+    /// The other device closed our dial for a link: which of those here is it?
+    #[tokio::test]
+    async fn a_link_for_the_news_stands_for_a_dial_only_as_their_first_contact() {
+        let mut wire = Wire::new();
+        let news = Some(n("/a"));
+        for (news, first_contact, direction, stands) in [
+            (None, false, Direction::Accepted, true),
+            (None, true, Direction::Dialed, true),
+            (news.clone(), false, Direction::Accepted, false),
+            (news.clone(), false, Direction::Dialed, false),
+            (news.clone(), true, Direction::Dialed, false),
+            (news, true, Direction::Accepted, true),
+        ] {
+            let table = LinkTable::default();
+            assert!(!table.stands_for_dial(&PHONE));
+            let mut link = wire.path(PathKind::Link, vec![phone_of("/a")]).await;
+            let what = format!("{news:?} {first_contact} {direction:?}");
+            (link.news, link.first_contact) = (news, first_contact);
+            link.path.direction = direction;
+            let handle = link.path.handle.clone();
+            assert!(table.register(link, None, || None, || ()).is_ok());
+            assert_eq!(table.stands_for_dial(&PHONE), stands, "{what}");
+            handle.close(CloseReason::Released, "gone");
+            assert!(!table.stands_for_dial(&PHONE), "{what}: closed");
         }
     }
 

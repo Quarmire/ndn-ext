@@ -923,7 +923,7 @@ impl Links {
                     ..
                 }
             );
-            if replaced && matches!(origin, Origin::Dialed(_)) && self.table.is_up(&key) {
+            if replaced && matches!(origin, Origin::Dialed(_)) && self.table.stands_for_dial(&key) {
                 let exists = LinkDetail::new(code::LINK_EXISTS, ALREADY_LINKED);
                 return NotLinked {
                     detail: e.detail.caused_by(exists),
