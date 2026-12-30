@@ -905,7 +905,36 @@ impl Links {
     /// Run a handshaken connection to its end: exchange hellos, decide,
     /// admit (or refuse), and register the link or its direct path.
     /// Returns the path's handle once it is up.
+    ///
+    /// Of two links between two devices both close the same one, and either
+    /// may be first. A dial that the other device closed for the link that is
+    /// up here ends as one this device closed for it ([`link_exists`]).
     pub(crate) async fn establish(
+        self: &Arc<Self>,
+        hs: Handshaken,
+        origin: Origin,
+    ) -> Result<LinkHandle, NotLinked> {
+        let key = hs.peer_key().fingerprint();
+        self.establish_or_refuse(hs, origin).await.map_err(|e| {
+            let replaced = matches!(
+                e.error,
+                LinkError::Refused {
+                    reason: Some(CloseReason::Replaced),
+                    ..
+                }
+            );
+            if replaced && matches!(origin, Origin::Dialed(_)) && self.table.is_up(&key) {
+                let exists = LinkDetail::new(code::LINK_EXISTS, ALREADY_LINKED);
+                return NotLinked {
+                    detail: e.detail.caused_by(exists),
+                    error: e.error,
+                };
+            }
+            e
+        })
+    }
+
+    async fn establish_or_refuse(
         self: &Arc<Self>,
         mut hs: Handshaken,
         origin: Origin,

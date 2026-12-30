@@ -1277,7 +1277,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use bytes::Bytes;
-    use ndn_face_quic::{LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
+    use ndn_face_quic::{KeyError, LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
     use ndn_security::{Certificate, Ed25519Signer, Keyring};
     use ndn_transport::{Face, FaceId, FaceKind};
     use parking_lot::Mutex;
@@ -1390,12 +1390,26 @@ mod tests {
     }
 
     /// One device: its links, what its forwarder was given, the address it
-    /// listens at (when it does) and its key.
+    /// listens at (when it does) and its key; and whether it is slow.
     struct Party {
         links: Arc<Links>,
         faces: Arc<Faces>,
         addr: Option<SocketAddr>,
         key: KeyFingerprint,
+        slow: Arc<AtomicBool>,
+    }
+
+    /// A key that takes its time while the device is slow. It is asked for last before a link is
+    /// recorded, so the other end records it first.
+    struct SlowKey(LinkKey, Arc<AtomicBool>);
+
+    impl LinkKeySource for SlowKey {
+        fn current(&self) -> Result<LinkKey, KeyError> {
+            if self.1.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            self.0.current()
+        }
     }
 
     /// A device with key seed `seed`. `listen`: a loopback socket, taking an
@@ -1414,7 +1428,8 @@ mod tests {
     ) -> Party {
         let key = key(seed);
         let fingerprint = key.fingerprint();
-        let key: Arc<dyn LinkKeySource> = Arc::new(key);
+        let slow = Arc::new(AtomicBool::new(false));
+        let key: Arc<dyn LinkKeySource> = Arc::new(SlowKey(key, Arc::clone(&slow)));
         let transport = LinkTransportConfig::default();
         let socket = listen.then(|| {
             Arc::new(
@@ -1455,6 +1470,7 @@ mod tests {
             faces,
             addr,
             key: fingerprint,
+            slow,
         }
     }
 
@@ -1552,11 +1568,14 @@ mod tests {
 
     /// The inviter dials a joiner, as its memory does with one it knows, while the joiner's first
     /// contact is up: that link stays at both ends, whoever has the smaller key, and the dial is
-    /// told that there is one.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// told that there is one, whichever end closes it first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_inviters_dial_takes_no_first_contact_away() {
         let cancel = CancellationToken::new();
-        for (inviter, joiner) in [(21, 22), (22, 21)] {
+        let keys = [(21, 22), (22, 21)];
+        for ((inviter, joiner), joiner_first) in
+            keys.into_iter().flat_map(|k| [(k, true), (k, false)])
+        {
             let name = n(&format!("/ns/member/d{inviter}/KEY/k"));
             let signer = Ed25519Signer::from_seed(&[inviter; 32], name.clone());
             let own = ndn_security::cert_name::new_cert_name(&name, "self");
@@ -1576,6 +1595,8 @@ mod tests {
                 (of(&inviter), of(&joiner))
             };
             let up = faces();
+            let slow = if joiner_first { &inviter } else { &joiner };
+            slow.slow.store(true, Ordering::SeqCst);
 
             let at = vec![joiner.addr.unwrap()];
             let entry = PeerSpec {
