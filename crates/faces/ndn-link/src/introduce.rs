@@ -686,16 +686,22 @@ impl Links {
         );
     }
 
-    /// This device joined by a code of the device with `key`, which has no other entry here. That
-    /// device took the code's dial for a stranger's, on an introduction link, and what the join
+    /// This device joined by a code of the device with `key`; `first`: it has no other entry here.
+    /// That device took the code's dial for a stranger's, on an introduction link, and what the join
     /// changed there says nothing to a link that is up; this device cannot tell from its side. So
     /// the link is made again, now with the full hello, unless an adoption had it made again
     /// before ([`relink_identified`](Self::relink_identified)). Not to a party that has shown no
     /// certificate of the device dialled: to it this device goes on saying nothing.
-    pub(crate) fn relink_joined(&self, key: &KeyFingerprint) {
-        let Some(peer) = self.table.proven_code_dial(key) else {
+    ///
+    /// With an entry before this one that device had this one's too, and served it by the hello.
+    /// A first contact showed none, so its link is made again then as well.
+    pub(crate) fn relink_joined(&self, key: &KeyFingerprint, first: bool) {
+        let Some((peer, first_contact)) = self.table.proven_code_dial(key) else {
             return;
         };
+        if !first && !first_contact {
+            return;
+        }
         // Before the link closes, so the dial that follows sends it.
         self.first_contacts.lock().remove(&peer);
         // The link may be the host's entry's, which was never a code's.
@@ -1081,6 +1087,8 @@ impl Links {
                 continue;
             }
             if self.table.is_identified(&key) && !self.serves_nothing(&key, id) {
+                // To the device there it is a stranger's still, when it is a first contact.
+                self.relink_joined(&key, false);
                 continue;
             }
             self.drop_peer(id, why);
@@ -1247,15 +1255,15 @@ mod tests {
         s.parse().unwrap()
     }
 
-    /// No namespace held and no certificate: the devices are strangers.
-    struct NoTrust(Arc<Keyring>);
+    /// No namespace held, and the certificates it shows: the devices are strangers.
+    struct NoTrust(Arc<Keyring>, Vec<Bytes>);
 
     impl LinkTrust for NoTrust {
         fn keyring(&self) -> &Arc<Keyring> {
             &self.0
         }
         fn own_chain(&self) -> Vec<Bytes> {
-            Vec::new()
+            self.1.clone()
         }
         fn known_certificate(&self, _: &Name) -> Option<Certificate> {
             None
@@ -1350,6 +1358,17 @@ mod tests {
     /// A device with key seed `seed`. `listen`: a loopback socket, taking an
     /// introduction link from a stranger while `offer_open`.
     fn party(seed: u8, listen: bool, offer_open: bool, cancel: &CancellationToken) -> Party {
+        party_showing(Vec::new(), seed, listen, offer_open, cancel)
+    }
+
+    /// [`party`], showing `chain` in its hellos.
+    fn party_showing(
+        chain: Vec<Bytes>,
+        seed: u8,
+        listen: bool,
+        offer_open: bool,
+        cancel: &CancellationToken,
+    ) -> Party {
         let key = key(seed);
         let fingerprint = key.fingerprint();
         let key: Arc<dyn LinkKeySource> = Arc::new(key);
@@ -1371,7 +1390,7 @@ mod tests {
             LinkSetup {
                 peers: Vec::new(),
                 key,
-                trust: Arc::new(NoTrust(Arc::new(Keyring::new()))),
+                trust: Arc::new(NoTrust(Arc::new(Keyring::new()), chain)),
                 faces: Arc::clone(&faces) as Arc<dyn FaceSink>,
                 paths: Arc::new(ConfiguredEndpoints),
                 candidates: Vec::new(),
@@ -1486,6 +1505,48 @@ mod tests {
         assert_eq!(second.added, None, "the second dial adds no peer");
         assert_eq!(joiner.links.report().links.len(), 1);
         assert_eq!(joiner.faces.live.lock().len(), 1);
+    }
+
+    /// The inviter dials a joiner, as its memory does with one it knows, while the joiner's first
+    /// contact is up: that link stays at both ends, whoever has the smaller key, and the dial is
+    /// told that there is one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_inviters_dial_takes_no_first_contact_away() {
+        let cancel = CancellationToken::new();
+        for (inviter, joiner) in [(21, 22), (22, 21)] {
+            let name = n(&format!("/ns/member/d{inviter}/KEY/k"));
+            let signer = Ed25519Signer::from_seed(&[inviter; 32], name.clone());
+            let own = ndn_security::cert_name::new_cert_name(&name, "self");
+            let public = signer.public_key_bytes();
+            let certificate =
+                ndn_security::encode_cert_data(&own, &public, &signer, 0, u64::MAX / 2);
+            let chain = vec![certificate.await.unwrap()];
+            let inviter = party_showing(chain, inviter, true, true, &cancel);
+            let joiner = party(joiner, true, true, &cancel);
+            let (device, at) = (n("/alice/member/laptop"), inviter.addr.unwrap());
+            let within = Duration::from_secs(5);
+            let contact = joiner.links.dial_first(device, at, within, routes());
+            contact.await.unwrap();
+            until("up at both", || inviter.links.table.is_up(&joiner.key)).await;
+            let faces = || {
+                let of = |p: &Party| p.faces.live.lock().clone();
+                (of(&inviter), of(&joiner))
+            };
+            let up = faces();
+
+            let at = vec![joiner.addr.unwrap()];
+            let entry = PeerSpec {
+                key: Some(joiner.key),
+                ..PeerSpec::default()
+            };
+            let id = inviter.links.add_dialled(entry, at.clone());
+            let dial = inviter.links.dial_race(id, joiner.key, &at, within);
+            let why = dial.await.map(|_| "a second link").unwrap_err();
+            assert!(link_exists(&why), "{why:?}");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(faces(), up);
+            assert!(joiner.links.table.is_up(&inviter.key));
+        }
     }
 
     /// Two dials at once, and the link of the one that comes first ends at some moment: the other

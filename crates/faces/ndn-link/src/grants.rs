@@ -529,10 +529,7 @@ impl Links {
                 .remove(&Who::new(key, grant.namespaces.clone()), &grant.folder);
             self.route_grant_groups(&key);
             self.look_again(&key);
-            // With an entry before this one the device had this one's too, and served it.
-            if first {
-                self.relink_joined(&key);
-            }
+            self.relink_joined(&key, first);
         }
         match replaced {
             Some((previous, How::Expired, true)) => {

@@ -335,6 +335,54 @@ async fn who_left_and_joins_again_hears_at_once() {
     assert_eq!((laptop.face(bob.key), bob.face(laptop.key)), up);
 }
 
+/// Who is in one of her collections already joins another over a first contact, which shows her nothing of him and took
+/// the place of the full link that came up at the same moment. It is made again as a full one: after the join, and also
+/// when that fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_contact_of_somebody_let_in_before_becomes_a_full_link() {
+    let w = World::new().await;
+    let laptop = w.device("/alice", "laptop").await;
+    let p = laptop.collection("photos", false).await;
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Write).await;
+    let first_contact = async || {
+        for _ in 0..20 {
+            laptop.links.set_online(false);
+            until("apart", LONG, async || {
+                !laptop.linked(bob.key) && !bob.linked(laptop.key)
+            })
+            .await;
+            laptop.links.set_online(true);
+            let routes = ndn_pair_code::introduction_prefixes(&laptop.name()).into();
+            let dial = (bob.links).dial_first(laptop.name(), laptop.addr, LONG, routes);
+            if dial.await.is_ok_and(|c| c.added.is_some()) {
+                return;
+            }
+        }
+        panic!("a full link was there first every time");
+    };
+    let full = async || {
+        until("she knows who he is", SOON, async || {
+            let at_hers = laptop.links.report();
+            let link = at_hers.links.iter().find(|l| l.key == Some(bob.key));
+            link.is_some_and(|l| l.device == Some(bob.name()))
+        })
+        .await;
+    };
+    let more = laptop.collection("letters", false).await;
+    let code = laptop.code(&more, Role::Write).await;
+    first_contact().await;
+    bob.join(&code).await;
+    full().await;
+    bob.gets(&laptop.write(&more, "a letter").await, SOON).await;
+    laptop.gets(&bob.write(&p, "a photo").await, SOON).await;
+
+    let _open = laptop.code(&more, Role::Write).await;
+    first_contact().await;
+    bob.links.undial_by_key(laptop.key, "the join failed");
+    full().await;
+    laptop.gets(&bob.write(&p, "another").await, SOON).await;
+}
+
 /// After a restart it is the memory that dials the inviter. The memory forgets them as he leaves, and the link it made
 /// ends all the same.
 #[tokio::test(flavor = "multi_thread")]

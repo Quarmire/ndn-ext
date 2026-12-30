@@ -92,7 +92,8 @@
 //! them; the link's end takes them all. Persistent peers are
 //! dialled again with [`Backoff`] whenever their link drops. Between two
 //! devices there is one link: when both dial, the link dialled by the device
-//! with the smaller key fingerprint stays ([`keeps_existing`]).
+//! with the smaller key fingerprint stays ([`keeps_existing`]), and before
+//! that one whose dialler showed no certificate, a code's first contact.
 //!
 //! # Channel frames
 //!

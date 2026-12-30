@@ -1197,6 +1197,8 @@ impl Links {
         }
         let terms = judge.terms(&admitted);
         let by_key = judge.rests_on_key(&admitted);
+        let dialler = if dialed.is_some() { &ours } else { &theirs };
+        let first_contact = direct.is_none() && dialler.certificates.is_empty();
         let quota = (admitted.quota.take(), std::mem::take(&mut admitted.quotas));
         let direction = hs.direction();
         let gone = CancellationToken::new();
@@ -1324,6 +1326,7 @@ impl Links {
                     && !self.relinked.lock().contains(&id)
                     && !self.peers.get(id).is_some_and(|p| p.remembered)
             }),
+            first_contact,
             devices: admitted.proved.clone(),
             grant: admitted.grant.clone(),
             ca: admitted.ca.clone(),

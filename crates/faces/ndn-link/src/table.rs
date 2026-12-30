@@ -146,6 +146,8 @@ struct LivePath {
     by_key: bool,
     /// [`Registration::by_code`].
     by_code: bool,
+    /// [`Registration::first_contact`].
+    first_contact: bool,
     /// The CA endpoints it routes toward the peer, by the CA key the peer
     /// proved: a revocation of their certificates ends those routes.
     ca: Vec<CaHolding>,
@@ -239,6 +241,9 @@ pub(crate) struct Registration {
     pub(crate) by_key: bool,
     /// A code's dial made it, and it was not made again since.
     pub(crate) by_code: bool,
+    /// Who dialled it showed no certificate over it, as a code's first contact does. Both
+    /// devices know it of a link, the one from the hello it sent, the other from the one it got.
+    pub(crate) first_contact: bool,
     /// The devices it proved to be in namespaces held here, whether or not they admitted the link: what the host's word
     /// on a device is looked up by.
     pub(crate) devices: Vec<Name>,
@@ -400,6 +405,7 @@ impl LinkTable {
             terms: link.terms,
             by_key: link.by_key,
             by_code: link.by_code,
+            first_contact: link.first_contact,
             ca: link.ca,
             grant: link.grant,
         };
@@ -424,16 +430,25 @@ impl LinkTable {
         // newer link, proven by the same key, replaces it. A closed one is on
         // its way out of the table, and stays for nobody. One for a
         // namespace's news gives way to any that carries more.
+        //
+        // None of that when one of the two is a first contact and the other
+        // side dialled the other: it stays, at any age and whatever it
+        // carries. A join asks over it, and the device that made it takes no
+        // link of the other's for it. By the rule above, the inviter's
+        // memory dialling a joiner it still knows took the link away from
+        // one side and was refused by the other, and neither was left.
         let gives_way = existing.news.is_some() && link.news.is_none();
-        if !gives_way
-            && existing
-                .paths
-                .iter()
-                .filter(|p| p.path.kind == kind && !p.path.handle.is_closed())
-                .filter(|p| p.path.since.elapsed() < DIAL_RACE_WINDOW)
-                .any(|p| {
-                    keeps_existing(p.path.direction, new.path.direction, mine, link.fingerprint)
-                })
+        let stays = |p: &LivePath| {
+            if p.first_contact != new.first_contact && p.path.direction != new.path.direction {
+                return p.first_contact;
+            }
+            !gives_way
+                && p.path.since.elapsed() < DIAL_RACE_WINDOW
+                && keeps_existing(p.path.direction, new.path.direction, mine, link.fingerprint)
+        };
+        if (existing.paths.iter())
+            .filter(|p| p.path.kind == kind && !p.path.handle.is_closed())
+            .any(stays)
         {
             new.path.handle.close(CloseReason::Replaced, text);
             return Err(NotRegistered::Refused(
@@ -958,11 +973,12 @@ impl LinkTable {
     }
 
     /// The peer whose link to `fingerprint` a code's dial made, and which has shown
-    /// this device to be the one dialled.
-    pub(crate) fn proven_code_dial(&self, fingerprint: &KeyFingerprint) -> Option<PeerId> {
+    /// this device to be the one dialled; and whether it is a first contact.
+    pub(crate) fn proven_code_dial(&self, fingerprint: &KeyFingerprint) -> Option<(PeerId, bool)> {
         let live = self.live.lock();
         let path = live.get(fingerprint)?.link()?;
-        (path.by_code && !path.identities.is_empty()).then_some(path.peer)?
+        let proven = path.by_code && !path.identities.is_empty();
+        Some((path.peer.filter(|_| proven)?, path.first_contact))
     }
 
     /// The join by whose code this device dialled `peer` is through: close the
@@ -1471,6 +1487,7 @@ mod tests {
                 terms: vec![Terms::default(); identities.len()],
                 by_key: identities.is_empty(),
                 by_code: false,
+                first_contact: false,
                 identities,
                 grant: None,
                 ca: Vec::new(),
@@ -1646,6 +1663,41 @@ mod tests {
         handle.close(CloseReason::Released, "gone");
         let third = accepted(wire.path(PathKind::Link, vec![phone_of("/a")]).await);
         assert!(table.register(third, mine, || None, || ()).is_ok());
+    }
+
+    /// A code's first contact and a dial of the other device's cross: both devices keep the first
+    /// contact, whichever comes up first at each, whoever has the smaller key, and also when it
+    /// carries a namespace's news and nothing else is known of it.
+    #[tokio::test]
+    async fn a_first_contact_stays_against_the_other_sides_dial() {
+        let mut wire = Wire::new();
+        for (mine, at_joiner, contact_first) in [1u8, 3].into_iter().flat_map(|mine| {
+            [(true, true), (true, false), (false, true), (false, false)]
+                .map(|(joiner, first)| (mine, joiner, first))
+        }) {
+            let table = LinkTable::default();
+            let mine = Some(KeyFingerprint([mine; 32]));
+            let of = |dialed| match dialed {
+                true => Direction::Dialed,
+                false => Direction::Accepted,
+            };
+            let mut contact = wire.path(PathKind::Link, vec![phone_of("/a")]).await;
+            contact.first_contact = true;
+            contact.path.direction = of(at_joiner);
+            contact.news = (!at_joiner).then(|| n("/a"));
+            let mut dial = wire.path(PathKind::Link, vec![phone_of("/a")]).await;
+            dial.path.direction = of(!at_joiner);
+            let ends = [contact.path.handle.clone(), dial.path.handle.clone()];
+            let order = match contact_first {
+                true => [contact, dial],
+                false => [dial, contact],
+            };
+            for link in order {
+                let _ = table.register(link, mine, || None, || ());
+            }
+            let left = ends.map(|h| !h.is_closed());
+            assert_eq!(left, [true, false], "{mine:?} {at_joiner} {contact_first}");
+        }
     }
 
     #[tokio::test]
