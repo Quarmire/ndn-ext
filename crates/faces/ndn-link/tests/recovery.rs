@@ -16,7 +16,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ndn_cert::report::{ContextRefreshInfo, TrustRefusal, code};
 use ndn_cert::roles::Role;
-use ndn_cert::{KitFormat, OldRoot, PolicyInput, RequestStore, RootSecret, YubikeyKit};
+use ndn_cert::{KitFormat, PolicyInput, RequestStore, RootSecret, YubikeyKit};
 use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
 use ndn_face_local::InProcFace;
 use ndn_face_quic::{KeyFingerprint, LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
@@ -1018,10 +1018,10 @@ async fn escrow_word_kit_recovers_through_the_hub(hub_routes: Vec<Name>, validat
             kit: KitSpec::Words,
             namespace: Some(ns()),
             device: "laptop2".into(),
-            old_root: OldRoot::Destroyed,
             kept_kits: Vec::new(),
             cuts: Vec::new(),
             lost: None,
+            in_hand: Vec::new(),
             from: RecoverFrom::Network {
                 endpoints: vec![hub.addr],
             },

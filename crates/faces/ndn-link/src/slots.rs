@@ -13,8 +13,9 @@ use ndn_mgmt_wire::{LinkDetail, link_code as code};
 
 use crate::admission::Refusal;
 use crate::policy::{
-    ENROLLMENT_LINKS_MAX, ENROLLMENT_LINKS_PER_SOURCE, NEWS_LINK_STAYS, NEWS_LINKS_MAX,
-    NEWS_LINKS_PER_SOURCE, UNUSED_LINK_STAYS,
+    ASKING_AGAIN_LINKS_MAX, ASKING_AGAIN_LINKS_PER_SOURCE, ENROLLMENT_LINKS_MAX,
+    ENROLLMENT_LINKS_PER_SOURCE, NEWS_LINK_STAYS, NEWS_LINKS_MAX, NEWS_LINKS_PER_SOURCE,
+    UNUSED_LINK_STAYS,
 };
 
 /// A place taken, in the order they were.
@@ -74,6 +75,16 @@ impl EnrollmentSlots {
             max: NEWS_LINKS_MAX,
             per_source: NEWS_LINKS_PER_SOURCE,
             stays: NEWS_LINK_STAYS,
+        }
+    }
+
+    /// For links whose devices ask to be let in again after a recovery: likewise.
+    pub(crate) fn of_asking_again() -> Self {
+        Self {
+            held: Arc::default(),
+            max: ASKING_AGAIN_LINKS_MAX,
+            per_source: ASKING_AGAIN_LINKS_PER_SOURCE,
+            stays: UNUSED_LINK_STAYS,
         }
     }
 

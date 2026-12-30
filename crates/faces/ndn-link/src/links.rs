@@ -117,6 +117,8 @@ pub struct Links {
     enrollment_slots: EnrollmentSlots,
     /// Of the links for a namespace's news that others dialled.
     news_slots: EnrollmentSlots,
+    /// Of the links that only a recovery made here admits, for devices that ask again.
+    again_slots: EnrollmentSlots,
     pub(crate) direct: Direct,
     signal: OnceLock<Arc<Signal>>,
     pub(crate) waiting: OnceLock<Arc<Waiting>>,
@@ -228,6 +230,7 @@ impl Links {
             dial_turns: DialTurns::default(),
             enrollment_slots: EnrollmentSlots::default(),
             news_slots: EnrollmentSlots::of_news(),
+            again_slots: EnrollmentSlots::of_asking_again(),
             direct: Direct::default(),
             reliability: setup.reliability,
             signal: OnceLock::new(),
@@ -375,6 +378,13 @@ impl Links {
             }
             self.route_demand(id);
         }
+    }
+
+    /// This device lets those of `ns` ask to be let in again from now on
+    /// (`ndn_cert::asked_again`), and didn't before: a device that a recovery cut off and that
+    /// has a link for `ns`'s news alone links again, and gets one it can ask over.
+    pub fn asks_opened(&self, ns: &Name) {
+        self.table.relink_news(ns);
     }
 
     /// The namespaces this device follows (or holds a certificate in), or the
@@ -1186,7 +1196,10 @@ impl Links {
                 return Err(refuse(hs, CloseReason::Replaced, detail));
             }
         }
+        let only_asks_again = matches!(&admitted.enrollment, Some(Enrollment::Relay(of, None))
+            if judge.only_asks_again(of, &peer_fp));
         let slots = match &admitted.enrollment {
+            Some(Enrollment::Relay(..)) if only_asks_again => Some(&self.again_slots),
             Some(
                 Enrollment::Relay(..) | Enrollment::Introduction(_) | Enrollment::Departure(_),
             ) => Some(&self.enrollment_slots),
@@ -1197,7 +1210,7 @@ impl Links {
         // Anybody may take a place for news, and one who comes while a code is open one of a stranger that asks nothing.
         let takes = match &admitted.enrollment {
             Some(Enrollment::News(..) | Enrollment::Introduction(_)) => true,
-            Some(Enrollment::Relay(_, surface)) => surface.is_some(),
+            Some(Enrollment::Relay(_, surface)) => surface.is_some() || only_asks_again,
             _ => false,
         };
         let mut reserved = slots.map(|slots| slots.reserve(remote.ip(), takes));
@@ -1297,6 +1310,16 @@ impl Links {
             (Some(slot), Some(Enrollment::News(_, surface))) => {
                 let joins = surface.clone().filter(|_| theirs.certificates.is_empty());
                 slot.yields_while(move || !joins.as_ref().is_some_and(|s| s.0.open()));
+            }
+            // It keeps its place once its key has a request.
+            (Some(slot), Some(Enrollment::Relay(of, None))) if only_asks_again => {
+                let (codes, of) = (self.pairing_codes.lock().clone(), of.clone());
+                slot.yields_while(move || {
+                    let has = |c: &Arc<dyn crate::introduce::PairingCodes>| {
+                        (of.iter()).any(|ns| !c.code_requests_for(ns, &peer_fp).is_empty())
+                    };
+                    !codes.as_ref().is_some_and(has)
+                });
             }
             (Some(slot), _) => {
                 let link = handle.clone();

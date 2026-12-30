@@ -72,6 +72,12 @@ pub const MAX_CHAIN: usize = 8;
 pub const ENROLLMENT_LINKS_MAX: usize = 32;
 /// …and from one address (several devices may enroll behind one NAT).
 pub const ENROLLMENT_LINKS_PER_SOURCE: usize = 4;
+/// Links to this device's CA at once that only a recovery made here admits, whose
+/// devices ask to be let in again (ndn-link.md §8.4): anybody may ask for one, so
+/// they take no place of a code's…
+pub const ASKING_AGAIN_LINKS_MAX: usize = 4;
+/// …and from one address (her devices may all be behind one NAT).
+pub const ASKING_AGAIN_LINKS_PER_SOURCE: usize = 2;
 /// How long an enrollment or introduction link that never carried a packet has
 /// its place for certain; then a stranger who comes while a code is open and
 /// finds none free takes it. Whoever has a code asks by it at once.

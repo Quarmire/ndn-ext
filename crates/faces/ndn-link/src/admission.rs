@@ -639,6 +639,19 @@ impl Judge<'_> {
         }
     }
 
+    /// Whether an enrollment link in `namespaces` is given to `peer` for nothing but that a
+    /// recovery made here lets devices ask again: this device relays none of them, and has
+    /// neither a code open nor a request of that key.
+    pub(crate) fn only_asks_again(&self, namespaces: &[Name], peer: &KeyFingerprint) -> bool {
+        self.pairing_codes.as_deref().is_some_and(|codes| {
+            namespaces.iter().all(|ns| {
+                !self.relays_enrollment(ns)
+                    && !codes.code_open_for(ns)
+                    && codes.code_requests_for(ns, peer).is_empty()
+            })
+        })
+    }
+
     /// The introduction surface of this device while an offer is open
     /// ([`Introductions::open`]): what a link carries besides its own errand
     /// when a joiner may be the one at the other end.
@@ -1950,6 +1963,9 @@ impl Judge<'_> {
                 // looked up just now. Versions are taken by their own names
                 // and over the sync group alone.
                 let (taken, pointer) = (context.clone(), rdr_metadata_name(ns));
+                let certificate = Arc::new(self.new_certificate(ns, &admitted.fingerprint));
+                let (sent, asked) = (Arc::clone(&certificate), Arc::clone(&certificate));
+                let (within, heard) = (context.clone(), introductions.clone());
                 Admission {
                     verdict: LinkVerdict::default(),
                     scope: Some(LinkScope {
@@ -1958,6 +1974,8 @@ impl Judge<'_> {
                         names: Box::new(move |name: &Name| {
                             name.has_prefix(&context)
                                 || introduced.as_ref().is_some_and(|s| s.0.carries(name))
+                                || certificate.gives(name)
+                                || certificate.asks(name)
                         }),
                         rate: ENROLLMENT_ANSWERS,
                         bandwidth: None,
@@ -1969,18 +1987,27 @@ impl Judge<'_> {
                         // looks for a newer version goes on by name then.
                         answers_in: Some(ndn_face_quic::AnswersIn {
                             names: Box::new(move |name: &Name| {
-                                name.has_prefix(&taken) && !name.has_prefix(&pointer)
+                                (name.has_prefix(&taken) && !name.has_prefix(&pointer))
+                                    || asked.asks(name)
                             }),
                             asked: true,
                         }),
-                        interests_in: None,
+                        interests_in: Some(ndn_face_quic::InterestsIn {
+                            names: Box::new(move |name: &Name| {
+                                name.has_prefix(&within)
+                                    || heard.as_ref().is_some_and(|s| s.0.carries(name))
+                                    || sent.gives(name)
+                            }),
+                            by_hint: false,
+                        }),
                         counts: None,
                         narrowing: None,
                         explain: format!(
                             "the certificate of the device with key {} doesn't hold in the trust \
                              context of {ns} held here, so its link carries that trust context \
-                             alone, for whichever of the two has the older one{}; it links fully \
-                             once it is paired again",
+                             alone, for whichever of the two has the older one, and the \
+                             certificate that a recovery made for that key, if one did{}; it \
+                             links fully once it is certified again",
                             admitted.fingerprint,
                             if introductions.is_some() {
                                 ", and the Interests of the introduction an open offer needs"
@@ -2831,14 +2858,17 @@ pub(crate) fn in_enrollment(
 }
 
 /// Whether this device, running `ns`'s CA with a role that may not relay, admits the
-/// enrollment link of key `peer` at its CA: a pairing code of `ns` is open, or the CA keeps a
+/// enrollment link of key `peer` at its CA: a pairing code of `ns` is open, a recovery made here
+/// lets devices ask again, or the CA keeps a
 /// request a code made whose joiner named `peer` as its link key (§8.1).
 pub(crate) fn ca_admits(
     codes: &dyn crate::introduce::PairingCodes,
     ns: &Name,
     peer: &KeyFingerprint,
 ) -> bool {
-    codes.code_open_for(ns) || !codes.code_requests_for(ns, peer).is_empty()
+    codes.code_open_for(ns)
+        || codes.asks_again_for(ns)
+        || !codes.code_requests_for(ns, peer).is_empty()
 }
 
 /// Why a device running the CA of `ns` (one namespace or a list) takes no enrollment link of
@@ -2849,6 +2879,84 @@ fn no_open_code_text(ns: impl std::fmt::Display) -> String {
          of yours from a code pending, and its role may not relay; make a pairing code on it and \
          pair again, or enroll over a relay of {ns}"
     )
+}
+
+/// The certificate that a recovery made for the key a device has, over a link for the news of
+/// its person's trust context ([`Enrollment::News`]): the person had that device in their hand,
+/// and it needs no pairing. Between a person's own devices alone, and one way: who has it
+/// answers for the one key that this link's handshake proved, and for the CA's that made it;
+/// who was cut off asks for its own. Judged at every packet by the version held then.
+struct NewCertificate {
+    namespace: Name,
+    keyring: Arc<Keyring>,
+    /// The peer's key names, each with the key of the CA that certified it again.
+    of_peer: Vec<(Name, Name)>,
+    /// This device's key, and its certificate's names as this link was made.
+    own: Option<(Name, Vec<Name>)>,
+}
+
+/// `<key>/NDNCERT` and under it.
+fn certificate_of(key: &Name, name: &Name) -> bool {
+    let issuer = name.components().get(key.len());
+    name.has_prefix(key)
+        && issuer.is_some_and(|c| c.value == ndn_security::cert_name::NDNCERT_ISSUER.as_bytes())
+}
+
+impl NewCertificate {
+    fn revoked(&self, name: &Name) -> bool {
+        (self.keyring.held(&self.namespace)).is_none_or(|ctx| ctx.is_revoked(name))
+    }
+
+    /// Whether the peer may ask for `name`.
+    fn gives(&self, name: &Name) -> bool {
+        self.of_peer.iter().any(|(key, ca)| {
+            (certificate_of(key, name) || name.has_prefix(ca))
+                && !self.revoked(key)
+                && !self.revoked(ca)
+        })
+    }
+
+    /// Whether this device asks the peer for `name`: its own certificate doesn't hold any more.
+    fn asks(&self, name: &Name) -> bool {
+        self.own.as_ref().is_some_and(|(key, shown)| {
+            let ca = self.namespace.clone().append("CA").append("KEY");
+            (certificate_of(key, name) || name.has_prefix(&ca) && name.len() > ca.len())
+                && !self.revoked(key)
+                && (shown.is_empty() || shown.iter().any(|c| self.revoked(c)))
+        })
+    }
+}
+
+impl Judge<'_> {
+    fn new_certificate(&self, ns: &Name, peer: &KeyFingerprint) -> NewCertificate {
+        let own_devices = self.own_role_in(ns).is_some();
+        let known = match own_devices {
+            true => self.trust.known_certificates_of_key(peer),
+            false => Vec::new(),
+        };
+        let ca = ns.clone().append("CA").append("KEY");
+        let of_peer = (known.into_iter())
+            .filter(|c| parse_device_key(ns, &c.name).is_some() && c.is_valid_now())
+            .filter_map(|c| {
+                let by = key_name_of(c.issuer.as_deref()?);
+                by.has_prefix(&ca).then(|| (c.key_name(), by))
+            })
+            .collect();
+        let own = (self.own_key.clone())
+            .filter(|key| parse_device_key(ns, key).is_some())
+            .map(|key| {
+                let chain = self.trust.own_chain();
+                let certs = chain.iter().filter_map(decode_certificate);
+                let names = certs.filter(|c| c.name.has_prefix(ns));
+                (key, names.map(|c| (*c.name).clone()).collect())
+            });
+        NewCertificate {
+            namespace: ns.clone(),
+            keyring: Arc::clone(self.keyring()),
+            of_peer,
+            own,
+        }
+    }
 }
 
 /// Which of a scope's filters asks [`AtCa::carries`].
@@ -2893,7 +3001,7 @@ impl AtCa {
         let mut held = false;
         for ns in &self.namespaces {
             let ns_only = std::slice::from_ref(ns);
-            let carried = if codes.code_open_for(ns) {
+            let carried = if codes.code_open_for(ns) || codes.asks_again_for(ns) {
                 held = true;
                 match filter {
                     Filter::Scope => in_enrollment(&self.keyring, ns_only, name, true),
@@ -3917,6 +4025,110 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// ok7-1: over the link for the news alone a device asks for the certificate the recovery made
+    /// for the key it proved, and for its CA's; the one who has it answers that, and asks for
+    /// nothing of the kind. Not for another key's, nor anything else of the CA's or the device's;
+    /// not by another person's device; and not once the key is revoked by name.
+    #[tokio::test]
+    async fn ok7_a_devices_new_certificate_crosses_the_link_for_the_news() {
+        let (old, new) = (namespace("/a", 10).await, namespace("/a", 40).await);
+        let new = Namespace {
+            ca: Ed25519Signer::from_seed(&[44; 32], n("/a/CA/KEY/new")),
+            ..new
+        };
+        let (tablet, chain) = old.device("member", "tablet", 21).await;
+        let (_, again) = new.device("member", "tablet", 21).await;
+        let (desk, desk_chain) = new.device("admin", "desk", 22).await;
+        let cert = |c: &Bytes| Certificate::decode(&Data::decode(c.clone()).unwrap()).unwrap();
+        let recovered = || new.context().with_revocation(n("/a/CA/KEY/ca"));
+        let its = "/a/member/tablet/KEY/k/NDNCERT";
+        let of_ca = "/a/CA/KEY/new/NA";
+        let never = [
+            "/a/member/tablet/KEY/k",
+            "/a/member/tablet/KEY/other/NDNCERT/v=1",
+            "/a/member/tablet/32=obj",
+            "/a/member/phone/KEY/k/NDNCERT/v=1",
+            "/a/CA/NEW",
+            "/a/CA/KEY",
+            "/a/32=enc/KEY/00/NDNCERT/v=1",
+        ];
+
+        // On the desk that recovered. Its own certificate, of the new CA; or another person's.
+        let elsewhere = namespace("/b", 60)
+            .await
+            .device("admin", "desk", 22)
+            .await
+            .1;
+        for (own, known, revoked, gives) in [
+            (&desk_chain, Some(&again[0]), None, true),
+            (&desk_chain, Some(&chain[0]), None, false),
+            (&desk_chain, None, None, false),
+            (
+                &desk_chain,
+                Some(&again[0]),
+                Some("/a/member/tablet/KEY/k"),
+                false,
+            ),
+            (&elsewhere, Some(&again[0]), None, false),
+        ] {
+            let keyring = Arc::new(keyring_with(recovered()));
+            let trust = Bare(Arc::clone(&keyring), known.map(cert), own.clone());
+            let world = World::new(trust, Vec::new(), ServePolicy::Own);
+            let judge = world.judge();
+            let news = Admitted::for_news(tablet.fingerprint(), None, n("/a"), None);
+            let scope = judge.admission_for(&news).scope.unwrap();
+            if let Some(revoked) = revoked {
+                let next = recovered().with_revocation(n(revoked)).with_version(2);
+                keyring.adopt_update(Arc::new(next)).unwrap();
+            }
+            let heard = &scope.interests_in.as_ref().unwrap().names;
+            let taken = &scope.answers_in.as_ref().unwrap().names;
+            for name in [its, &format!("{its}/v=9"), &format!("{of_ca}/v=9")] {
+                let name = n(name);
+                let crosses = ((scope.names)(&name) && heard(&name), taken(&name));
+                assert_eq!(crosses, (gives, false), "{name}");
+            }
+            for name in never.map(n) {
+                assert!(!heard(&name) && !taken(&name), "{name}");
+            }
+        }
+
+        // On the tablet: only once the version that ends its certificate is held.
+        let keyring = Arc::new(keyring_with(old.context()));
+        let trust = Bare(Arc::clone(&keyring), None, chain.clone());
+        let mut world = World::new(trust, Vec::new(), ServePolicy::Own);
+        world.own_key = Some(n("/a/member/tablet/KEY/k"));
+        let judge = world.judge();
+        let news = Admitted::for_news(desk.fingerprint(), None, n("/a"), None);
+        let scope = judge.admission_for(&news).scope.unwrap();
+        let heard = &scope.interests_in.as_ref().unwrap().names;
+        let asked = &scope.answers_in.as_ref().unwrap().names;
+        let theirs = [n(its), n(&format!("{its}/v=9")), n(&format!("{of_ca}/v=9"))];
+        for cut_off in [false, true] {
+            if cut_off {
+                let next = old
+                    .context()
+                    .with_revocation(n("/a/CA/KEY/ca"))
+                    .with_version(2);
+                keyring.adopt_update(Arc::new(next)).unwrap();
+            }
+            for name in &theirs {
+                let crosses = ((scope.names)(name) && asked(name), heard(name));
+                assert_eq!(crosses, (cut_off, false), "{name}");
+            }
+            for name in never.map(n) {
+                assert!(!heard(&name) && !asked(&name), "{name}");
+            }
+        }
+        let next = old
+            .context()
+            .with_revocation(n("/a/CA/KEY/ca"))
+            .with_version(3);
+        let next = next.with_revocation(n("/a/member/tablet/KEY/k"));
+        keyring.adopt_update(Arc::new(next)).unwrap();
+        assert!(!theirs.iter().any(asked), "a revoked key asks for nothing");
     }
 
     /// A device that has taken the recovery shows no certificate until it is paired again. Who
@@ -5292,6 +5504,7 @@ mod tests {
     #[derive(Default)]
     struct Codes {
         open: parking_lot::Mutex<Vec<Name>>,
+        again: std::sync::atomic::AtomicBool,
         requests: parking_lot::Mutex<Vec<(Name, KeyFingerprint, crate::introduce::CodeRequest)>>,
     }
 
@@ -5306,6 +5519,9 @@ mod tests {
     impl crate::introduce::PairingCodes for Codes {
         fn code_open_for(&self, ns: &Name) -> bool {
             self.open.lock().contains(ns)
+        }
+        fn asks_again_for(&self, _: &Name) -> bool {
+            self.again.load(std::sync::atomic::Ordering::Relaxed)
         }
         fn lists_hint(&self, name: &Name) -> bool {
             self.open
@@ -5368,6 +5584,42 @@ mod tests {
         );
         world.pairing_codes = Some(codes);
         world
+    }
+
+    /// LinkSec on OK7e: what strangers take while only a recovery lets devices ask again isn't
+    /// taken from codes; a link for a code, or of a key with a request, isn't one of those.
+    #[tokio::test]
+    async fn a_link_only_for_asking_again_is_told_from_one_for_a_code() {
+        let codes = Codes::open(&[]);
+        let world = ca_device_with(Arc::clone(&codes)).await;
+        let judge = world.judge();
+        let stranger =
+            || decide_identified(&judge, THEIRS, Err(Unidentified::NoCertificate), None, None);
+        assert!(stranger().is_err());
+        codes
+            .again
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let admitted = stranger().unwrap();
+        let Some(Enrollment::Relay(namespaces, _)) = &admitted.enrollment else {
+            panic!("an enrollment link");
+        };
+        assert!(judge.only_asks_again(namespaces, &THEIRS));
+        let scope = judge.scoped_admission(&admitted).scope.unwrap();
+        assert!((scope.interests_in.as_ref().unwrap().names)(&n(
+            "/a/CA/NEW"
+        )));
+        codes.open.lock().push(n("/a"));
+        assert!(!judge.only_asks_again(namespaces, &THEIRS));
+        codes.open.lock().clear();
+        codes.requests.lock().push((
+            n("/a"),
+            THEIRS,
+            crate::introduce::CodeRequest {
+                status: n("/a/CA/STATUS/r"),
+                poll: None,
+            },
+        ));
+        assert!(!judge.only_asks_again(namespaces, &THEIRS));
     }
 
     /// R28: an enrollment link a CA device whose role may not relay admitted while a code was

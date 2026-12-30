@@ -1035,13 +1035,13 @@ impl LinkTable {
         }
     }
 
-    /// A version of `ns` was adopted: close each link for its news, and mark
-    /// its peer to be dialled again, so that the devices judge each other by
-    /// that version. The other device dials again where it dialled.
+    /// A version of `ns` was adopted, or this device's CA lets devices ask
+    /// again: close each link for its news, and mark its peer to be dialled
+    /// again, so that the devices judge each other by that. The other device dials again where it dialled.
     pub(crate) fn relink_news(&self, ns: &Name) {
         self.relink_where(|link, _| {
             (link.news.as_ref() == Some(ns)).then(|| {
-                format!("this device holds another version of {ns} now; it links again by it")
+                format!("this device judges those of {ns} by something new; it links again by it")
             })
         });
     }

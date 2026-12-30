@@ -234,6 +234,11 @@ pub trait PairingCodes: Send + Sync {
     /// withdrawn nor past its signed expiry.
     fn code_open_for(&self, ns: &Name) -> bool;
 
+    /// Whether a recovery of `ns` made on this device lets its devices ask to be let in again
+    /// now (ndn-rs ndncert-extensions.md §6.7): it admits an enrollment link at the CA as an open
+    /// code does, to few places of its own (§8.4).
+    fn asks_again_for(&self, ns: &Name) -> bool;
+
     /// Whether `name` is exactly the record name `<ns>/CA/32=hint/<T>` of a code the CA still
     /// lists, open or ended (used, expired, withdrawn) within its store's retention: a first
     /// contact may ask for these and nothing wider, so the signed record saying a code ended
@@ -280,6 +285,10 @@ pub struct CodePoll {
 impl PairingCodes for ndn_namespace::pair::ca::Pairing {
     fn code_open_for(&self, ns: &Name) -> bool {
         ndn_namespace::pair::ca::Pairing::code_open_for(self, ns)
+    }
+
+    fn asks_again_for(&self, ns: &Name) -> bool {
+        ndn_namespace::pair::ca::Pairing::asks_again_for(self, ns)
     }
 
     fn lists_hint(&self, name: &Name) -> bool {
@@ -1799,6 +1808,9 @@ mod tests {
     impl PairingCodes for Codes {
         fn code_open_for(&self, ns: &Name) -> bool {
             self.open.lock().contains(ns)
+        }
+        fn asks_again_for(&self, _: &Name) -> bool {
+            false
         }
         fn lists_hint(&self, name: &Name) -> bool {
             self.listed.lock().contains(name)
