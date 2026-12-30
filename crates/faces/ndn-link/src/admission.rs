@@ -1380,15 +1380,16 @@ impl Judge<'_> {
         }
         // An entry with its key links a device without a certificate. One this device dialled,
         // of a person who recovered, was cut off: with the entry's routes the Interests for the
-        // certificate it is to get here would go to it.
+        // certificate it is to get here would go to it. Not one known by a certificate that
+        // still counts: it was paired again since, its certificate only lapsed, and it gets the
+        // next one over this link.
         if unproven
             && dialed.is_some()
             && hello.certificates.is_empty()
             && let Some(ns) = self.news_of(hello, &fingerprint, peer, dialed)
-            && self
-                .keyring()
-                .held(&ns)
-                .is_some_and(|ctx| revokes_a_ca(&ctx))
+            && let Some(ctx) = self.keyring().held(&ns)
+            && revokes_a_ca(&ctx)
+            && !self.counts_since(&fingerprint, &ctx)
         {
             return Ok(for_news(peer, ns));
         }
@@ -1459,6 +1460,50 @@ impl Judge<'_> {
             admitted.ca = ca.into_iter().filter(of_held).collect();
         }
         Ok(admitted)
+    }
+
+    /// Whether `ctx` revokes each certificate known of `key` in its namespace, or an
+    /// issuer's; `None`: none is known.
+    pub(crate) fn known_ended(
+        &self,
+        key: &KeyFingerprint,
+        ctx: &SignedTrustContext,
+    ) -> Option<bool> {
+        let ended = |mut cert: Certificate| {
+            for _ in 0..=MAX_CHAIN {
+                if ctx.is_revoked(&cert.name) {
+                    return true;
+                }
+                let Some(issuer) = cert.issuer.clone().filter(|i| **i != *cert.name) else {
+                    return false;
+                };
+                if ctx.is_revoked(&issuer) {
+                    return true;
+                }
+                match self.trust.known_certificate(&issuer) {
+                    Some(next) => cert = next,
+                    None => return false,
+                }
+            }
+            false
+        };
+        let mut known = (self.trust.known_certificates_of_key(key).into_iter())
+            .filter(|c| c.name.has_prefix(ctx.namespace()))
+            .peekable();
+        known.peek()?;
+        Some(known.all(ended))
+    }
+
+    /// Whether a certificate known of `key`, by its last link or otherwise, is one that
+    /// `ctx` doesn't revoke, whether or not it has lapsed.
+    fn counts_since(&self, key: &KeyFingerprint, ctx: &SignedTrustContext) -> bool {
+        let shown = self.memory.and_then(|m| m.record(key));
+        let shown = shown.map(|r| r.certificates).unwrap_or_default();
+        let mut here = (shown.iter())
+            .filter(|c| c.has_prefix(ctx.namespace()))
+            .peekable();
+        (here.peek().is_some() && !here.any(|c| ctx.is_revoked(c)))
+            || self.known_ended(key, ctx) == Some(false)
     }
 
     /// The namespace that a recovery cut this device off from: it is held here
@@ -3898,16 +3943,24 @@ mod tests {
 
     /// Who recovered dials its Hub by the entry the trust context makes, which expects its key.
     /// The Hub took the first version and shows no certificate: that link routes none of its
-    /// names, or the new certificate's Interests go to the old Hub. Where nobody recovered, a
-    /// device known by its key alone is linked with as before.
+    /// names, or the new certificate's Interests go to the old Hub. A computer that recovered
+    /// from nothing knows no certificate of it. Where nobody recovered, or the one known is no
+    /// revoked CA's, it is linked with as before.
     #[tokio::test]
     async fn a_hub_dialled_by_its_key_after_a_recovery_is_no_full_link() {
         let a = namespace("/a", 10).await;
-        let (hub, _) = a.device("node", "hub", 21).await;
+        let (hub, chain) = a.device("node", "hub", 21).await;
         let (_, own) = a.device("admin", "desk", 22).await;
-        let recovered = a.context().with_revocation(n("/a/CA/KEY/old"));
-        for (ctx, news) in [(recovered, true), (a.context(), false)] {
-            let trust = Bare(Arc::new(keyring_with(ctx)), None, own.clone());
+        let known = Certificate::decode(&Data::decode(chain[0].clone()).unwrap()).unwrap();
+        let revoking = |ca: &str| a.context().with_revocation(n(ca));
+        for (ctx, known, news) in [
+            (revoking("/a/CA/KEY/ca"), Some(&known), true),
+            (a.context(), Some(&known), false),
+            // Paired again since the recovery, and its certificate lapsed.
+            (revoking("/a/CA/KEY/old"), Some(&known), false),
+            (revoking("/a/CA/KEY/old"), None, true),
+        ] {
+            let trust = Bare(Arc::new(keyring_with(ctx)), known.cloned(), own.clone());
             let entry = spec(Some(hub.fingerprint()), Some("/a/node/hub"));
             let world = World::new(trust, vec![entry], ServePolicy::Own);
             let (judge, hello) = (world.judge(), hello(Vec::new()));

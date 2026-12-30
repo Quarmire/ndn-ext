@@ -946,7 +946,7 @@ impl Memory {
         }
     }
 
-    fn record(&self, key: &KeyFingerprint) -> Option<PeerRecord> {
+    pub(crate) fn record(&self, key: &KeyFingerprint) -> Option<PeerRecord> {
         self.inner.lock().book.get(key).cloned()
     }
 

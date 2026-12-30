@@ -14,18 +14,23 @@ use std::time::Duration;
 use bytes::Bytes;
 use parking_lot::Mutex;
 
+use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
+use ndn_face_local::{InProcFace, InProcHandle};
 use ndn_face_quic::{
     Admission, CloseReason, KeyFingerprint, LinkEndpoint, LinkError, LinkHello, LinkKey,
     LinkKeySource, LinkTransportConfig, MEMBERSHIP, Membership, PeerKey,
 };
 use ndn_link::policy::{BACKOFF_REFUSED, VIA_RELAY_COST};
 use ndn_link::{
-    ConfiguredEndpoints, FaceSink, Grant, GrantRole, HoldLimits, JoinedRoutes, LinkSetup,
-    LinkTrust, Links, OwnMembership, PeerId, PeerSpec, RelayService, RelaySource, RelayUse, Route,
+    ConfiguredEndpoints, EngineFaces, FaceSink, Grant, GrantRole, HoldLimits, JoinedRoutes,
+    LinkSetup, LinkTrust, Links, OwnMembership, PeerId, PeerSpec, RelayService, RelaySource,
+    RelayUse, Route,
 };
+use ndn_packet::encode::InterestBuilder;
 use ndn_packet::{Data, Name};
 use ndn_security::{
-    Certificate, Ed25519Signer, Keyring, SignedTrustContext, Signer, encode_cert_data,
+    Certificate, Ed25519Signer, Keyring, SecurityProfile, SignedTrustContext, Signer,
+    encode_cert_data,
 };
 use ndn_transport::{Face, FaceId, FaceKind};
 use tokio_util::sync::CancellationToken;
@@ -385,6 +390,21 @@ fn start(
     listen: bool,
     cancel: &CancellationToken,
 ) -> (Arc<Links>, Arc<Recorder>, Option<String>) {
+    let faces = Arc::new(Recorder::default());
+    let on = Arc::clone(&faces) as Arc<dyn FaceSink>;
+    let (links, addr) = start_on(key, trust, peers, listen, cancel, on);
+    (links, faces, addr)
+}
+
+/// [`start`], on the forwarder `faces`.
+fn start_on(
+    key: LinkKey,
+    trust: Trust,
+    peers: Vec<PeerSpec>,
+    listen: bool,
+    cancel: &CancellationToken,
+    faces: Arc<dyn FaceSink>,
+) -> (Arc<Links>, Option<String>) {
     let transport = LinkTransportConfig::default();
     let key: Arc<dyn LinkKeySource> = Arc::new(key);
     let socket = listen.then(|| {
@@ -399,13 +419,12 @@ fn start(
         )
     });
     let addr = socket.as_ref().map(|s| s.local_addr().unwrap().to_string());
-    let faces = Arc::new(Recorder::default());
     let links = Links::start(
         LinkSetup {
             peers,
             key,
             trust: Arc::new(trust),
-            faces: Arc::clone(&faces) as Arc<dyn FaceSink>,
+            faces,
             paths: Arc::new(ConfiguredEndpoints),
             candidates: Vec::new(),
             socket,
@@ -421,7 +440,20 @@ fn start(
         cancel.child_token(),
         &tokio_util::task::TaskTracker::new(),
     );
-    (links, faces, addr)
+    (links, addr)
+}
+
+/// A forwarder, and an application's face on it.
+async fn forwarder() -> (ForwarderEngine, InProcHandle, ShutdownHandle) {
+    let builder = EngineBuilder::new(EngineConfig::default());
+    let (face, app) = InProcFace::new(builder.alloc_face_id(), 64);
+    let (engine, shutdown) = builder
+        .security_profile(SecurityProfile::Disabled)
+        .face(face)
+        .build()
+        .await
+        .unwrap();
+    (engine, app, shutdown)
 }
 
 fn relay_peer(device: &str, endpoint: Option<String>) -> PeerSpec {
@@ -1549,6 +1581,77 @@ async fn a_ca_route_ends_when_the_ca_certificate_lapses() {
         })
         .await;
     cancel.cancel();
+}
+
+/// A Hub paired again after a recovery is dialled by its key when its certificate has lapsed
+/// and it shows none: its link reaches the CA, where it gets the next one. One whose
+/// certificate the recovery ended has the trust context's news alone, and no such route.
+#[tokio::test]
+async fn a_hub_whose_certificate_lapsed_long_after_a_recovery_reaches_the_ca() {
+    for (revoked, reaches) in [("/a/CA/KEY/old", true), ("/a/CA/KEY/ca", false)] {
+        let cancel = CancellationToken::new();
+        let a = namespace("/a", 10).await;
+        let holds = |chain: Vec<Bytes>| {
+            let trust = Trust::new(&[], chain, Vec::new());
+            let ctx = a.context_revoking(2, Some(revoked));
+            trust.keyring.adopt(ctx).unwrap();
+            trust
+        };
+        let hub = a.device("node", "hub", 91).await;
+        let root = Ed25519Signer::from_seed(&[10; 32], n("/a/KEY/root"));
+        let new = || Ed25519Signer::from_seed(&[44; 32], n("/a/CA/KEY/new"));
+        let ca_cert = certificate(new().key_name(), new().public_key_bytes(), &root, "NA").await;
+        let since = Namespace {
+            ca: new(),
+            ca_cert: ca_cert.clone(),
+            ..namespace("/a", 10).await
+        };
+        let desk = since.device("admin", "laptop", 14).await;
+        let [(at_hub, asks, _h), (at_laptop, ca, _l)] = [forwarder().await, forwarder().await];
+        at_laptop.fib().add_nexthop(&n("/a/CA"), ca.face_id(), 0);
+        let (_hub, addr) = start_on(
+            hub.link_key(),
+            holds(Vec::new()),
+            vec![relay_peer("/a/admin/laptop", None)],
+            true,
+            &cancel,
+            Arc::new(EngineFaces(at_hub.clone())),
+        );
+        let runs_it = holds(desk.chain.clone())
+            .running_ca(&since, new(), ca_cert)
+            .knowing(&hub);
+        let entry = PeerSpec {
+            key: Some(hub.link_key().fingerprint()),
+            ..relay_peer("/a/node/hub", addr)
+        };
+        let (_laptop, _) = start_on(
+            desk.link_key(),
+            runs_it,
+            vec![entry],
+            false,
+            &cancel,
+            Arc::new(EngineFaces(at_laptop.clone())),
+        );
+        until("the hub knows the way", || {
+            at_hub.fib().get(&n("/a/CA")).is_some()
+        })
+        .await;
+        let new = n("/a/CA/NEW");
+        let heard = async {
+            loop {
+                let ask = InterestBuilder::new(new.clone()).build();
+                asks.send(ask).await.unwrap();
+                tokio::select! {
+                    _ = ca.recv() => return,
+                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            }
+        };
+        let limit = if reaches { T } else { Duration::from_secs(1) };
+        let heard = tokio::time::timeout(limit, heard).await.is_ok();
+        assert_eq!(heard, reaches, "{revoked} revoked");
+        cancel.cancel();
+    }
 }
 
 /// Finding 6: a newer context that no longer names `/a/CA` as a CA endpoint

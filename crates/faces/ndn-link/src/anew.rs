@@ -15,14 +15,12 @@ use ndn_cert::roles::Role;
 use ndn_face_quic::{CloseReason, KeyFingerprint, LinkHandle};
 use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::Name;
-use ndn_security::Certificate;
 
 use crate::admission::{Admitted, Enrollment, Identity};
 use crate::introduce::Introductions as _;
 use crate::links::Links;
 use crate::memory::{DIAL_WITHIN, PeerRecord};
 use crate::peer::{PeerId, PeerSpec};
-use crate::policy::MAX_CHAIN;
 
 /// Whom a dial asks for who doesn't have the key remembered.
 pub(crate) struct Asked {
@@ -61,34 +59,8 @@ impl Links {
         let Some(ctx) = self.trust.keyring().held(person) else {
             return false;
         };
-        if record.certificates.iter().any(|c| ctx.is_revoked(c)) {
-            return true;
-        }
-        let ended = |mut cert: Certificate| {
-            for _ in 0..=MAX_CHAIN {
-                if ctx.is_revoked(&cert.name) {
-                    return true;
-                }
-                let Some(issuer) = cert.issuer.clone().filter(|i| **i != *cert.name) else {
-                    return false;
-                };
-                if ctx.is_revoked(&issuer) {
-                    return true;
-                }
-                match self.trust.known_certificate(&issuer) {
-                    Some(next) => cert = next,
-                    None => return false,
-                }
-            }
-            false
-        };
-        let mut known = (self
-            .trust
-            .known_certificates_of_key(&record.key)
-            .into_iter())
-        .filter(|c| c.name.has_prefix(person))
-        .peekable();
-        known.peek().is_some() && known.all(ended)
+        record.certificates.iter().any(|c| ctx.is_revoked(c))
+            || self.judge().known_ended(&record.key, &ctx) == Some(true)
     }
 
     /// The version held of the trust context of `device`'s person.
