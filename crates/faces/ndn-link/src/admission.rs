@@ -1403,6 +1403,10 @@ impl Judge<'_> {
                     let ns = self.news_of(hello, &fingerprint, peer);
                     return ns.map(|ns| for_news(peer, ns)).ok_or(refusal);
                 }
+                Err(refusal) if refusal.reason == CloseReason::NotServed => {
+                    let ns = self.cut_off_from(&proven.identities);
+                    return ns.map(|ns| for_news(peer, ns)).ok_or(refusal);
+                }
                 decided => decided?,
             },
         };
@@ -1427,6 +1431,24 @@ impl Judge<'_> {
             admitted.ca = ca.into_iter().filter(of_held).collect();
         }
         Ok(admitted)
+    }
+
+    /// The namespace of one of `identities`, held here, that a recovery cut
+    /// this device off from: it holds no certificate there, and the held version
+    /// revokes a CA's key. A recovery takes two versions, and with the first this
+    /// device's certificate is gone while the one who recovered has theirs: the
+    /// link that isn't served carries the news ([`Enrollment::News`]), or a Hub
+    /// that others can only dial would never get the second.
+    fn cut_off_from(&self, identities: &[Identity]) -> Option<Name> {
+        let of = identities.iter().filter(|id| id.served.is_none());
+        let mut of = of.map(|id| &id.namespace);
+        let ns = of.find(|ns| {
+            let ca = (*ns).clone().append("CA").append("KEY");
+            self.own_role_in(ns).is_none()
+                && (self.keyring().held(ns))
+                    .is_some_and(|ctx| ctx.revocations().iter().any(|r| r.has_prefix(&ca)))
+        });
+        ns.cloned()
     }
 
     /// The held namespace whose news a link with the device of `hello` may
@@ -3810,6 +3832,33 @@ mod tests {
             let decided = judge.decide(&hub, &hello, &CH, Some(PeerId(0))).await;
             let news = decided.is_ok_and(|a| a.enrollment == Some(Enrollment::News(n("/a"), None)));
             assert_eq!(news, gives);
+        }
+    }
+
+    /// A Hub that has taken the first of a recovery's versions has no certificate left, and nobody
+    /// it serves. Who recovered dials it, and the rest of the versions reach it; without a recovery
+    /// it refuses them as before.
+    #[tokio::test]
+    async fn a_hub_cut_off_by_a_recovery_takes_the_versions_after_it() {
+        let a = namespace("/a", 40).await;
+        let (desk, chain) = a.device("admin", "desk", 22).await;
+        let recovered = a.context().with_revocation(n("/a/CA/KEY/old"));
+        for (ctx, cut_off) in [(recovered, true), (a.context(), false)] {
+            let trust = Bare(Arc::new(keyring_with(ctx)), None, Vec::new());
+            let world = World::new(trust, Vec::new(), ServePolicy::Own);
+            let judge = world.judge();
+            let decided = judge.decide(&desk, &hello(chain.clone()), &CH, None).await;
+            match decided {
+                Ok(admitted) => {
+                    assert!(cut_off, "a follower gives news to nobody it doesn't serve");
+                    assert_eq!(admitted.enrollment, Some(Enrollment::News(n("/a"), None)));
+                    assert!(admitted.identities.is_empty());
+                }
+                Err(refusal) => {
+                    assert!(!cut_off, "{}", refusal.detail.text);
+                    assert_eq!(refusal.reason, CloseReason::NotServed);
+                }
+            }
         }
     }
 
