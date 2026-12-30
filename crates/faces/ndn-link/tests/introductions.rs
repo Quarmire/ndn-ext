@@ -10,6 +10,7 @@
 //! key is proved by the handshake, an address only says where to try, and a
 //! code with a full hint is still one QR.
 
+use std::collections::BTreeSet;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1452,6 +1453,39 @@ async fn a_first_contact_claiming_a_held_namespace_routes_none_of_its_names() {
         },
     )
     .await;
+}
+
+/// A code's dial that asks for the person's trust context too keeps the link to a party that
+/// proves no device of theirs here: after a recovery it may stand on a line not known yet. It
+/// carries the routes dialled for, and nothing else of the namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_contact_that_asks_for_the_trust_context_stays() {
+    let alice = Person::new("/alice").await;
+    let bob = Person::new("/bob").await;
+    let laptop = embedded(&alice, "/alice/member/laptop", Setup::listening()).await;
+    let phone = embedded(&bob, "/bob/member/phone", Setup::default()).await;
+    let _code = offered(&laptop).await;
+    let claimed = n("/bob/member/tablet");
+    let mut routes: Vec<Name> = introduction_prefixes(&claimed).into();
+    routes.push(ndn_cert::rdr_prefix(&n("/bob")));
+    let dialled = phone.links.dial_first(
+        claimed.clone(),
+        laptop.addr.unwrap(),
+        Duration::from_secs(10),
+        routes.clone(),
+    );
+    dialled.await.unwrap_or_else(|e| panic!("{e:?}"));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        linked_keys(&phone.links).contains(&laptop.key),
+        "taken down"
+    );
+    let asked: BTreeSet<String> = routes.iter().map(Name::to_string).collect();
+    let routed = routed_over(&phone, laptop.key);
+    assert_eq!(routed.into_iter().collect::<BTreeSet<_>>(), asked);
+    for held in [claimed, n("/bob")] {
+        assert!(!routes_over_a_link(&phone, &held), "{held}");
+    }
 }
 
 /// With no offer open a stranger gets no introduction link: it is refused as

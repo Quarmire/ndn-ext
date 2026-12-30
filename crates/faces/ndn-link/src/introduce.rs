@@ -785,6 +785,18 @@ impl Links {
                 });
                 false
             }
+            // Who dialled asked for the trust context there, to see whether the party stands on
+            // another line of it: the link says no more of this device than before. A relay's
+            // was widened, so one whose certificate ended is taken down.
+            Proved::Nothing(ns, why) if relay_of.get().is_none() && self.asks_context(id, &ns) => {
+                tracing::info!(
+                    target: "face.quic",
+                    peer = %device,
+                    "the party at this first contact is no device of {ns} as it is held here \
+                     ({why}): the link carries what the code needs and its trust context alone"
+                );
+                false
+            }
             Proved::Nothing(ns, why) => {
                 let text = format!(
                     "this device holds {ns}, the namespace of {device} it dialled at a first \
@@ -798,6 +810,14 @@ impl Links {
                 false
             }
         }
+    }
+
+    /// Whether the dial of `id` asks for the trust context of `ns` over its link.
+    fn asks_context(&self, id: PeerId, ns: &Name) -> bool {
+        self.peers.get(id).is_some_and(|p| {
+            let routes = p.unidentified_routes.as_ref();
+            routes.is_some_and(|routes| routes.contains(&ndn_cert::rdr_prefix(ns)))
+        })
     }
 
     /// The first contact `id`'s device, key, party's hello and relay mark,
