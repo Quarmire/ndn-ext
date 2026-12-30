@@ -353,10 +353,12 @@ impl Links {
     /// Stop using peer `id` for `why`, as [`Links::remove_peer`] does,
     /// without marking it dismissed.
     pub(crate) fn drop_peer(&self, id: PeerId, why: &str) {
-        if self.peers.remove(id).is_none() {
+        let listed = self.peers.remove(id).is_some();
+        // A link may outlive its entry ([`Links::forget_dialled`]).
+        self.table.close_peer(id, CloseReason::Released, why);
+        if !listed {
             return;
         }
-        self.table.close_peer(id, CloseReason::Released, why);
         self.unroute_demand(id);
         self.ctl(id).poke();
         self.reselect_relays();

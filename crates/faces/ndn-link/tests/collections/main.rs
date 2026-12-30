@@ -335,6 +335,30 @@ async fn who_left_and_joins_again_hears_at_once() {
     assert_eq!((laptop.face(bob.key), bob.face(laptop.key)), up);
 }
 
+/// After a restart it is the memory that dials the inviter. The memory forgets them as he leaves, and the link it made
+/// ends all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn who_restarted_and_leaves_is_linked_no_more() {
+    let w = World::new().await;
+    let laptop = w.device("/alice", "laptop").await;
+    let p = laptop.collection("photos", false).await;
+    let bob = lets_in(&laptop, &p, "/bob", "phone", Role::Write).await;
+    until("he remembers her", LONG, async || bob.remembers(laptop.key)).await;
+    let bob = bob.restart(Setup::default()).await;
+    until("his memory dials her", LONG, async || {
+        laptop.linked(bob.key) && bob.linked(laptop.key)
+    })
+    .await;
+    bob.gets(&laptop.write(&p, "one").await, SOON).await;
+    bob.joins.leave(&p).await.unwrap();
+    until("apart", LONG, async || {
+        !laptop.linked(bob.key) && !bob.linked(laptop.key)
+    })
+    .await;
+    sleep(Duration::from_secs(3)).await;
+    assert!(!laptop.linked(bob.key), "nor does it come back");
+}
+
 /// The slots for news are few, one for an address: whoever has the last one keeps nobody from joining again.
 #[tokio::test(flavor = "multi_thread")]
 async fn who_joins_again_needs_no_slot_for_news() {

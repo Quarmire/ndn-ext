@@ -214,9 +214,10 @@ impl Links {
     }
 
     /// Whether `link` was let in for what its person shares, or dialled by a
-    /// code or the memory.
+    /// code or the memory. Those forget their entry before the link has ended,
+    /// the host never does: one whose entry is gone was theirs.
     fn rests_on_shares(&self, link: &PersonsLink) -> bool {
-        let dialled = || (link.peer).is_some_and(|id| self.introduced.lock().contains_key(&id));
+        let dialled = || (link.peer).is_some_and(|id| !self.is_hosts(id));
         link.grant.is_some() || (self.introductions.narrows_dialled() && dialled())
     }
 
