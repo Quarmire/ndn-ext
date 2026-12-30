@@ -16,7 +16,7 @@ use ndn_app::{EngineAppExt, Node, ServeGuard};
 use ndn_channel::{Channels, LocalCore};
 use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
 use ndn_face_quic::{KeyFingerprint, LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
-use ndn_join::{Adoption, Anchor, Code, Config, Host, Joins, Offer, Parts, Role};
+use ndn_join::{Adoption, Anchor, Code, Config, Host, Joins, Line, Offer, Parts, Role, Stranger};
 use ndn_link::{
     ConfiguredEndpoints, EngineFaces, FaceSink, HostCandidates, LinkHints, LinkMemory,
     LinkReliability, LinkSetup, LinkTrust, Links, MemoryFuture, MemoryOptions, NotDialled,
@@ -381,6 +381,13 @@ impl Host for TestHost {
             Ok(())
         })
     }
+
+    /// Nobody here is known by two root keys.
+    fn line_of<'a>(&'a self, _: &'a Stranger) -> BoxFuture<'a, Result<Line, Refused>> {
+        Box::pin(async { Err(later("this host reads no other line")) })
+    }
+
+    fn ask_about(&self, _: &Stranger, _: &Line) {}
 
     fn follow<'a>(
         &'a self,
