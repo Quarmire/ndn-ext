@@ -53,7 +53,7 @@ use crate::departures::Departure;
 use crate::introduce::Introductions;
 use crate::links::Links;
 use crate::rights::{Rights, Who};
-use crate::serving::{QuotaSlot, Quotas, ServePolicy, Serving};
+use crate::serving::{QuotaSlot, Quotas, RootOf, ServePolicy, Serving};
 
 /// No bound: a link this device dialled is held to none, as before it had a
 /// scope.
@@ -781,17 +781,12 @@ impl Judge<'_> {
             .clone();
         let mut admitted = Vec::with_capacity(matching.len());
         for id in matching {
-            // The held context's first anchor (by fingerprint order), as an
-            // open policy binds a held namespace.
-            let Some(root) = self.held_roots(&id.namespace).into_iter().min() else {
-                continue;
-            };
-            match self
-                .quotas
-                .take(&id.namespace, root, Some(&quotas), Serving::Granted)
-            {
-                Ok(slot) => admitted.push((id.clone(), slot)),
-                Err(refusal) => return GrantOutcome::Refused(refusal),
+            let anchors = self.held_roots(&id.namespace);
+            let root = RootOf::Held(&anchors);
+            match (self.quotas).take(&id.namespace, root, Some(&quotas), Serving::Granted) {
+                Some(Ok(slot)) => admitted.push((id.clone(), slot)),
+                Some(Err(refusal)) => return GrantOutcome::Refused(refusal),
+                None => {}
             }
         }
         if admitted.is_empty() {

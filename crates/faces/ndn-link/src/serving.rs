@@ -171,8 +171,25 @@ pub(crate) struct QuotaState {
 struct Live {
     total: usize,
     roots: HashMap<KeyFingerprint, RootLive>,
-    /// Namespace name → the root serving it, and its live links.
-    names: HashMap<Name, (KeyFingerprint, usize)>,
+    /// What each namespace name is bound to while links of it live.
+    names: HashMap<Name, Bound>,
+}
+
+struct Bound {
+    root: KeyFingerprint,
+    /// A device of the namespace as it is held here was served: any anchor of the held
+    /// context is the same namespace, also one that came since or is gone.
+    held: bool,
+    links: usize,
+}
+
+/// By what a served device's namespace is told from another of its name.
+#[derive(Clone, Copy)]
+pub(crate) enum RootOf<'a> {
+    /// The root its hello shows: the namespace isn't held here.
+    Shown(KeyFingerprint),
+    /// The anchors of the context held here.
+    Held(&'a [KeyFingerprint]),
 }
 
 struct RootLive {
@@ -252,9 +269,9 @@ impl Drop for QuotaSlot {
                 live.roots.remove(&self.root);
             }
         }
-        if let Some((_, links)) = live.names.get_mut(&self.namespace) {
-            *links -= 1;
-            if *links == 0 {
+        if let Some(bound) = live.names.get_mut(&self.namespace) {
+            bound.links -= 1;
+            if bound.links == 0 {
                 live.names.remove(&self.namespace);
             }
         }
@@ -262,18 +279,44 @@ impl Drop for QuotaSlot {
 }
 
 impl QuotaState {
-    /// A slot for a link of `namespace`, whose root key is `root`, under
+    /// A slot for a link of `namespace`, known by `root`, under
     /// `quotas` (none: only the one-root-per-name rule), taking the rates of
-    /// `serving`.
+    /// `serving`. A held namespace has the root its name is bound to, or its
+    /// first anchor by fingerprint order; `None`: it has no anchor.
     pub(crate) fn take(
         &self,
         namespace: &Name,
-        root: KeyFingerprint,
+        root: RootOf<'_>,
+        quotas: Option<&Quotas>,
+        serving: Serving,
+    ) -> Option<Result<QuotaSlot, Refusal>> {
+        let mut live = self.live.lock();
+        let (root, held) = match root {
+            RootOf::Shown(root) => (root, false),
+            RootOf::Held(anchors) => {
+                let bound = live.names.get(namespace);
+                let same = bound.filter(|b| b.held || anchors.contains(&b.root));
+                (
+                    same.map(|b| b.root).or(anchors.iter().min().copied())?,
+                    true,
+                )
+            }
+        };
+        Some(live.take(&self.live, namespace, (root, held), quotas, serving))
+    }
+}
+
+impl Live {
+    fn take(
+        &mut self,
+        this: &Arc<Mutex<Live>>,
+        namespace: &Name,
+        (root, held): (KeyFingerprint, bool),
         quotas: Option<&Quotas>,
         serving: Serving,
     ) -> Result<QuotaSlot, Refusal> {
-        let mut live = self.live.lock();
-        if let Some((bound, _)) = live.names.get(namespace)
+        let live = self;
+        if let Some(Bound { root: bound, .. }) = live.names.get(namespace)
             && *bound != root
         {
             return Err(Refusal::new(
@@ -370,9 +413,15 @@ impl QuotaState {
                 channel: None,
             },
         });
-        live.names.entry(namespace.clone()).or_insert((root, 0)).1 += 1;
+        let bound = live.names.entry(namespace.clone()).or_insert(Bound {
+            root,
+            held,
+            links: 0,
+        });
+        bound.held |= held;
+        bound.links += 1;
         Ok(QuotaSlot {
-            live: Arc::clone(&self.live),
+            live: Arc::clone(this),
             namespace: namespace.clone(),
             root,
             limits,
@@ -456,19 +505,15 @@ impl Judge<'_> {
                 if own.contains(&id.namespace) {
                     // Own namespace: never limited, but for a guest ("a friend's
                     // device, short-lived"), which takes the grant link's rates and
-                    // bounds (round 12, L2). The namespace's held context's first
-                    // anchor binds the name, as for an open policy below.
+                    // bounds (round 12, L2).
                     if id.role != Role::Guest {
                         return Ok(None);
                     }
-                    let Some(root) = self.held_roots(&id.namespace).into_iter().min() else {
-                        return Ok(None);
-                    };
                     return self
                         .quotas
                         .take(
                             &id.namespace,
-                            root,
+                            RootOf::Held(&self.held_roots(&id.namespace)),
                             Some(&Quotas {
                                 links_total: usize::MAX,
                                 links_per_namespace: usize::MAX,
@@ -476,28 +521,36 @@ impl Judge<'_> {
                             }),
                             Serving::Guest,
                         )
-                        .map(Some);
+                        .transpose();
                 }
                 let anchors = self.held_roots(&id.namespace);
                 if let ServePolicy::Listed { roots, quotas } = self.serve
-                    && let Some(root) = anchors.iter().find(|a| roots.contains(a))
+                    && anchors.iter().any(|a| roots.contains(a))
                 {
                     return self
                         .quotas
-                        .take(&id.namespace, *root, quotas.as_ref(), Serving::Stranger)
-                        .map(Some);
+                        .take(
+                            &id.namespace,
+                            RootOf::Held(&anchors),
+                            quotas.as_ref(),
+                            Serving::Stranger,
+                        )
+                        .transpose();
                 }
                 // A device of a namespace this device holds, under an open
-                // policy ("any namespace"): checked as any device of it and
-                // bound to the held context's first anchor (by fingerprint
-                // order, so it is the same root every time).
+                // policy ("any namespace"): checked as any device of it.
                 if let ServePolicy::Open { quotas } = self.serve
-                    && let Some(root) = anchors.iter().min()
+                    && !anchors.is_empty()
                 {
                     return self
                         .quotas
-                        .take(&id.namespace, *root, Some(quotas), Serving::Stranger)
-                        .map(Some);
+                        .take(
+                            &id.namespace,
+                            RootOf::Held(&anchors),
+                            Some(quotas),
+                            Serving::Stranger,
+                        )
+                        .transpose();
                 }
                 let anchors = anchors
                     .iter()
@@ -539,13 +592,23 @@ impl Judge<'_> {
         match self.serve {
             ServePolicy::Listed { roots, quotas } if roots.contains(&root) => {
                 self.quotas
-                    .take(&id.namespace, root, quotas.as_ref(), Serving::Stranger)
-                    .map(Some)
+                    .take(
+                        &id.namespace,
+                        RootOf::Shown(root),
+                        quotas.as_ref(),
+                        Serving::Stranger,
+                    )
+                    .transpose()
             }
             ServePolicy::Open { quotas } => self
                 .quotas
-                .take(&id.namespace, root, Some(quotas), Serving::Stranger)
-                .map(Some),
+                .take(
+                    &id.namespace,
+                    RootOf::Shown(root),
+                    Some(quotas),
+                    Serving::Stranger,
+                )
+                .transpose(),
             ServePolicy::Listed { roots, .. } => Err(Refusal::new(
                 CloseReason::NotServed,
                 with_own(

@@ -4567,6 +4567,43 @@ mod tests {
         );
     }
 
+    /// A kit made while one of a person's devices is linked adds an anchor, which may be the
+    /// first by its fingerprint, and a recovery takes the old one away: their other devices are
+    /// that person's still.
+    #[tokio::test]
+    async fn another_root_of_the_same_person_shuts_none_of_their_devices_out() {
+        let (a, b) = (namespace("/a", 10).await, namespace("/b", 20).await);
+        let mut kits = Vec::new();
+        for seed in 100..=150 {
+            let kit = namespace("/b", seed).await;
+            if kit.root_fingerprint() < b.root_fingerprint() {
+                kits.push(kit);
+            }
+        }
+        let anchor =
+            |of: &Namespace| Certificate::decode(&Data::decode(of.root.clone()).unwrap()).unwrap();
+        let world = relay(&a, &[&b], ServePolicy::Own).await;
+        let judge = world.judge();
+        let mut links = Vec::new();
+        for (version, device) in (1..).zip(["phone", "laptop", "tablet"]) {
+            if version > 1 {
+                // Beside the old one, then without it.
+                let kit = &kits[version as usize - 2];
+                let ctx = namespace_context(&b.name).unwrap().with_version(version);
+                assert!(ctx.add_anchor(anchor(kit)));
+                if version == 2 {
+                    assert!(ctx.add_anchor(anchor(&b)));
+                }
+                world.trust.keyring().adopt_update(Arc::new(ctx)).unwrap();
+            }
+            let by = if version < 3 { &b } else { &kits[1] };
+            let (key, chain) = by.device("member", device, 21 + version as u8).await;
+            world.grants.put(granted(&key, &["/b"], GrantRole::Writer));
+            let decided = judge.decide(&key, &hello(chain), &CH, None).await;
+            links.push(decided.unwrap_or_else(|e| panic!("{device}: {}", e.detail.text)));
+        }
+    }
+
     /// A link path to a relay routes the namespaces it is used for — a
     /// relay the person added: those this device holds a certificate in; a
     /// relay a namespace advertises: the advertising namespace — then each
