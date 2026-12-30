@@ -77,7 +77,7 @@ async fn wy12_a_recovered_person_is_reached_at_the_old_address() {
         assert_ne!(tablet.key, old);
         let his = bob.write(&p, "his, meanwhile").await;
         bob.links.set_online(true);
-        bob.hears_of("/alice", 2).await;
+        bob.hears_of("/alice").await;
         until("linked", LONG, async || {
             bob.linked(tablet.key) && tablet.linked(bob.key)
         })
@@ -103,7 +103,7 @@ async fn wy12_an_ended_key_goes_after_a_restart_too() {
         ..Setup::default()
     };
     let bob = bob.restart(setup).await;
-    bob.hears_of("/alice", 2).await;
+    bob.hears_of("/alice").await;
     until("the new key alone", LONG, async || {
         bob.remembers(tablet.key) && !bob.remembers(old)
     })
@@ -144,6 +144,43 @@ async fn wy12_a_device_that_still_counts_keeps_its_place() {
     .await;
     sleep(Duration::from_secs(2)).await;
     assert!(bob.remembers(old));
+}
+
+/// She made the code with only the first of the two versions there, which her kit signed. It lets him
+/// in, whether he has heard of that one or of none, or says to try again: never that it is no good.
+#[tokio::test(flavor = "multi_thread")]
+async fn wy12_a_code_made_halfway_through_a_recovery_works() {
+    for (heard, finished) in [(false, false), (true, false)] {
+        let w = World::new().await;
+        let (tablet, bob, _p) = before(&w, true).await;
+        let lost = &["laptop"];
+        if !heard {
+            bob.links.set_online(false);
+            until("away", LONG, async || !tablet.linked(bob.key)).await;
+        }
+        let tablet = tablet.recovers_so_far(lost, &["/bob"], false, true).await;
+        let more = tablet.collection("letters", false).await;
+        let code = tablet.code(&more, Role::Write).await;
+        bob.links.set_online(true);
+        if heard {
+            bob.hears_up_to("/alice", 2).await;
+        }
+        let tablet = match finished {
+            true => tablet.finishes_its_recovery().await,
+            false => tablet,
+        };
+        until("he is in", LONG, async || {
+            match bob.joins.join(&code.text).await {
+                Ok(_) => true,
+                Err(e) => {
+                    assert_eq!(e.next(), ndn_refusal::NextStep::RetryLater, "{e}");
+                    false
+                }
+            }
+        })
+        .await;
+        bob.gets(&tablet.write(&more, "hers").await, LONG).await;
+    }
 }
 
 /// Whoever poses as her at the address, and ends each link at once, isn't dialled without a pause.
@@ -200,7 +237,7 @@ async fn wy12_a_stranger_at_one_address_holds_up_nobody_at_another() {
     let tablet = tablet.recovers(&["laptop"], &["/bob"], false).await;
     until("asked too", LONG, async || tablet.linked(bob.key)).await;
     until("the stranger", LONG, async || stranger.linked(bob.key)).await;
-    bob.hears_of("/alice", 2).await;
+    bob.hears_of("/alice").await;
     until("linked", LONG, async || bob.remembers(tablet.key)).await;
     bob.gets(&tablet.write(&p, "hers, since").await, LONG).await;
 }
@@ -257,7 +294,7 @@ async fn wy12_whoever_else_is_at_that_address_gets_nothing() {
     };
 
     let tablet = tablet.recovers(&["laptop"], &["/bob"], false).await;
-    bob.hears_of("/alice", 2).await;
+    bob.hears_of("/alice").await;
     until("linked", LONG, async || bob.linked(tablet.key)).await;
     tablet.stop().await;
     let lost = w.device_with("/alice", "laptop", there).await;
@@ -277,7 +314,7 @@ async fn wy12_the_recovered_device_dials_by_itself() {
     let tablet = tablet.recovers(&["laptop"], &["/bob"], true).await;
     let his = bob.write(&p, "his, meanwhile").await;
     bob.links.set_online(true);
-    bob.hears_of("/alice", 2).await;
+    bob.hears_of("/alice").await;
     tablet.gets(&his, LONG).await;
     bob.gets(&tablet.write(&p, "hers, since").await, LONG).await;
 }
@@ -289,7 +326,7 @@ async fn wy12_a_new_code_works_once_he_has_heard() {
         let w = World::new().await;
         let (tablet, bob, p) = before(&w, true).await;
         let tablet = tablet.recovers(&["laptop"], &["/bob"], remembers).await;
-        bob.hears_of("/alice", 2).await;
+        bob.hears_of("/alice").await;
         let more = tablet.collection("letters", false).await;
         for of in [&more, &p] {
             bob.join(&tablet.code(of, Role::Write).await).await;

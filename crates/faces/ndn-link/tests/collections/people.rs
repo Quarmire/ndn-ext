@@ -86,6 +86,8 @@ pub struct Person {
     pub context: Bytes,
     /// The versions before it.
     earlier: Vec<Bytes>,
+    /// The one that is still to come of a recovery that is halfway.
+    to_come: Option<Bytes>,
 }
 
 impl Person {
@@ -145,42 +147,68 @@ impl Person {
             enc: (enc, secret, wire.unwrap()),
             context,
             earlier: Vec::new(),
+            to_come: None,
         }
     }
 
     /// The person after a recovery by the kit on the device `label`, which has a new key and is
-    /// their main one since; the devices `lost` are removed. What the others wrote stands.
-    pub async fn recovered(&self, label: &'static str, lost: &[&str]) -> Person {
+    /// their main one since; the devices `lost` are removed. What the others wrote stands. Two
+    /// versions say so, as those of a real one: the kit signs the first, the new root the second;
+    /// `halfway` there is the first alone.
+    pub async fn recovered(&self, label: &'static str, lost: &[&str], halfway: bool) -> Person {
         let (ns, kit) = (self.ns.clone(), kit(&self.ns));
         let root = Key::new(ns.clone().append("KEY").append("1"));
         let device = ns.clone().append("admin").append(label);
         let key = Key::new(device.append("KEY").append("2"));
-        let mut ctx = SignedTrustContext::hierarchical(ns.clone())
-            .with_version(2)
-            .schema_authoritative()
-            .with_key_role(KeyRole::PERSON_ENCRYPTION, self.enc.0.clone())
-            .with_key_role(KeyRole::RECOVERY_ANCHOR, kit.name.clone())
-            .with_key_role(KeyRole::ROOT_DEVICE, key.name.clone());
-        for l in lost {
-            ctx = ctx.with_revocation(self.devices[l].0.name.clone());
-        }
-        for k in [&self.root, &kit, &root] {
-            assert!(ctx.add_anchor(cert(&k.certified(k).await)));
-        }
-        ctx.set_schema(schema(&ns));
         let mut now = self.clone();
         now.earlier.push(self.context.clone());
-        now.context = ctx.sign_into_data(&kit.signer()).unwrap().raw().clone();
+        let mut signed = Vec::new();
+        for (v, by) in [(2, &kit), (3, &root)] {
+            let mut ctx = SignedTrustContext::hierarchical(ns.clone())
+                .with_version(v)
+                .schema_authoritative()
+                .with_key_role(KeyRole::PERSON_ENCRYPTION, self.enc.0.clone())
+                .with_key_role(KeyRole::RECOVERY_ANCHOR, kit.name.clone())
+                .with_key_role(KeyRole::ROOT_DEVICE, key.name.clone());
+            for l in lost {
+                ctx = ctx.with_revocation(self.devices[l].0.name.clone());
+            }
+            for k in [&self.root, &kit, &root] {
+                assert!(ctx.add_anchor(cert(&k.certified(k).await)));
+            }
+            ctx.set_schema(schema(&ns));
+            signed.push(ctx.sign_into_data(&by.signer()).unwrap().raw().clone());
+        }
+        if halfway {
+            now.to_come = signed.pop();
+        }
+        now.context = signed.pop().unwrap();
+        now.earlier.extend(signed);
         let wire = key.certified(&root).await;
         now.devices.insert(label, (key, wire));
         now.root = root;
         now
     }
 
+    /// The person once the second version of their recovery is there too.
+    pub fn finished(&self) -> Person {
+        let mut now = self.clone();
+        let last = now.to_come.take().unwrap();
+        now.earlier.push(std::mem::replace(&mut now.context, last));
+        now
+    }
+
+    /// Every version of the trust context, oldest first.
+    pub fn versions(&self) -> impl Iterator<Item = &Bytes> {
+        self.earlier.iter().chain([&self.context])
+    }
+
     /// How a device that never met the person learns that the context is theirs.
     pub fn lineage(&self) -> Vec<Bytes> {
-        let all = self.earlier.iter().chain([&self.context]);
-        let own: Vec<_> = all.map(|w| Data::decode(w.clone()).unwrap()).collect();
+        let own: Vec<_> = self
+            .versions()
+            .map(|w| Data::decode(w.clone()).unwrap())
+            .collect();
         (ndn_cert::shortest_lineage(&own).iter())
             .map(|d| d.raw().clone())
             .collect()

@@ -16,7 +16,10 @@ use ndn_app::{EngineAppExt, Node, ServeGuard};
 use ndn_channel::{Channels, LocalCore};
 use ndn_engine::{EngineBuilder, EngineConfig, ForwarderEngine, ShutdownHandle};
 use ndn_face_quic::{KeyFingerprint, LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
-use ndn_join::{Adoption, Anchor, Code, Config, Host, Joins, Line, Offer, Parts, Role, Stranger};
+use ndn_identity::{read_line_over_link, refresh_context_over_link};
+use ndn_join::{
+    Adoption, Anchor, Code, Config, Host, Joins, Line, Offer, Parts, Role, Stands, Stranger,
+};
 use ndn_link::{
     ConfiguredEndpoints, EngineFaces, FaceSink, HostCandidates, LinkHints, LinkMemory,
     LinkReliability, LinkSetup, LinkTrust, Links, MemoryFuture, MemoryOptions, NotDialled,
@@ -324,6 +327,7 @@ struct TestHost {
     access: Arc<Access>,
     notices: OnceLock<Weak<Notices>>,
     hints: LinkHints,
+    links: Arc<Links>,
     teller: Option<Arc<Teller>>,
     /// The key that answered for each inviter dialled.
     reached: Mutex<BTreeMap<Name, [u8; 32]>>,
@@ -385,8 +389,34 @@ impl Host for TestHost {
     }
 
     /// Nobody here is known by two root keys.
-    fn line_of<'a>(&'a self, _: &'a Stranger) -> BoxFuture<'a, Result<Line, Refused>> {
-        Box::pin(async { Err(later("this host reads no other line")) })
+    /// What the device that answered at the code's address has, read over its link alone.
+    fn line_of<'a>(&'a self, from: &'a Stranger) -> BoxFuture<'a, Result<Line, Refused>> {
+        Box::pin(async move {
+            let key = self.reached.lock().get(&from.device).copied();
+            let face = key.and_then(|k| self.links.face_of(&KeyFingerprint(k)));
+            let face = face.ok_or_else(|| later("no link"))?;
+            let held = |of: &Keyring| of.held(&from.person).ok_or_else(|| later("nobody held"));
+            let before = held(&self.keyring)?;
+            let line = read_line_over_link(&self.engine, None, face, &before, &[]);
+            let line = line.await.map_err(|e| later(e.to_string()))?;
+            if line.follows {
+                for keyring in [&self.keyring, &self.forwarder] {
+                    let of = &from.person;
+                    let over = refresh_context_over_link(&self.engine, keyring, of, None, face);
+                    over.await.map_err(|e| later(e.to_string()))?;
+                }
+            }
+            let (newest, now) = (line.newest, held(&self.keyring)?);
+            let version = newest.context.version();
+            Ok(Line {
+                version,
+                anchor: ndn_cert::anchor_fingerprint(&newest.signer),
+                stands: match version == now.version() {
+                    true => Stands::Held,
+                    false => Stands::Apart,
+                },
+            })
+        })
     }
 
     fn ask_about(&self, _: &Stranger, _: &Line) {}
@@ -644,6 +674,7 @@ impl Dev {
             access: Arc::clone(&access),
             notices: OnceLock::new(),
             hints: hints.clone(),
+            links: Arc::clone(&links),
             teller: teller.clone(),
             reached: Mutex::default(),
             reaching: Mutex::default(),
@@ -764,13 +795,23 @@ impl Dev {
     /// key and all it held, and serves the new version of their trust context. Its links remember
     /// nobody, unless `remembers`.
     pub async fn recovers(self, lost: &[&str], knows: &[&str], remembers: bool) -> Dev {
+        self.recovers_so_far(lost, knows, remembers, false).await
+    }
+
+    /// The same, `halfway` with the first of the two versions alone.
+    pub async fn recovers_so_far(
+        self,
+        lost: &[&str],
+        knows: &[&str],
+        remembers: bool,
+        halfway: bool,
+    ) -> Dev {
         let label = std::str::from_utf8(&self.name().components().last().unwrap().value)
             .unwrap()
             .to_owned();
         let of = &self.world.0[&self.kept.person];
         let label = *of.devices.keys().find(|l| **l == label).unwrap();
-        let person = of.recovered(label, lost).await;
-        let context = ndn_packet::Data::decode(person.context.clone()).unwrap();
+        let person = of.recovered(label, lost, halfway).await;
         let world = self.world.with(person.clone());
         let fresh = async || {
             let k = Arc::new(Keyring::new());
@@ -802,34 +843,74 @@ impl Dev {
         for p in policies {
             dev.notices.join(&p).await.unwrap();
         }
-        let (name, wire) = ((*context.name).clone(), context.raw().clone());
-        dev.answer(name, move |_| Some(wire.clone())).await;
-        // It made the newest version itself.
-        let (policy, access) = (dev.policy.fetching(), dev.policy.fetching());
-        dev.policy.refreshed(&person.ns, &policy, 2);
-        dev.access.refreshed(&person.ns, &access, 2);
+        dev.serves_its_context().await;
         dev
     }
 
-    /// Fetch the newer version `v` of `person`'s trust context until it comes, as a host does over
-    /// whatever way there is, and take it in by the rule for a newer one.
-    pub async fn hears_of(&self, person: &str, v: u64) {
+    async fn serves_its_context(&self) {
+        let person = &self.world.0[&self.kept.person];
+        let versions: BTreeMap<Name, Bytes> = (person.versions())
+            .map(|w| {
+                let data = ndn_packet::Data::decode(w.clone()).unwrap();
+                ((*data.name).clone(), w.clone())
+            })
+            .collect();
+        let of = person.ns.clone().append_component(keyword("trust-context"));
+        self.answer(of, move |i| versions.get(&*i.name).cloned())
+            .await;
+        // It made the newest version itself.
+        let (policy, access) = (self.policy.fetching(), self.policy.fetching());
+        let newest = person.versions().count() as u64;
+        self.policy.refreshed(&person.ns, &policy, newest);
+        self.access.refreshed(&person.ns, &access, newest);
+    }
+
+    /// The second version of its person's recovery, which was halfway, is there: it was started
+    /// again since.
+    pub async fn finishes_its_recovery(mut self) -> Dev {
+        let person = self.world.0[&self.kept.person].finished();
+        let last = ndn_packet::Data::decode(person.context.clone()).unwrap();
+        for keyring in [&self.kept.keyring, &self.kept.forwarder] {
+            let held = keyring.held(&person.ns).unwrap();
+            let (now, _) = ndn_cert::open_context_update(&held, &last).await.unwrap();
+            keyring.adopt_update_from(&held, Arc::new(now)).unwrap();
+        }
+        self.world = self.world.with(person);
+        let setup = Setup {
+            at: Some(self.addr),
+            ..Setup::default()
+        };
+        let dev = self.restart(setup).await;
+        dev.serves_its_context().await;
+        dev
+    }
+
+    /// Fetch both versions by which `person` recovered until they come, as a host does over whatever
+    /// way there is, and take each in by the rule for a newer one.
+    pub async fn hears_of(&self, person: &str) {
+        self.hears_up_to(person, 3).await;
+    }
+
+    pub async fn hears_up_to(&self, person: &str, last: u64) {
         let held = ndn_packet::Data::decode(self.world.p(person).context.clone()).unwrap();
         let c = held.name.components();
-        let name = Name::from_components(c[..c.len() - 1].iter().cloned()).append_version(v);
-        let mut news = None;
-        until("the news come", LONG, async || {
-            let mut asks = self.engine.app_consumer(self.cancel.child_token());
-            let i = InterestBuilder::new(name.clone()).lifetime(Duration::from_secs(1));
-            news = asks.fetch_with(i).await.ok();
-            news.is_some()
-        })
-        .await;
-        let news = news.unwrap();
-        for keyring in [&self.kept.keyring, &self.kept.forwarder] {
-            let held = keyring.held(&n(person)).unwrap();
-            let (now, _) = ndn_cert::open_context_update(&held, &news).await.unwrap();
-            keyring.adopt_update_from(&held, Arc::new(now)).unwrap();
+        let of = Name::from_components(c[..c.len() - 1].iter().cloned());
+        for v in 2..=last {
+            let mut news = None;
+            until("the news come", LONG, async || {
+                let mut asks = self.engine.app_consumer(self.cancel.child_token());
+                let name = of.clone().append_version(v);
+                let i = InterestBuilder::new(name).lifetime(Duration::from_secs(1));
+                news = asks.fetch_with(i).await.ok();
+                news.is_some()
+            })
+            .await;
+            let news = news.unwrap();
+            for keyring in [&self.kept.keyring, &self.kept.forwarder] {
+                let held = keyring.held(&n(person)).unwrap();
+                let (now, _) = ndn_cert::open_context_update(&held, &news).await.unwrap();
+                keyring.adopt_update_from(&held, Arc::new(now)).unwrap();
+            }
         }
         self.policy.refresh().await.unwrap();
     }
