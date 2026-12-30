@@ -1378,6 +1378,20 @@ impl Judge<'_> {
         {
             return Ok(for_news(None, ns));
         }
+        // An entry with its key links a device without a certificate. One this device dialled,
+        // of a person who recovered, was cut off: with the entry's routes the Interests for the
+        // certificate it is to get here would go to it.
+        if unproven
+            && dialed.is_some()
+            && hello.certificates.is_empty()
+            && let Some(ns) = self.news_of(hello, &fingerprint, peer, dialed)
+            && self
+                .keyring()
+                .held(&ns)
+                .is_some_and(|ctx| revokes_a_ca(&ctx))
+        {
+            return Ok(for_news(peer, ns));
+        }
         let identities = if proven.identities.is_empty() {
             Err(proven.why)
         } else {
@@ -1461,9 +1475,7 @@ impl Judge<'_> {
         let ctx = self.keyring().held_for(key)?;
         let ns = ctx.namespace();
         parse_device_key(ns, key)?;
-        let ca = ns.clone().append("CA").append("KEY");
-        (self.own_role_in(ns).is_none() && ctx.revocations().iter().any(|r| r.has_prefix(&ca)))
-            .then(|| ns.clone())
+        (self.own_role_in(ns).is_none() && revokes_a_ca(&ctx)).then(|| ns.clone())
     }
 
     /// The held namespace whose news a link with the device of `hello` may
@@ -2037,6 +2049,13 @@ impl Judge<'_> {
             .map(|i| self.peers.label(i))
             .unwrap_or_else(|| admitted.describe())
     }
+}
+
+/// Whether a recovery made this version or one before it: it revokes a key of the
+/// namespace's CA.
+fn revokes_a_ca(ctx: &SignedTrustContext) -> bool {
+    let ca = ctx.namespace().clone().append("CA").append("KEY");
+    ctx.revocations().iter().any(|r| r.has_prefix(&ca))
 }
 
 /// The admission matrix, once the peer's certificates are judged
@@ -3874,6 +3893,28 @@ mod tests {
             let decided = judge.decide(&hub, &hello, &CH, Some(PeerId(0))).await;
             let news = decided.is_ok_and(|a| a.enrollment == Some(Enrollment::News(n("/a"), None)));
             assert_eq!(news, gives);
+        }
+    }
+
+    /// Who recovered dials its Hub by the entry the trust context makes, which expects its key.
+    /// The Hub took the first version and shows no certificate: that link routes none of its
+    /// names, or the new certificate's Interests go to the old Hub. Where nobody recovered, a
+    /// device known by its key alone is linked with as before.
+    #[tokio::test]
+    async fn a_hub_dialled_by_its_key_after_a_recovery_is_no_full_link() {
+        let a = namespace("/a", 10).await;
+        let (hub, _) = a.device("node", "hub", 21).await;
+        let (_, own) = a.device("admin", "desk", 22).await;
+        let recovered = a.context().with_revocation(n("/a/CA/KEY/old"));
+        for (ctx, news) in [(recovered, true), (a.context(), false)] {
+            let trust = Bare(Arc::new(keyring_with(ctx)), None, own.clone());
+            let entry = spec(Some(hub.fingerprint()), Some("/a/node/hub"));
+            let world = World::new(trust, vec![entry], ServePolicy::Own);
+            let (judge, hello) = (world.judge(), hello(Vec::new()));
+            let decided = judge.decide(&hub, &hello, &CH, Some(PeerId(0))).await;
+            let link = decided.unwrap_or_else(|e| panic!("{}", e.detail.text));
+            let is = news.then(|| Enrollment::News(n("/a"), None));
+            assert_eq!(link.enrollment, is);
         }
     }
 
