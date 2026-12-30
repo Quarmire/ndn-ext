@@ -147,10 +147,11 @@ async fn wy12_a_device_that_still_counts_keeps_its_place() {
 }
 
 /// She made the code with only the first of the two versions there, which her kit signed. It lets him
-/// in, whether he has heard of that one or of none, or says to try again: never that it is no good.
+/// in, whether he has heard of that one or of none, and also once the second is there, or says to try
+/// again: never that it is no good.
 #[tokio::test(flavor = "multi_thread")]
 async fn wy12_a_code_made_halfway_through_a_recovery_works() {
-    for (heard, finished) in [(false, false), (true, false)] {
+    for (heard, finished) in [(false, false), (true, false), (false, true), (true, true)] {
         let w = World::new().await;
         let (tablet, bob, _p) = before(&w, true).await;
         let lost = &["laptop"];
