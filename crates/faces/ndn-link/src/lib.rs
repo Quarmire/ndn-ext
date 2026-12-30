@@ -332,6 +332,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 mod admission;
+#[cfg(feature = "collections")]
+mod anew;
 mod asleep;
 mod candidates;
 mod control;

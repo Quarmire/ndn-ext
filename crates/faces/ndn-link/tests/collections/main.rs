@@ -5,6 +5,7 @@ mod crossed;
 mod devices;
 mod old;
 mod people;
+mod recovered;
 mod told;
 mod world;
 

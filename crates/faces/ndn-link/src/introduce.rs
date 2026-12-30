@@ -49,7 +49,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use ndn_face_quic::{ChannelBinding, CloseReason, KeyFingerprint, LinkHandle, LinkHello, PeerKey};
+use ndn_face_quic::{
+    ChannelBinding, CloseReason, KeyFingerprint, LinkError, LinkHandle, LinkHello, PeerKey,
+};
 use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::Name;
 use parking_lot::RwLock;
@@ -1155,6 +1157,20 @@ impl Links {
         addrs: &[SocketAddr],
         within: Duration,
     ) -> Result<LinkHandle, LinkDetail> {
+        let mut others = Vec::new();
+        self.dial_race_past(id, key, addrs, within, &mut others)
+            .await
+    }
+
+    /// [`Self::dial_race`], and into `others` who answered with another key, and where.
+    pub(crate) async fn dial_race_past(
+        self: &Arc<Self>,
+        id: PeerId,
+        key: KeyFingerprint,
+        addrs: &[SocketAddr],
+        within: Duration,
+        others: &mut Vec<(KeyFingerprint, SocketAddr)>,
+    ) -> Result<LinkHandle, LinkDetail> {
         if !self.is_online() {
             return Err(crate::online::offline_detail());
         }
@@ -1163,15 +1179,10 @@ impl Links {
         for &addr in addrs {
             match self.endpoint_for(addr) {
                 Ok(socket) => {
-                    attempts.spawn(self.tasks.track(async move {
-                        (
-                            addr,
-                            socket
-                                .connect(addr, Some(key))
-                                .await
-                                .map_err(|e| e.to_string()),
-                        )
-                    }));
+                    attempts.spawn(
+                        self.tasks
+                            .track(async move { (addr, socket.connect(addr, Some(key)).await) }),
+                    );
                 }
                 Err(e) => failed.push(format!("{addr}: no socket to dial from ({e})")),
             }
@@ -1180,7 +1191,12 @@ impl Links {
             while let Some(done) = attempts.join_next().await {
                 match done {
                     Ok(Some((_, Ok(hs)))) => return Some(hs),
-                    Ok(Some((addr, Err(e)))) => failed.push(format!("{addr}: {e}")),
+                    Ok(Some((addr, Err(e)))) => {
+                        if let LinkError::UnexpectedKey { presented, .. } = &e {
+                            others.push((*presented, addr));
+                        }
+                        failed.push(format!("{addr}: {e}"));
+                    }
                     Ok(None) => failed.push(
                         "a dial stopped: the links are shutting down; dial again once they run"
                             .into(),

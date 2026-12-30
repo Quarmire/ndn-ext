@@ -81,6 +81,8 @@ pub struct Setup {
     pub beside: bool,
     /// Its links remember no more than this many devices; 0: as many as any do.
     pub remembers: usize,
+    /// Where it listens; `None`: anywhere.
+    pub at: Option<SocketAddr>,
 }
 
 /// The devices of a person who has many.
@@ -116,6 +118,13 @@ impl World {
 
     pub fn p(&self, name: &str) -> &Person {
         &self.0[&n(name)]
+    }
+
+    /// The same persons, with `p` as they are now.
+    pub fn with(&self, p: Person) -> World {
+        let mut all = (*self.0).clone();
+        all.insert(p.ns.clone(), p);
+        World(Arc::new(all))
     }
 
     pub async fn device(&self, person: &str, label: &'static str) -> Dev {
@@ -208,6 +217,29 @@ pub struct Dev {
     _stop: DropGuard,
 }
 
+/// A device that is off.
+pub struct Stopped {
+    world: World,
+    kept: Kept,
+    run: u8,
+    at: SocketAddr,
+}
+
+impl Stopped {
+    /// Started again, where it was.
+    pub async fn comes_back(self) -> Dev {
+        let setup = Setup {
+            at: Some(self.at),
+            ..Setup::default()
+        };
+        let dev = Dev::open(self.world, self.kept, self.run, setup).await;
+        for p in dev.policy.policies() {
+            dev.notices.join(&p).await.unwrap();
+        }
+        dev
+    }
+}
+
 /// What the link library trusts: who the forwarder holds.
 struct Trust {
     keyring: Arc<Keyring>,
@@ -225,8 +257,8 @@ impl LinkTrust for Trust {
     fn known_certificate(&self, name: &Name) -> Option<Certificate> {
         self.certs.get_valid(name)
     }
-    fn known_certificate_of_key(&self, _: &KeyFingerprint) -> Option<Certificate> {
-        None
+    fn known_certificate_of_key(&self, key: &KeyFingerprint) -> Option<Certificate> {
+        self.certs.certificates_of_key(&key.0).into_iter().next()
     }
 }
 
@@ -527,8 +559,18 @@ impl Dev {
         let key = link_key.fingerprint();
         let link_key: Arc<dyn LinkKeySource> = Arc::new(link_key);
         let transport = LinkTransportConfig::default();
-        let at = "127.0.0.1:0".parse().unwrap();
-        let socket = LinkEndpoint::bind(at, Arc::clone(&link_key), &transport, true).unwrap();
+        let at = setup.at.unwrap_or("127.0.0.1:0".parse().unwrap());
+        let mut socket = Err("not tried".to_owned());
+        // Whoever was there may still be closing.
+        for _ in 0..50 {
+            socket = LinkEndpoint::bind(at, Arc::clone(&link_key), &transport, true)
+                .map_err(|e| e.to_string());
+            if socket.is_ok() {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        let socket = socket.unwrap();
         let addr = socket.local_addr().unwrap();
         let person = &world.0[&kept.person];
         let own = (person.devices.values()).find(|(k, _)| k.name == kept.key.name);
@@ -689,13 +731,8 @@ impl Dev {
             .map(|j| j.joined.collection)
             .chain(self.policy.policies())
             .collect();
-        self.links.shutdown().await.unwrap();
-        self.joins.close().await.unwrap();
-        self.notices.close().await.unwrap();
         let (world, kept, run) = (self.world.clone(), self.kept.clone(), self.run + 1);
-        let objects = Arc::downgrade(&self.objects);
-        drop(self);
-        until("it is down", LONG, async || objects.strong_count() == 0).await;
+        self.stop().await;
         let dev = Dev::open(world, kept, run, setup).await;
         for p in joined {
             ndn_namespace::sync_group::carry(&dev.engine, &p.owner);
@@ -706,6 +743,102 @@ impl Dev {
 
     pub fn name(&self) -> Name {
         self.kept.key.device()
+    }
+
+    /// Its person recovers on it, and removes the keys of the devices `lost`: it goes on where it was with a new
+    /// key and all it held, and serves the new version of their trust context. Its links remember
+    /// nobody, unless `remembers`.
+    pub async fn recovers(self, lost: &[&str], knows: &[&str], remembers: bool) -> Dev {
+        let label = std::str::from_utf8(&self.name().components().last().unwrap().value)
+            .unwrap()
+            .to_owned();
+        let of = &self.world.0[&self.kept.person];
+        let label = *of.devices.keys().find(|l| **l == label).unwrap();
+        let person = of.recovered(label, lost).await;
+        let context = ndn_packet::Data::decode(person.context.clone()).unwrap();
+        let world = self.world.with(person.clone());
+        let fresh = async || {
+            let k = Arc::new(Keyring::new());
+            person.put_in(&k).await;
+            for p in knows {
+                world.p(p).put_in(&k).await;
+            }
+            k
+        };
+        let (key, wire) = person.devices[label].clone();
+        let kept = Kept {
+            key,
+            keyring: fresh().await,
+            forwarder: fresh().await,
+            peers: match remembers {
+                true => Arc::clone(&self.kept.peers),
+                false => Arc::default(),
+            },
+            ..self.kept.clone()
+        };
+        kept.certs.insert(cert(&wire));
+        let setup = Setup {
+            at: Some(self.addr),
+            ..Setup::default()
+        };
+        let (run, policies) = (self.run + 1, self.policy.policies());
+        self.stop().await;
+        let dev = Dev::open(world, kept, run, setup).await;
+        for p in policies {
+            dev.notices.join(&p).await.unwrap();
+        }
+        let (name, wire) = ((*context.name).clone(), context.raw().clone());
+        dev.answer(name, move |_| Some(wire.clone())).await;
+        // It made the newest version itself.
+        let (policy, access) = (dev.policy.fetching(), dev.policy.fetching());
+        dev.policy.refreshed(&person.ns, &policy, 2);
+        dev.access.refreshed(&person.ns, &access, 2);
+        dev
+    }
+
+    /// Fetch the newer version `v` of `person`'s trust context until it comes, as a host does over
+    /// whatever way there is, and take it in by the rule for a newer one.
+    pub async fn hears_of(&self, person: &str, v: u64) {
+        let held = ndn_packet::Data::decode(self.world.p(person).context.clone()).unwrap();
+        let c = held.name.components();
+        let name = Name::from_components(c[..c.len() - 1].iter().cloned()).append_version(v);
+        let mut news = None;
+        until("the news come", LONG, async || {
+            let mut asks = self.engine.app_consumer(self.cancel.child_token());
+            let i = InterestBuilder::new(name.clone()).lifetime(Duration::from_secs(1));
+            news = asks.fetch_with(i).await.ok();
+            news.is_some()
+        })
+        .await;
+        let news = news.unwrap();
+        for keyring in [&self.kept.keyring, &self.kept.forwarder] {
+            let held = keyring.held(&n(person)).unwrap();
+            let (now, _) = ndn_cert::open_context_update(&held, &news).await.unwrap();
+            keyring.adopt_update_from(&held, Arc::new(now)).unwrap();
+        }
+        self.policy.refresh().await.unwrap();
+    }
+
+    /// Stopped, for somebody else to be at its address.
+    pub async fn leaves_its_address(self) -> Stopped {
+        let stopped = Stopped {
+            world: self.world.clone(),
+            kept: self.kept.clone(),
+            run: self.run + 1,
+            at: self.addr,
+        };
+        self.stop().await;
+        stopped
+    }
+
+    /// Gone, and its address free.
+    pub async fn stop(self) {
+        self.links.shutdown().await.unwrap();
+        self.joins.close().await.unwrap();
+        self.notices.close().await.unwrap();
+        let objects = Arc::downgrade(&self.objects);
+        drop(self);
+        until("it is down", LONG, async || objects.strong_count() == 0).await;
     }
 
     /// How many Interests came to the device over its links.
@@ -762,6 +895,23 @@ impl Dev {
     /// Whether the device would link with the one of `key` again by itself.
     pub fn remembers(&self, key: KeyFingerprint) -> bool {
         self.kept.peers.0.lock().contains_key(&key.0)
+    }
+
+    /// It remembers the device of `key`, and once started again not where that is.
+    pub fn has_no_address_of(&self, key: KeyFingerprint) {
+        let mut peers = self.kept.peers.0.lock();
+        let record = peers.get_mut(&key.0).unwrap();
+        record.addresses.clear();
+        record.port = None;
+    }
+
+    /// Where it would dial the device of `key`.
+    pub fn addresses_of(&self, key: KeyFingerprint) -> Vec<SocketAddr> {
+        let peers = self.kept.peers.0.lock();
+        peers
+            .get(&key.0)
+            .map(|r| r.addresses.clone())
+            .unwrap_or_default()
     }
 
     /// Answer what lies in the store under `prefix`.

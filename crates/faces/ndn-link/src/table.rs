@@ -751,6 +751,25 @@ impl LinkTable {
         Who::of(*fingerprint, paths.flat_map(|p| &p.identities))
     }
 
+    /// The certificates that identify the device linked by `fingerprint`, with their issuers.
+    #[cfg(feature = "collections")]
+    pub(crate) fn certificates_of(&self, fingerprint: &KeyFingerprint) -> Vec<Name> {
+        let live = self.live.lock();
+        let paths = live.get(fingerprint).into_iter().flat_map(|l| &l.paths);
+        paths
+            .flat_map(|p| &p.identities)
+            .flat_map(|i| i.certificates.iter().cloned())
+            .collect()
+    }
+
+    /// The device of `person` linked by `fingerprint`, if it is one.
+    #[cfg(feature = "collections")]
+    pub(crate) fn device_of(&self, fingerprint: &KeyFingerprint, person: &Name) -> Option<Name> {
+        let live = self.live.lock();
+        let paths = live.get(fingerprint).into_iter().flat_map(|l| &l.paths);
+        crate::anew::device_of(paths.flat_map(|p| &p.identities), person)
+    }
+
     /// The full link paths to devices that proved a person. Not one a code's
     /// dial made and no join has had made again: that join is under way.
     #[cfg(feature = "collections")]

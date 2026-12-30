@@ -453,6 +453,8 @@ pub(crate) struct Judge<'a> {
     /// ([`Links::set_followed_groups`](crate::Links::set_followed_groups)),
     /// what a relay it uses is told.
     pub(crate) followed_groups: &'a parking_lot::Mutex<Vec<Name>>,
+    /// The devices this one linked with before.
+    pub(crate) memory: Option<&'a crate::memory::Memory>,
 }
 
 impl Judge<'_> {
@@ -1332,7 +1334,7 @@ impl Judge<'_> {
                     || refusal.detail.is(code::KEY_REVOKED)
                     || refusal.detail.is(code::ROOT_COLLIDES) =>
             {
-                let ns = self.news_of(hello, &fingerprint, dialed);
+                let ns = self.news_of(hello, &fingerprint, dialed, dialed);
                 return ns.map(|ns| for_news(dialed, ns)).ok_or(refusal);
             }
             proven => proven?,
@@ -1369,7 +1371,7 @@ impl Judge<'_> {
             && dialed.is_none()
             && !listed
             && !hello.certificates.is_empty()
-            && let Some(ns) = self.news_of(hello, &fingerprint, None)
+            && let Some(ns) = self.news_of(hello, &fingerprint, None, dialed)
         {
             return Ok(for_news(None, ns));
         }
@@ -1400,7 +1402,7 @@ impl Judge<'_> {
             Some(admitted) => admitted,
             None => match decide_identified(self, fingerprint, identities, peer, dialed) {
                 Err(refusal) if unproven => {
-                    let ns = self.news_of(hello, &fingerprint, peer);
+                    let ns = self.news_of(hello, &fingerprint, peer, dialed);
                     return ns.map(|ns| for_news(peer, ns)).ok_or(refusal);
                 }
                 Err(refusal) if refusal.reason == CloseReason::NotServed => {
@@ -1461,13 +1463,17 @@ impl Judge<'_> {
     /// a key nobody revoked gets them as well.
     /// Or it shows none and has the key the entry has for that device: one
     /// that holds the newer version shows no certificate of an authority
-    /// revoked there. Not over the dial of a code, which reaches whoever the
+    /// revoked there. One of another person that dialled in without one, and is
+    /// known here by its key, looks for a device that has a new key since a
+    /// recovery: it gets the news of this device's own person. Not over the
+    /// dial of a code, which reaches whoever the
     /// code names.
     fn news_of(
         &self,
         hello: &LinkHello,
         key: &KeyFingerprint,
         peer: Option<PeerId>,
+        dialed: Option<PeerId>,
     ) -> Option<Name> {
         let entry = peer.and_then(|id| self.peers.get(id));
         if (entry.as_ref()).is_some_and(|e| {
@@ -1480,9 +1486,28 @@ impl Judge<'_> {
             if known_revoked {
                 return None;
             }
-            let entry = entry.filter(|e| e.key.is_some())?;
-            let ctx = self.keyring().held_for(entry.device.as_ref()?)?;
-            return Some(ctx.namespace().clone()).filter(|ns| !ns.is_empty());
+            let entry = entry.filter(|e| e.key.is_some());
+            let device = (entry.and_then(|e| e.device.clone()))
+                .or_else(|| self.memory.filter(|_| dialed.is_none())?.device_of(key));
+            let theirs = device
+                .and_then(|d| self.keyring().held_for(&d))
+                .map(|ctx| ctx.namespace().clone())
+                .filter(|ns| !ns.is_empty());
+            // Of another person, who asks for this one's without saying so.
+            let asks = dialed.is_none()
+                && match &theirs {
+                    Some(ns) => self.own_role_in(ns).is_none(),
+                    None => {
+                        let now = std::time::SystemTime::now();
+                        !self.grants.live_entries(key, now).is_empty()
+                    }
+                };
+            return if asks {
+                let own = self.own_devices();
+                own.first().map(|d| self.namespace_of(d))
+            } else {
+                theirs
+            };
         };
         let (_, leaf) = decode_with_data(shown).ok()?;
         let ctx = self.keyring().held_for(&leaf.name)?;
@@ -3255,6 +3280,7 @@ mod tests {
                 introductions: self.introductions.clone(),
                 pairing_codes: self.pairing_codes.clone(),
                 followed_groups: &self.followed_groups,
+                memory: None,
             }
         }
     }

@@ -113,6 +113,9 @@ pub const NEWS_LINKS_PER_SOURCE: usize = 1;
 /// How long such a link has its place for certain; then the next that finds
 /// none free takes the place of the one up longest.
 pub const NEWS_LINK_STAYS: Duration = Duration::from_secs(15);
+/// How long this device waits on such a link for the news, where it looks for a
+/// person's device that has a new key: whoever poses as one has none.
+pub const NEWS_AWAITED: Duration = Duration::from_secs(30);
 /// The longest such a link stays, whoever dialled it.
 pub const NEWS_LIFE: Duration = Duration::from_secs(600);
 /// What a device takes from the relay on its enrollment link: answers, one

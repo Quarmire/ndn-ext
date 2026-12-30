@@ -40,6 +40,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
+#[cfg(feature = "collections")]
+use ndn_face_quic::LinkHandle;
 use ndn_face_quic::{Direction, KeyFingerprint};
 use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::Name;
@@ -50,6 +52,8 @@ use tokio_util::sync::CancellationToken;
 use crate::introduce::Introductions;
 use crate::links::Links;
 use crate::peer::{LinkMode, PeerId, PeerSpec};
+#[cfg(feature = "collections")]
+use crate::policy::NEWS_AWAITED;
 use crate::policy::{Backoff, MESSAGE_DEADLINE};
 use crate::rights::Who;
 use crate::status::PathKind;
@@ -629,7 +633,7 @@ pub enum RememberedState {
 // ---- the memory ------------------------------------------------------------------------------
 
 /// How long a redial waits for its handshakes.
-const DIAL_WITHIN: Duration = MESSAGE_DEADLINE;
+pub(crate) const DIAL_WITHIN: Duration = MESSAGE_DEADLINE;
 
 /// How long a peer that cannot be dialled is looked at again: what changes
 /// that (a trust context adopted, a grant made) wakes it at once; this is
@@ -669,6 +673,10 @@ struct Inner {
     /// at the peer's last-known port beside its kept addresses (§17D.2). Not
     /// kept in the store.
     reported: HashMap<KeyFingerprint, Vec<std::net::IpAddr>>,
+    /// The certificates by which each peer linked in this run was identified, its
+    /// own and the issuers'.
+    #[cfg(feature = "collections")]
+    shown: HashMap<KeyFingerprint, Vec<Name>>,
 }
 
 impl Inner {
@@ -809,6 +817,8 @@ impl Memory {
                 saved_at: HashMap::new(),
                 port_owed,
                 reported: HashMap::new(),
+                #[cfg(feature = "collections")]
+                shown: HashMap::new(),
             }),
             io: tokio::sync::Mutex::new(()),
             write_wake: Notify::new(),
@@ -926,6 +936,11 @@ impl Memory {
         self.inner.lock().book.get(key).cloned()
     }
 
+    /// The device remembered by `key`.
+    pub(crate) fn device_of(&self, key: &KeyFingerprint) -> Option<Name> {
+        Some(self.record(key)?.device)
+    }
+
     /// Whether one more peer would push another out.
     fn is_full(&self) -> bool {
         let inner = self.inner.lock();
@@ -985,6 +1000,50 @@ impl Memory {
         if learned.save || learned.evicted.is_some() {
             self.write_wake.notify_one();
         }
+    }
+
+    /// Ask each of `others`, who answered with their own keys where the device
+    /// of `record` was dialled, whether they are its person's. One that holds is
+    /// remembered: in the place of that device if its key has ended, else beside
+    /// it, if there is room. The links for the person's trust context that came
+    /// of it otherwise, with their entries.
+    #[cfg(feature = "collections")]
+    async fn ask_others(
+        self: &Arc<Self>,
+        links: &Arc<Links>,
+        record: &PeerRecord,
+        others: Vec<(KeyFingerprint, SocketAddr)>,
+    ) -> Vec<(LinkHandle, PeerId)> {
+        use crate::anew::Answered;
+        let mut news = Vec::new();
+        for (key, at) in others {
+            let device = match links.who_is_there(record, key, at).await {
+                Answered::Nobody => continue,
+                Answered::News(link, id) => {
+                    news.push((link, id));
+                    continue;
+                }
+                Answered::Device(device) => device,
+            };
+            let person = links.judge().person_of(&device);
+            let shown = self.inner.lock().shown.get(&record.key).cloned();
+            let shown = shown.unwrap_or_default();
+            let ended = person.is_some_and(|p| links.has_ended(&record.key, &shown, &p));
+            let known = self.record(&key);
+            if ended {
+                // First, so that there is room.
+                self.drop_record(&record.key);
+            } else if known.is_none() && self.is_full() {
+                continue;
+            }
+            let origin = known.map_or(record.origin, |r| r.origin);
+            let now = SystemTime::now();
+            self.learn_as(key, device, at, Direction::Dialed, Some(origin), now);
+            if ended {
+                self.unstore(&record.key).await;
+            }
+        }
+        news
     }
 
     /// The peer `key` is in contact at `now`.
@@ -1498,6 +1557,16 @@ impl Memory {
                     true => self.learn_as(*key, device, *remote, *direction, Some(origin), now),
                     false => self.learn(*key, device, *remote, *direction, now),
                 }
+                #[cfg(feature = "collections")]
+                {
+                    let shown = links.table.certificates_of(key);
+                    let mut inner = self.inner.lock();
+                    let Inner {
+                        book, shown: of, ..
+                    } = &mut *inner;
+                    of.insert(*key, shown);
+                    of.retain(|k, _| book.get(k).is_some());
+                }
             }
             LinkEvent::Down { key, why } => {
                 tracing::debug!(target: "face.quic", %key, "a link ended: {}", why.text);
@@ -1659,7 +1728,45 @@ async fn redial_loop(
         if stop.is_cancelled() {
             break;
         }
-        let outcome = links.dial_race(id, key, &addresses, DIAL_WITHIN).await;
+        let mut others = Vec::new();
+        let outcome = links
+            .dial_race_past(id, key, &addresses, DIAL_WITHIN, &mut others)
+            .await;
+        #[cfg(feature = "collections")]
+        if outcome.is_err() && !stop.is_cancelled() && !others.is_empty() {
+            let held = links.version_for(&record.device);
+            let news = memory.ask_others(&links, &record, others).await;
+            if stop.is_cancelled() {
+                // Another has its place. The links for the news go with it.
+                news.into_iter().for_each(|n| links.end_asked(n));
+                break;
+            }
+            if !news.is_empty() {
+                drop((links, turn));
+                let over = async {
+                    for (link, _) in &news {
+                        link.closed().await;
+                    }
+                };
+                tokio::select! {
+                    () = stop.cancelled() => {}
+                    () = over => {}
+                    () = tokio::time::sleep(NEWS_AWAITED) => {}
+                }
+                let Some(links) = memory.links.upgrade() else {
+                    break;
+                };
+                news.into_iter().for_each(|n| links.end_asked(n));
+                if links.version_for(&record.device) > held {
+                    backoff.reset();
+                }
+                drop(links);
+                if !rest(backoff.after_failure(false)).await {
+                    break;
+                }
+                continue;
+            }
+        }
         drop(turn);
         match outcome {
             // The dial's link, or one that came up during it and stays.

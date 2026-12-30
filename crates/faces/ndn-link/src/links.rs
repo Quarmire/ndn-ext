@@ -167,6 +167,9 @@ pub struct Links {
     /// ([`Links::judge_first_contact`]), and whether it reached a relay of
     /// that namespace.
     pub(crate) first_contacts: Mutex<HashMap<PeerId, crate::introduce::FirstContactState>>,
+    /// The dials that ask who has a key nobody here knows.
+    #[cfg(feature = "collections")]
+    pub(crate) asked: Mutex<HashMap<PeerId, crate::anew::Asked>>,
     /// The peers a code's dial added whose link was closed to be made again
     /// because this device came to hold their namespace: the party that
     /// answers the redial must show a certificate of it
@@ -247,6 +250,8 @@ impl Links {
             followed_groups: Mutex::new(Vec::new()),
             introduced: Mutex::new(HashMap::new()),
             first_contacts: Mutex::new(HashMap::new()),
+            #[cfg(feature = "collections")]
+            asked: Mutex::default(),
             relinked: Mutex::new(HashSet::new()),
             hinted: Mutex::default(),
             states: LinkStates::default(),
@@ -847,6 +852,7 @@ impl Links {
             introductions: Some(Arc::clone(&self.introductions) as _),
             pairing_codes: self.pairing_codes.lock().clone(),
             followed_groups: &self.followed_groups,
+            memory: self.memory.get().map(Arc::as_ref),
         }
     }
 
@@ -951,10 +957,15 @@ impl Links {
         // first contact (no key to expect, `dial_first`) is a party nothing
         // vouches for yet, whoever holds the address: it is sent no
         // certificate and no membership either, and sees the full hello only
-        // on the link made again once this device holds its namespace.
+        // on the link made again once this device holds its namespace. So is
+        // whoever answers with another key than a device had.
+        #[cfg(feature = "collections")]
+        let asks = matches!(origin, Origin::Dialed(id) if self.asked.lock().contains_key(&id));
+        #[cfg(not(feature = "collections"))]
+        let asks = false;
         let enrolling = match origin {
             Origin::Dialed(id) => {
-                self.first_contacts.lock().contains_key(&id)
+                asks || self.first_contacts.lock().contains_key(&id)
                     || self.peers.get(id).is_some_and(|p| {
                         let judge = self.judge();
                         p.key.is_none()
@@ -1084,6 +1095,13 @@ impl Links {
                 }
             },
         };
+        #[cfg(feature = "collections")]
+        if asks
+            && let Some(id) = dialed
+            && let Some(why) = self.answers(id, &admitted)
+        {
+            return Err(refuse(hs, CloseReason::Enrolled, why));
+        }
         // The host's word on the device, whoever dialled and as whichever entry: turned off, it has no link.
         if let Some(off) = self.link_off(&peer_fp, &admitted.proved, dialed) {
             return Err(refuse(hs, CloseReason::Asleep, off));

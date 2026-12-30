@@ -76,12 +76,16 @@ pub fn cert(wire: &Bytes) -> Certificate {
     Certificate::decode(&Data::decode(wire.clone()).unwrap()).unwrap()
 }
 
+#[derive(Clone)]
 pub struct Person {
     pub ns: Name,
+    root: Key,
     pub devices: BTreeMap<&'static str, (Key, Bytes)>,
     /// The encryption key's name, secret and certificate.
     pub enc: (Name, [u8; 32], Bytes),
     pub context: Bytes,
+    /// The versions before it.
+    earlier: Vec<Bytes>,
 }
 
 impl Person {
@@ -92,7 +96,23 @@ impl Person {
         if PROVEN.contains_key(&name[1..]) {
             root.seed = proven_seed(&name[1..]);
         }
+        Self::rooted(name, root, devices).await
+    }
+
+    /// The person, whose device `label` is somebody else's, with a certificate they made up.
+    pub async fn posed_by(&self, label: &'static str) -> Person {
+        let mut now = self.clone();
+        let (key, wire) = now.devices.get_mut(label).unwrap();
+        let root = Key::new(self.root.name.clone());
+        key.seed = Sha256::digest(b"somebody else").into();
+        *wire = key.certified(&root).await;
+        now
+    }
+
+    async fn rooted(name: &str, root: Key, devices: &[(&str, &'static str)]) -> Person {
+        let ns = n(name);
         let anchor = cert(&root.certified(&root).await);
+        let kit = kit(&ns);
         let mut keys = BTreeMap::new();
         for (role, label) in devices {
             let device = ns.clone().append(role).append(label);
@@ -109,24 +129,58 @@ impl Person {
             .with_version(1)
             .schema_authoritative()
             .with_key_role(KeyRole::PERSON_ENCRYPTION, enc.clone())
+            .with_key_role(KeyRole::RECOVERY_ANCHOR, kit.name.clone())
             .with_key_role(
                 KeyRole::ROOT_DEVICE,
                 keys.values().next().unwrap().0.name.clone(),
             );
         assert!(ctx.add_anchor(anchor));
+        assert!(ctx.add_anchor(cert(&kit.certified(&kit).await)));
         ctx.set_schema(schema(&ns));
         let context = ctx.sign_into_data(&root.signer()).unwrap().raw().clone();
         Person {
             ns,
+            root,
             devices: keys,
             enc: (enc, secret, wire.unwrap()),
             context,
+            earlier: Vec::new(),
         }
+    }
+
+    /// The person after a recovery by the kit on the device `label`, which has a new key and is
+    /// their main one since; the devices `lost` are removed. What the others wrote stands.
+    pub async fn recovered(&self, label: &'static str, lost: &[&str]) -> Person {
+        let (ns, kit) = (self.ns.clone(), kit(&self.ns));
+        let root = Key::new(ns.clone().append("KEY").append("1"));
+        let device = ns.clone().append("admin").append(label);
+        let key = Key::new(device.append("KEY").append("2"));
+        let mut ctx = SignedTrustContext::hierarchical(ns.clone())
+            .with_version(2)
+            .schema_authoritative()
+            .with_key_role(KeyRole::PERSON_ENCRYPTION, self.enc.0.clone())
+            .with_key_role(KeyRole::RECOVERY_ANCHOR, kit.name.clone())
+            .with_key_role(KeyRole::ROOT_DEVICE, key.name.clone());
+        for l in lost {
+            ctx = ctx.with_revocation(self.devices[l].0.name.clone());
+        }
+        for k in [&self.root, &kit, &root] {
+            assert!(ctx.add_anchor(cert(&k.certified(k).await)));
+        }
+        ctx.set_schema(schema(&ns));
+        let mut now = self.clone();
+        now.earlier.push(self.context.clone());
+        now.context = ctx.sign_into_data(&kit.signer()).unwrap().raw().clone();
+        let wire = key.certified(&root).await;
+        now.devices.insert(label, (key, wire));
+        now.root = root;
+        now
     }
 
     /// How a device that never met the person learns that the context is theirs.
     pub fn lineage(&self) -> Vec<Bytes> {
-        let own = [Data::decode(self.context.clone()).unwrap()];
+        let all = self.earlier.iter().chain([&self.context]);
+        let own: Vec<_> = all.map(|w| Data::decode(w.clone()).unwrap()).collect();
         (ndn_cert::shortest_lineage(&own).iter())
             .map(|d| d.raw().clone())
             .collect()
@@ -138,12 +192,18 @@ impl Person {
             return;
         }
         let ctx = Arc::new(open(&self.context));
-        let first = Data::decode(self.context.clone()).unwrap();
+        let first = self.earlier.first().unwrap_or(&self.context);
+        let first = Data::decode(first.clone()).unwrap();
         match Genesis::open_received(&first).await {
             Ok(g) => keyring.adopt_genesis(&g, ctx).unwrap(),
             Err(_) => keyring.adopt(ctx).unwrap(),
         }
     }
+}
+
+/// The key of the person's recovery kit.
+fn kit(ns: &Name) -> Key {
+    Key::new(ns.clone().append("KEY").append("kit"))
 }
 
 pub fn open(wire: &Bytes) -> SignedTrustContext {
