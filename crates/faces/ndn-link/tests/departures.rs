@@ -912,6 +912,37 @@ async fn a_departure_link_refused_for_want_of_a_slot_burns_no_attempt() {
     }
 }
 
+/// Four strangers hold the places of an address and ask nothing. Who comes from there while an
+/// offer is open is refused at first, and gets the place of one of them once it had its time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strangers_who_ask_nothing_keep_nobody_with_a_code_out() {
+    let alice = Person::new("/alice").await;
+    let bobs = Person::new("/bob").await;
+    let ann = embedded(&alice, ANN, Setup::inviter()).await;
+    let bob = embedded(&bobs, "/bob/member/phone", Setup::dialer()).await;
+    offered(&ann, Role::Writer).await;
+    let mut strangers = Vec::new();
+    for i in 0..4 {
+        let s = embedded(&bobs, &format!("/bob/member/stranger{i}"), Setup::dialer()).await;
+        dials(&s, &ann)
+            .await
+            .unwrap_or_else(|e| panic!("stranger {i} was refused: {}", said(&e)));
+        strangers.push(s);
+    }
+    let started = std::time::Instant::now();
+    let refused = dials(&bob, &ann).await.expect_err("every place is taken");
+    assert!(said(&refused).contains("enrollment links"));
+    tokio::time::sleep(ndn_link::policy::UNUSED_LINK_STAYS.saturating_sub(started.elapsed())).await;
+    dials(&bob, &ann)
+        .await
+        .unwrap_or_else(|e| panic!("kept out: {}", said(&e)));
+    until("one of them is closed", LONG, async || {
+        let up = strangers.iter().filter(|s| linked(&ann, s.key)).count();
+        up == 3 && linked(&ann, bob.key)
+    })
+    .await;
+}
+
 /// L4: a person offline when one of two entries ended by a record is told of
 /// it when they return on the entry that stands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

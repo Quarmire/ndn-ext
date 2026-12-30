@@ -72,6 +72,10 @@ pub const MAX_CHAIN: usize = 8;
 pub const ENROLLMENT_LINKS_MAX: usize = 32;
 /// …and from one address (several devices may enroll behind one NAT).
 pub const ENROLLMENT_LINKS_PER_SOURCE: usize = 4;
+/// How long an enrollment or introduction link that never carried a packet has
+/// its place for certain; then a stranger who comes while a code is open and
+/// finds none free takes it. Whoever has a code asks by it at once.
+pub const UNUSED_LINK_STAYS: Duration = Duration::from_secs(15);
 /// An enrollment link that carries nothing this long is closed. Twice the
 /// longest a CA holds a STATUS request, so a device waiting for an admin's
 /// approval keeps its link.

@@ -809,6 +809,11 @@ impl LinkHandle {
         self.scope.as_ref().map(|s| s.idle_for())
     }
 
+    /// Whether this is a scoped link whose scope never passed a packet.
+    pub fn scope_unused(&self) -> bool {
+        self.scope.as_ref().is_some_and(|s| s.unused())
+    }
+
     /// Tell the peer (a relay) how this device is reached while its link is
     /// down ([`Reachability`]); it replaces what was told before. A wake
     /// token over [`WAKE_TOKEN_MAX`] bytes, or empty, is not sent (the peer

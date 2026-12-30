@@ -818,6 +818,11 @@ impl ScopeState {
             .is_some_and(|narrowing| (narrowing.when)())
     }
 
+    /// Whether the scope never passed a packet (either way).
+    pub(crate) fn unused(&self) -> bool {
+        self.last_passed_ms.load(Ordering::Relaxed) == 0
+    }
+
     /// How long the scope has passed no packet (either way).
     pub(crate) fn idle_for(&self) -> Duration {
         let last = Duration::from_millis(self.last_passed_ms.load(Ordering::Relaxed));
@@ -1138,7 +1143,8 @@ impl ScopeState {
         };
         if verdict == Judged::Pass {
             let ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            self.last_passed_ms.store(ms, Ordering::Relaxed);
+            // Zero says that none did.
+            self.last_passed_ms.store(ms.max(1), Ordering::Relaxed);
         }
         verdict
     }

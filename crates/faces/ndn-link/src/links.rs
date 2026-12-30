@@ -853,6 +853,7 @@ impl Links {
             pairing_codes: self.pairing_codes.lock().clone(),
             followed_groups: &self.followed_groups,
             memory: self.memory.get().map(Arc::as_ref),
+            own_key: self.key.current().ok().map(|k| k.key_name().clone()),
         }
     }
 
@@ -1164,17 +1165,20 @@ impl Links {
             Some(Enrollment::News(..)) => dialed.is_none().then_some(&self.news_slots),
             _ => None,
         };
-        // Who shows no certificate and gets the news is a device this one knows, and may be joining by a code: its link
-        // isn't given to another.
-        let yields = !theirs.certificates.is_empty();
-        let mut reserved = slots.map(|slots| slots.reserve(remote.ip(), yields));
+        // Anybody may take a place for news, and one who comes while a code is open one of a stranger that asks nothing.
+        let takes = match &admitted.enrollment {
+            Some(Enrollment::News(..) | Enrollment::Introduction(_)) => true,
+            Some(Enrollment::Relay(_, surface)) => surface.is_some(),
+            _ => false,
+        };
+        let mut reserved = slots.map(|slots| slots.reserve(remote.ip(), takes));
         // Anybody may take the few slots for news. The joiner of an open code, whose key is known
         // here, does without the news then, and has what a stranger with a code has.
         if let (Some(Err(_)), Some(Enrollment::News(_, Some(surface)))) =
             (&reserved, &admitted.enrollment)
         {
             admitted.enrollment = Some(Enrollment::Introduction(surface.clone()));
-            reserved = Some(self.enrollment_slots.reserve(remote.ip(), false));
+            reserved = Some(self.enrollment_slots.reserve(remote.ip(), true));
         }
         let slot = match reserved {
             Some(reserved) => match reserved {
@@ -1259,6 +1263,18 @@ impl Links {
         let face = Face::from_parts(Arc::clone(&transport), Arc::clone(&link_service));
         let sender = Arc::new(Face::from_parts(transport, link_service));
         let handle = link.handle;
+        match (&slot, &admitted.enrollment) {
+            // Who shows no certificate may be joining by a code, while one is open.
+            (Some(slot), Some(Enrollment::News(_, surface))) => {
+                let joins = surface.clone().filter(|_| theirs.certificates.is_empty());
+                slot.yields_while(move || !joins.as_ref().is_some_and(|s| s.0.open()));
+            }
+            (Some(slot), _) => {
+                let link = handle.clone();
+                slot.yields_while(move || link.scope_unused());
+            }
+            (None, _) => {}
+        }
         let peer_enrollment = link.peer_verdict.enrollment_link.unwrap_or_default();
         let mut enrolling = peer_enrollment.clone();
         if let Some(Enrollment::Device(ns) | Enrollment::News(ns, _)) = &admitted.enrollment
@@ -1454,15 +1470,9 @@ impl Links {
         }
         if matches!(admitted.enrollment, Some(Enrollment::News(..))) {
             let news = handle.clone();
-            // One this device dialled has no place to lose.
-            let lost = slot.as_ref().map(|slot| slot.lost()).unwrap_or_default();
             self.spawn(async move {
                 tokio::select! {
                     _ = news.closed() => {}
-                    () = lost.cancelled() => news.close(
-                        CloseReason::Busy,
-                        "another device asks for a trust context's news; dial again",
-                    ),
                     () = tokio::time::sleep(NEWS_LIFE) => news.close(
                         CloseReason::Idle,
                         "a link for a trust context's news stays no longer; dial again",
@@ -1497,10 +1507,21 @@ impl Links {
                     activity(&watched, weak.upgrade().is_some_and(|l| routed_side(&l))),
                     Instant::now(),
                 );
+                // A link without a slot has no place to lose.
+                let lost = slot.as_ref().map(|slot| slot.lost()).unwrap_or_default();
+                let mut told = false;
                 loop {
                     tokio::select! {
                         biased;
                         why = watched.closed() => break why,
+                        () = lost.cancelled(), if !told => {
+                            told = true;
+                            watched.close(
+                                CloseReason::Busy,
+                                "another device needs this link's place here; dial again",
+                            );
+                            continue;
+                        }
                         () = tokio::time::sleep(check) => {}
                     }
                     // An enrollment link that carries nothing for its idle
