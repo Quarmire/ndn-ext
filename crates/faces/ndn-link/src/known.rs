@@ -14,7 +14,7 @@ use ndn_face_quic::KeyFingerprint;
 use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::Name;
 
-use crate::links::{Links, link_exists};
+use crate::links::Links;
 use crate::peer::PeerSpec;
 use crate::policy::CANDIDATES_MAX;
 
@@ -93,8 +93,8 @@ impl Links {
         // Whatever becomes of this call, the entry ends with the dial or its link.
         let links = Arc::clone(self);
         let dialling = tokio::spawn(async move {
-            let dialled = links.dial_race(id, key, &at, within).await;
-            let handle = dialled.as_ref().ok().cloned();
+            let dialled = links.dial_or_find(id, key, &at, within).await;
+            let handle = dialled.as_ref().ok().cloned().flatten();
             let of_entry = handle.filter(|_| links.table.link_to(id).is_some());
             if let Some(handle) = of_entry {
                 let weak = Arc::downgrade(&links);
@@ -111,8 +111,6 @@ impl Links {
         });
         match dialling.await {
             Ok(Ok(())) => Ok(()),
-            // Another dial of the same device came up first.
-            Ok(Err(e)) if link_exists(&e) && linked() => Ok(()),
             Ok(Err(e)) => Err(NotDialled::Failed(e)),
             Err(e) => {
                 let why = format!("the dial ended: {e}");

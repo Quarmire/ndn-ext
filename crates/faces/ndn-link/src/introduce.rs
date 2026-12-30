@@ -47,7 +47,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ndn_face_quic::{ChannelBinding, CloseReason, KeyFingerprint, LinkHandle, LinkHello, PeerKey};
 use ndn_mgmt_wire::{LinkDetail, link_code as code};
@@ -863,14 +863,12 @@ impl Links {
             ..PeerSpec::default()
         };
         let id = self.add_dialled(entry, addrs.clone());
-        match self.dial_race(id, key, &addrs, within).await {
-            Ok(_handle) => {
+        match self.dial_or_find(id, key, &addrs, within).await {
+            Ok(Some(_handle)) => {
                 self.keep_dialled(id);
                 Ok(())
             }
-            // Another dial of this device to the same key came up first and its link is the
-            // one this dial asked for ([`DialTurns`](crate::table::DialTurns)).
-            Err(e) if link_exists(&e) && self.table.is_up(&key) => {
+            Ok(None) => {
                 self.forget_dialled(id);
                 Ok(())
             }
@@ -919,6 +917,24 @@ impl Links {
     /// already links with is returned with no peer added, no second link
     /// made; this device's own key is refused.
     pub async fn dial_first(
+        self: &Arc<Self>,
+        device: Name,
+        addr: SocketAddr,
+        within: Duration,
+        routes: Vec<Name>,
+    ) -> Result<FirstContact, LinkDetail> {
+        let began = Instant::now();
+        loop {
+            let once = self.dial_first_once(device.clone(), addr, within, routes.clone());
+            match once.await {
+                // As in `dial_or_find`: the link it gave way to has ended.
+                Err(e) if link_exists(&e) && began.elapsed() < within => {}
+                done => return done,
+            }
+        }
+    }
+
+    async fn dial_first_once(
         self: &Arc<Self>,
         device: Name,
         addr: SocketAddr,
@@ -1094,6 +1110,34 @@ impl Links {
         }
     }
 
+    /// [`dial_race`](Self::dial_race), or `None` when another dial of this
+    /// device to `key` came up first ([`DialTurns`](crate::table::DialTurns)):
+    /// its link is the one asked for. If that has ended by now, this dial gave
+    /// way for nothing and is made again, for a link or for what refuses one.
+    pub(crate) async fn dial_or_find(
+        self: &Arc<Self>,
+        id: PeerId,
+        key: KeyFingerprint,
+        addrs: &[SocketAddr],
+        within: Duration,
+    ) -> Result<Option<LinkHandle>, LinkDetail> {
+        let began = Instant::now();
+        loop {
+            match self.dial_race(id, key, addrs, within).await {
+                Ok(handle) => return Ok(Some(handle)),
+                Err(e) if link_exists(&e) => {
+                    if self.table.is_up(&key) {
+                        return Ok(None);
+                    }
+                    if began.elapsed() >= within {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// The handshakes to every address at once, the first to succeed
     /// established as peer `id`'s link; the others dropped.
     pub(crate) async fn dial_race(
@@ -1180,7 +1224,6 @@ mod tests {
     //! proves, and the link routes only what it was dialled for.
 
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Instant;
 
     use bytes::Bytes;
     use ndn_face_quic::{LinkEndpoint, LinkKey, LinkKeySource, LinkTransportConfig};
@@ -1443,6 +1486,49 @@ mod tests {
         assert_eq!(second.added, None, "the second dial adds no peer");
         assert_eq!(joiner.links.report().links.len(), 1);
         assert_eq!(joiner.faces.live.lock().len(), 1);
+    }
+
+    /// Two dials at once, and the link of the one that comes first ends at some moment: the other
+    /// gives way to it only if it is there to be used, and is linked in any case.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dial_that_gave_way_to_a_link_that_ended_is_made_again() {
+        let cancel = CancellationToken::new();
+        let listener = party(7, true, true, &cancel);
+        let joiner = party(8, false, false, &cancel);
+        let within = Duration::from_secs(5);
+        let (device, at) = (n("/alice/member/laptop"), listener.addr.unwrap());
+        for round in 0..60u64 {
+            let by_key = joiner.links.dial_by_key(
+                listener.key,
+                Some(device.clone()),
+                vec![at],
+                within,
+                routes(),
+            );
+            let first = joiner
+                .links
+                .dial_first(device.clone(), at, within, routes());
+            let ends = {
+                let links = Arc::clone(&joiner.links);
+                let key = listener.key;
+                std::thread::spawn(move || {
+                    while !links.table.is_up(&key) {
+                        std::thread::yield_now();
+                    }
+                    std::thread::sleep(Duration::from_micros(round * 37 % 3000));
+                    links.table.close_all(CloseReason::Released, "it ends");
+                })
+            };
+            let (by_key, first) = tokio::join!(by_key, first);
+            assert!(by_key.is_ok(), "round {round}: {by_key:?}");
+            assert!(first.is_ok(), "round {round}: {first:?}");
+            ends.join().unwrap();
+            until("nothing is left", || {
+                joiner.links.undial_by_key(listener.key, "next round");
+                joiner.links.report().links.is_empty()
+            })
+            .await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
