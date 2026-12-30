@@ -536,6 +536,15 @@ impl LinkTable {
         })
     }
 
+    /// The face of a path to the device with key `fingerprint` that is up, a link's first.
+    pub(crate) fn face_of(&self, fingerprint: &KeyFingerprint) -> Option<FaceId> {
+        let live = self.live.lock();
+        let paths = live.get(fingerprint)?.paths.iter();
+        let mut up = paths.filter(|p| !p.path.handle.is_closed());
+        let first = up.clone().find(|p| p.path.kind == PathKind::Link);
+        first.or_else(|| up.next()).map(|p| p.path.face)
+    }
+
     /// The link path to the device with key `fingerprint`, whichever peer entry or other
     /// device made it.
     pub(crate) fn link_to_key(&self, fingerprint: &KeyFingerprint) -> Option<LinkHandle> {

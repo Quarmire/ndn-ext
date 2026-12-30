@@ -54,6 +54,7 @@ use ndn_face_quic::{
 };
 use ndn_mgmt_wire::{LinkDetail, link_code as code};
 use ndn_packet::Name;
+use ndn_transport::FaceId;
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::task::JoinSet;
@@ -519,6 +520,12 @@ impl Links {
     /// hint of this device names.
     pub fn key_fingerprint(&self) -> Option<KeyFingerprint> {
         self.my_fingerprint()
+    }
+
+    /// The forwarder's face of the link to the device whose key is `key`, while it is up: to
+    /// ask that device alone.
+    pub fn face_of(&self, key: &KeyFingerprint) -> Option<FaceId> {
+        self.table.face_of(key)
     }
 
     /// The candidate addresses of this device's listening link socket now,
