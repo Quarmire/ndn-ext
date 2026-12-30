@@ -83,6 +83,8 @@ pub struct Setup {
     pub remembers: usize,
     /// Where it listens; `None`: anywhere.
     pub at: Option<SocketAddr>,
+    /// It starts with no certificate but its own.
+    pub no_certificates: bool,
 }
 
 /// The devices of a person who has many.
@@ -738,7 +740,13 @@ impl Dev {
             .map(|j| j.joined.collection)
             .chain(self.policy.policies())
             .collect();
-        let (world, kept, run) = (self.world.clone(), self.kept.clone(), self.run + 1);
+        let (world, mut kept, run) = (self.world.clone(), self.kept.clone(), self.run + 1);
+        if setup.no_certificates {
+            let of = world.0[&kept.person].devices.values();
+            let own = of.clone().find(|(k, _)| k.name == kept.key.name);
+            kept.certs = Arc::new(CertCache::new());
+            kept.certs.insert(cert(&own.unwrap().1));
+        }
         self.stop().await;
         let dev = Dev::open(world, kept, run, setup).await;
         for p in joined {

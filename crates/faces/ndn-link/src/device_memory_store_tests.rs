@@ -131,6 +131,7 @@ fn record() -> PeerRecord {
         last_contact: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         origin: Direction::Accepted,
         port: Some(4433),
+        certificates: Vec::new(),
     }
 }
 

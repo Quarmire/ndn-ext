@@ -89,6 +89,27 @@ async fn wy12_a_recovered_person_is_reached_at_the_old_address() {
     }
 }
 
+/// Bob's phone was started again since it last linked with the tablet, and has nobody's certificate:
+/// what it remembers says that the old key has ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn wy12_an_ended_key_goes_after_a_restart_too() {
+    let w = World::new().await;
+    let (tablet, bob, _p) = before(&w, false).await;
+    let old = tablet.key;
+    let lost = &["laptop", "tablet"];
+    let tablet = tablet.recovers(lost, &["/bob"], false).await;
+    let setup = Setup {
+        no_certificates: true,
+        ..Setup::default()
+    };
+    let bob = bob.restart(setup).await;
+    bob.hears_of("/alice", 2).await;
+    until("the new key alone", LONG, async || {
+        bob.remembers(tablet.key) && !bob.remembers(old)
+    })
+    .await;
+}
+
 /// Another device of hers, known to him too, is at the tablet's address now: both are remembered.
 #[tokio::test(flavor = "multi_thread")]
 async fn wy12_a_device_that_still_counts_keeps_its_place() {

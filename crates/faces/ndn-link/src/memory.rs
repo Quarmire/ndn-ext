@@ -114,7 +114,15 @@ pub struct PeerRecord {
     /// that works (§17D.2). A hint, trusted for nothing; not kept (like the
     /// addresses) under [`MemoryOptions::persist_addresses`] off.
     pub port: Option<u16>,
+    /// The names of the certificates by which the peer was identified on its last
+    /// link, its own and the issuers', at most [`CERTIFICATES_MAX`]: whether its
+    /// key still counts is told by them when another answers in its place. Empty:
+    /// not known.
+    pub certificates: Vec<Name>,
 }
+
+/// How many certificates a record names.
+pub const CERTIFICATES_MAX: usize = 8;
 
 /// What [`Links::remember`] keeps, and for how long.
 #[derive(Clone, Debug)]
@@ -297,6 +305,17 @@ impl Book {
             .is_ok_and(|age| age >= self.options.expires)
     }
 
+    /// `false`: none is remembered by `key`, or by these certificates already.
+    fn set_certificates(&mut self, key: &KeyFingerprint, mut names: Vec<Name>) -> bool {
+        names.truncate(CERTIFICATES_MAX);
+        let slot = self.slots.get_mut(key);
+        let Some(slot) = slot.filter(|s| s.record.certificates != names) else {
+            return false;
+        };
+        slot.record.certificates = names;
+        true
+    }
+
     fn set_origin(&mut self, key: &KeyFingerprint, origin: Direction) {
         if let Some(slot) = self.slots.get_mut(key) {
             slot.record.origin = origin;
@@ -427,6 +446,7 @@ impl Book {
                     last_contact: now,
                     origin: direction,
                     port: usable(&addr, local).then_some(addr.port()),
+                    certificates: Vec::new(),
                 },
                 persisted: now,
             },
@@ -673,10 +693,6 @@ struct Inner {
     /// at the peer's last-known port beside its kept addresses (§17D.2). Not
     /// kept in the store.
     reported: HashMap<KeyFingerprint, Vec<std::net::IpAddr>>,
-    /// The certificates by which each peer linked in this run was identified, its
-    /// own and the issuers'.
-    #[cfg(feature = "collections")]
-    shown: HashMap<KeyFingerprint, Vec<Name>>,
 }
 
 impl Inner {
@@ -817,8 +833,6 @@ impl Memory {
                 saved_at: HashMap::new(),
                 port_owed,
                 reported: HashMap::new(),
-                #[cfg(feature = "collections")]
-                shown: HashMap::new(),
             }),
             io: tokio::sync::Mutex::new(()),
             write_wake: Notify::new(),
@@ -1026,9 +1040,7 @@ impl Memory {
                 Answered::Device(device) => device,
             };
             let person = links.judge().person_of(&device);
-            let shown = self.inner.lock().shown.get(&record.key).cloned();
-            let shown = shown.unwrap_or_default();
-            let ended = person.is_some_and(|p| links.has_ended(&record.key, &shown, &p));
+            let ended = person.is_some_and(|p| links.has_ended(record, &p));
             let known = self.record(&key);
             if ended {
                 // First, so that there is room.
@@ -1044,6 +1056,16 @@ impl Memory {
             }
         }
         news
+    }
+
+    /// The peer `key` is linked, and `certificates` say who it is.
+    fn identified_by(&self, key: &KeyFingerprint, certificates: Vec<Name>) {
+        let mut inner = self.inner.lock();
+        if inner.book.set_certificates(key, certificates) {
+            inner.dirty.insert(*key);
+            drop(inner);
+            self.write_wake.notify_one();
+        }
     }
 
     /// The peer `key` is in contact at `now`.
@@ -1557,16 +1579,7 @@ impl Memory {
                     true => self.learn_as(*key, device, *remote, *direction, Some(origin), now),
                     false => self.learn(*key, device, *remote, *direction, now),
                 }
-                #[cfg(feature = "collections")]
-                {
-                    let shown = links.table.certificates_of(key);
-                    let mut inner = self.inner.lock();
-                    let Inner {
-                        book, shown: of, ..
-                    } = &mut *inner;
-                    of.insert(*key, shown);
-                    of.retain(|k, _| book.get(k).is_some());
-                }
+                self.identified_by(key, links.table.certificates_of(key));
             }
             LinkEvent::Down { key, why } => {
                 tracing::debug!(target: "face.quic", %key, "a link ended: {}", why.text);
@@ -1905,6 +1918,7 @@ mod tests {
             last_contact: at(last),
             origin: Direction::Dialed,
             port: Some(4433),
+            certificates: Vec::new(),
         }
     }
 

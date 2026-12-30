@@ -378,6 +378,7 @@ fn remembers(on: &Device, whom: &Device, at: SocketAddr) {
             last_contact: SystemTime::now() - Duration::from_secs(24 * 3600),
             origin: Direction::Dialed,
             port: None,
+            certificates: Vec::new(),
         },
     );
     remember(on, shelf);

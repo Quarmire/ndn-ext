@@ -398,8 +398,8 @@ pub use joined::{CollectionPaths, InviterPaths, JoinedRoutes};
 pub use known::NotDialled;
 pub use links::{LinkSetup, Links, ShutdownRefused};
 pub use memory::{
-    LinkMemory, MemoryFuture, MemoryOptions, MemoryReport, PeerRecord, RememberedPeer,
-    RememberedState,
+    CERTIFICATES_MAX, LinkMemory, MemoryFuture, MemoryOptions, MemoryReport, PeerRecord,
+    RememberedPeer, RememberedState,
 };
 pub use ndn_face_quic::SideStats;
 /// The fault profile a [`FaultPlan`] carries, and the conformance's `--faulty` one

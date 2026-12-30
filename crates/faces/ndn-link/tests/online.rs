@@ -430,6 +430,7 @@ fn record_of(of: &Dev, addresses: Vec<SocketAddr>, port: Option<u16>) -> PeerRec
         last_contact: std::time::SystemTime::now(),
         origin: ndn_link::Direction::Dialed,
         port,
+        certificates: Vec::new(),
     }
 }
 
@@ -846,6 +847,7 @@ async fn going_online_redials_a_few_peers_at_a_time() {
             last_contact: std::time::SystemTime::now(),
             origin: ndn_link::Direction::Dialed,
             port: None,
+            certificates: Vec::new(),
         })
         .collect();
     ann.links.set_online(false);

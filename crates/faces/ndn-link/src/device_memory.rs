@@ -15,18 +15,19 @@
 //! store are the host's to set, and `MemoryOptions::persist_addresses` keeps
 //! the addresses out of it.
 //!
-//! The value, version 2 (version 1, the same without the last field, is still
-//! read), all integers big-endian:
+//! The value, version 3 (versions 1 and 2, which end earlier, are still read),
+//! all integers big-endian:
 //!
 //! | octets | |
 //! |---|---|
-//! | 1 | version, `1` |
+//! | 1 | version, `3` |
 //! | 1 | origin: `0` this device dialled, `1` the peer dialled in |
 //! | 8 | last contact, seconds since the Unix epoch |
 //! | 32 | the peer's key fingerprint |
 //! | 2 + n | the device's name, as a Name TLV, `n` octets |
 //! | 1 + … | the address count (at most 255), then for each: `4` or `6`, the address (4 or 16 octets), the port (2) |
-//! | 2 | the peer's last-known listening port, `0` for none (version 2 only; ndn-link.md §17D.2) |
+//! | 2 | the peer's last-known listening port, `0` for none (from version 2 on; ndn-link.md §17D.2) |
+//! | 1 + … | how many certificates it was identified by (at most 8), then the name of each: 2 octets of length, and a Name TLV (from version 3 on) |
 //!
 //! The port this device listens on is one more local note of the same area,
 //! `listen-port`: 2 octets, big-endian, never served, written and removed
@@ -43,7 +44,7 @@ use ndn_face_quic::{Direction, KeyFingerprint};
 use ndn_packet::{Name, NameComponent};
 use ndn_sync::DataStore;
 
-use crate::memory::{LinkMemory, MemoryFuture, PeerRecord};
+use crate::memory::{CERTIFICATES_MAX, LinkMemory, MemoryFuture, PeerRecord};
 
 /// The longest key of a note, in octets.
 const NOTE_PART_MAX: usize = 64;
@@ -233,9 +234,11 @@ impl Notes {
     }
 }
 
-const VERSION: u8 = 2;
-/// The records of the first version have no port.
+const VERSION: u8 = 3;
+/// The records of the first version have no port…
 const VERSION_1: u8 = 1;
+/// …and those of the second no certificates.
+const VERSION_2: u8 = 2;
 
 /// The key of the note that holds the port this device listens on: not a peer
 /// key (those are 64 hexadecimal digits), so no record is named by it.
@@ -375,13 +378,7 @@ pub(crate) fn encode(record: &PeerRecord) -> Vec<u8> {
         .map_or(0, |d| d.as_secs());
     out.extend_from_slice(&seconds.to_be_bytes());
     out.extend_from_slice(&record.key.0);
-    let device = record.device.encode_to_tlv();
-    out.extend_from_slice(
-        &u16::try_from(device.len())
-            .unwrap_or(u16::MAX)
-            .to_be_bytes(),
-    );
-    out.extend_from_slice(&device);
+    put_name(&mut out, &record.device);
     let addresses = &record.addresses[..record.addresses.len().min(255)];
     out.push(addresses.len() as u8);
     for addr in addresses {
@@ -398,7 +395,26 @@ pub(crate) fn encode(record: &PeerRecord) -> Vec<u8> {
         out.extend_from_slice(&addr.port().to_be_bytes());
     }
     out.extend_from_slice(&record.port.unwrap_or(0).to_be_bytes());
+    // As many as the note has room for: the peer itself comes first.
+    let count = out.len();
+    out.push(0);
+    for name in record.certificates.iter().take(CERTIFICATES_MAX) {
+        let before = out.len();
+        put_name(&mut out, name);
+        if out.len() > NOTE_VALUE_MAX {
+            out.truncate(before);
+            break;
+        }
+        out[count] += 1;
+    }
     out
+}
+
+fn put_name(out: &mut Vec<u8>, name: &Name) {
+    let name = name.encode_to_tlv();
+    let length = u16::try_from(name.len()).unwrap_or(u16::MAX);
+    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(&name);
 }
 
 /// A reader over a note's value that refuses to read past its end.
@@ -422,6 +438,12 @@ impl<'a> Reader<'a> {
         out.copy_from_slice(self.take(N)?);
         Ok(out)
     }
+
+    fn name(&mut self, what: &str) -> Result<Name, String> {
+        let length = usize::from(u16::from_be_bytes(self.array()?));
+        Name::decode_from_tlv(Bytes::copy_from_slice(self.take(length)?))
+            .map_err(|e| format!("its {what} name is not a Name: {e:?}"))
+    }
 }
 
 /// A note's value as a record, or why not. Never panics: any octets are
@@ -429,9 +451,9 @@ impl<'a> Reader<'a> {
 pub(crate) fn decode(value: &[u8]) -> Result<PeerRecord, String> {
     let mut r = Reader(value);
     let [version, origin] = r.array::<2>()?;
-    if version != VERSION && version != VERSION_1 {
+    if !(VERSION_1..=VERSION).contains(&version) {
         return Err(format!(
-            "it is version {version}, and this reads versions {VERSION_1} and {VERSION}"
+            "it is version {version}, and this reads versions {VERSION_1} to {VERSION}"
         ));
     }
     let origin = match origin {
@@ -444,9 +466,7 @@ pub(crate) fn decode(value: &[u8]) -> Result<PeerRecord, String> {
         .checked_add(Duration::from_secs(seconds))
         .ok_or_else(|| format!("its last contact, {seconds} s after 1970, is out of range"))?;
     let key = KeyFingerprint(r.array()?);
-    let length = usize::from(u16::from_be_bytes(r.array()?));
-    let device = Name::decode_from_tlv(Bytes::copy_from_slice(r.take(length)?))
-        .map_err(|e| format!("its device name is not a Name: {e:?}"))?;
+    let device = r.name("device")?;
     let [count] = r.array::<1>()?;
     let mut addresses = Vec::with_capacity(usize::from(count));
     for _ in 0..count {
@@ -458,13 +478,25 @@ pub(crate) fn decode(value: &[u8]) -> Result<PeerRecord, String> {
         };
         addresses.push(SocketAddr::new(ip, u16::from_be_bytes(r.array()?)));
     }
-    let port = if version == VERSION {
+    let port = if version >= VERSION_2 {
         Some(u16::from_be_bytes(r.array()?)).filter(|port| *port != 0)
     } else {
         None
     };
+    let mut certificates = Vec::new();
+    if version == VERSION {
+        let [count] = r.array::<1>()?;
+        if usize::from(count) > CERTIFICATES_MAX {
+            return Err(format!(
+                "it names {count} certificates, more than {CERTIFICATES_MAX}"
+            ));
+        }
+        for _ in 0..count {
+            certificates.push(r.name("certificate's")?);
+        }
+    }
     if !r.0.is_empty() {
-        return Err(format!("{} octets follow the last address", r.0.len()));
+        return Err(format!("{} octets follow the last field", r.0.len()));
     }
     Ok(PeerRecord {
         key,
@@ -473,6 +505,7 @@ pub(crate) fn decode(value: &[u8]) -> Result<PeerRecord, String> {
         port,
         last_contact,
         origin,
+        certificates,
     })
 }
 
@@ -491,6 +524,10 @@ mod tests {
             last_contact: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
             origin: Direction::Accepted,
             port: Some(4433),
+            certificates: vec![
+                "/ann/member/laptop/KEY/1/CA/v=1".parse().unwrap(),
+                "/ann/CA/KEY/2/root/v=1".parse().unwrap(),
+            ],
         }
     }
 
@@ -506,31 +543,40 @@ mod tests {
         assert_eq!(decode(&encode(&none)).unwrap(), none);
     }
 
-    /// A record written before the port was kept (version 1: the value ends
-    /// with the addresses) is still read, with no port; one written now has
-    /// the port, and a record with none reads back with none.
+    /// The records of earlier versions end earlier, and are read with what they have.
     #[test]
-    fn a_version_1_record_is_read_with_no_port_and_the_port_round_trips() {
-        let r = record();
-        let mut v1 = encode(&r);
+    fn records_of_earlier_versions_are_read() {
+        let r = PeerRecord {
+            certificates: Vec::new(),
+            ..record()
+        };
+        // Without the count of certificates, then without the port.
+        let mut v2 = encode(&r);
+        assert_eq!(v2.pop(), Some(0));
+        v2[0] = 2;
+        assert_eq!(decode(&v2).unwrap(), r);
+        let mut v1 = v2.clone();
         v1.truncate(v1.len() - 2);
         v1[0] = 1;
-        assert_eq!(
-            decode(&v1).unwrap(),
-            PeerRecord {
-                port: None,
-                ..r.clone()
-            },
-            "version 1 has no port"
-        );
-        assert_eq!(encode(&r)[0], 2, "records are written as version 2");
-        assert_eq!(decode(&encode(&r)).unwrap().port, Some(4433));
-        let none = PeerRecord { port: None, ..r };
-        assert_eq!(decode(&encode(&none)).unwrap().port, None);
-        // A version-1 value that carries the version 2 field is not version 1.
-        let mut padded = v1.clone();
-        padded.extend_from_slice(&[0x11, 0x51]);
-        assert!(decode(&padded).unwrap_err().contains("follow"));
+        assert_eq!(decode(&v1).unwrap(), PeerRecord { port: None, ..r });
+        // None carries a field of a later one.
+        for (value, more) in [(v1, &[0x11, 0x51][..]), (v2, &[0])] {
+            let padded = [&value[..], more].concat();
+            assert!(decode(&padded).unwrap_err().contains("follow"));
+        }
+    }
+
+    /// Long names don't keep a peer out of the store: those that have no room are left out.
+    #[test]
+    fn what_has_no_room_is_left_out() {
+        let long: Name = format!("/{}", "x".repeat(1_500)).parse().unwrap();
+        let r = PeerRecord {
+            certificates: vec![long.clone(); 4],
+            ..record()
+        };
+        let value = encode(&r);
+        assert!(value.len() <= NOTE_VALUE_MAX);
+        assert_eq!(decode(&value).unwrap().certificates, [long.clone(), long]);
     }
 
     #[test]
@@ -552,8 +598,8 @@ mod tests {
         long.push(0);
         assert!(decode(&long).unwrap_err().contains("follow"));
         let mut other_version = good.clone();
-        other_version[0] = 3;
-        assert!(decode(&other_version).unwrap_err().contains("version 3"));
+        other_version[0] = 4;
+        assert!(decode(&other_version).unwrap_err().contains("version 4"));
         // Octets from a generator, of every length up to 300.
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
         for len in 0..300 {

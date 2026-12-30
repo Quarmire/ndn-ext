@@ -778,6 +778,7 @@ fn of_ann(ann: &Embedded, addresses: Vec<SocketAddr>, age: Duration) -> PeerReco
         last_contact: SystemTime::now() - age,
         origin: Direction::Dialed,
         port: None,
+        certificates: Vec::new(),
     }
 }
 
@@ -1203,6 +1204,7 @@ async fn a_peer_with_no_address_waits_and_learns_one_when_the_peer_dials_in() {
         last_contact: SystemTime::now() - DAY,
         origin: Direction::Accepted,
         port: None,
+        certificates: Vec::new(),
     }]);
     ann.links.remember(shelf.clone(), on_this_machine());
     until("ann waits for an address", LONG, async || {
@@ -1437,6 +1439,7 @@ impl Planted {
                 last_contact: SystemTime::now() - Duration::from_secs(60),
                 origin: Direction::Dialed,
                 port: None,
+                certificates: Vec::new(),
             })
             .collect()
     }

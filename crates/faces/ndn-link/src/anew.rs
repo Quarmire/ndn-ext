@@ -54,14 +54,14 @@ pub(crate) fn device_of<'a>(
 }
 
 impl Links {
-    /// Whether `key` counts no more for `person`'s by their context held now: it
-    /// or an issuer is revoked of the certificates `shown` on its last link, or of
-    /// all known of it. `false` for a key of which none is known.
-    pub(crate) fn has_ended(&self, key: &KeyFingerprint, shown: &[Name], person: &Name) -> bool {
+    /// Whether the key of `record` counts no more for `person`'s by their context
+    /// held now: a certificate it was identified by, or an issuer's, is revoked, or
+    /// so are all known of it. `false` for a key of which none is known.
+    pub(crate) fn has_ended(&self, record: &PeerRecord, person: &Name) -> bool {
         let Some(ctx) = self.trust.keyring().held(person) else {
             return false;
         };
-        if shown.iter().any(|c| ctx.is_revoked(c)) {
+        if record.certificates.iter().any(|c| ctx.is_revoked(c)) {
             return true;
         }
         let ended = |mut cert: Certificate| {
@@ -82,9 +82,12 @@ impl Links {
             }
             false
         };
-        let mut known = (self.trust.known_certificates_of_key(key).into_iter())
-            .filter(|c| c.name.has_prefix(person))
-            .peekable();
+        let mut known = (self
+            .trust
+            .known_certificates_of_key(&record.key)
+            .into_iter())
+        .filter(|c| c.name.has_prefix(person))
+        .peekable();
         known.peek().is_some() && known.all(ended)
     }
 

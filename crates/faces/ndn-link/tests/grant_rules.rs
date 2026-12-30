@@ -973,6 +973,7 @@ async fn the_redial_of_a_remembered_peer_that_linked_in_is_the_grants_and_its_en
             last_contact: SystemTime::now(),
             origin: Direction::Accepted,
             port: None,
+            certificates: Vec::new(),
         }]
         .into_iter()
         .map(|r| (r.key, r))

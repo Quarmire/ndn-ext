@@ -761,7 +761,6 @@ impl LinkTable {
     }
 
     /// The certificates that identify the device linked by `fingerprint`, with their issuers.
-    #[cfg(feature = "collections")]
     pub(crate) fn certificates_of(&self, fingerprint: &KeyFingerprint) -> Vec<Name> {
         let live = self.live.lock();
         let paths = live.get(fingerprint).into_iter().flat_map(|l| &l.paths);
