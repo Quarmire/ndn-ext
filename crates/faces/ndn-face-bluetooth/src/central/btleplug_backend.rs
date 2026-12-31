@@ -128,7 +128,7 @@ pub async fn connect(
     let remote_uri = format!("ble://{name}");
 
     let (tx_app, mut rx_out) = mpsc::channel::<Bytes>(CHAN_DEPTH);
-    let (tx_in, rx_in) = mpsc::unbounded_channel::<Bytes>();
+    let (tx_in, rx_in) = mpsc::channel::<Bytes>(CHAN_DEPTH);
 
     tokio::spawn(async move {
         let mut seq: u64 = 0;
@@ -156,10 +156,14 @@ pub async fn connect(
                                 BleFraming::Ndnlpv2 => Some(Bytes::from(n.value)),
                                 BleFraming::Ndnts => reasm.feed(&n.value),
                             };
-                            if let Some(pkt) = deliver
-                                && tx_in.send(pkt).is_err()
-                            {
-                                break;
+                            if let Some(pkt) = deliver {
+                                match tx_in.try_send(pkt) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        warn!(target: "face.ble-central", "inbound queue full; dropping packet");
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                }
                             }
                         }
                         Some(_) => {}

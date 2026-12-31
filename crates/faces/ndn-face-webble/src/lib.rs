@@ -76,8 +76,8 @@ pub const BLE_SC_CHAR_UUID: &str = "972f9527-0d83-4261-b95d-b1b2fc73bde4";
 /// `ndn_face::l2::bluetooth::BLE_FRAMING_CHAR_UUID`.
 pub const BLE_FRAMING_CHAR_UUID: &str = "099577e3-0788-412a-8824-395084d97392";
 
-// Only the wasm central backend builds channels; the native stub never does.
-#[cfg(target_arch = "wasm32")]
+// Only the wasm central backend builds channels; the native and non-unstable stubs never do.
+#[cfg(all(target_arch = "wasm32", web_sys_unstable_apis))]
 const CHAN_DEPTH: usize = 64;
 
 /// Errors surfaced while constructing a [`WebBleFace`].

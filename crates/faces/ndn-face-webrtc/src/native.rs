@@ -27,11 +27,13 @@ use crate::{IceCandidate, IceServers, RtcChannel, SessionDescription, TurnServer
 
 const DATA_CHANNEL_LABEL: &str = "ndn";
 
+const RECV_CHAN_DEPTH: usize = 256;
+
 /// Native RtcChannel: `Arc<RTCDataChannel>` for sends, mpsc receiver for
 /// inbound packets routed from the `on_message` callback.
 pub struct NativeRtcChannel {
     dc: Arc<RTCDataChannel>,
-    rx: Mutex<mpsc::UnboundedReceiver<Bytes>>,
+    rx: Mutex<mpsc::Receiver<Bytes>>,
 }
 
 #[async_trait::async_trait]
@@ -359,7 +361,7 @@ fn from_blob(blob: SessionDescription) -> Result<RTCSessionDescription, WebRtcEr
 }
 
 async fn wire_datachannel(dc: Arc<RTCDataChannel>) -> Arc<NativeRtcChannel> {
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(RECV_CHAN_DEPTH);
 
     let tx_clone = tx.clone();
     dc.on_message(Box::new(move |msg| {
@@ -367,8 +369,14 @@ async fn wire_datachannel(dc: Arc<RTCDataChannel>) -> Arc<NativeRtcChannel> {
         Box::pin(async move {
             // SCTP delivers ordered framed messages — one msg.data == one NDN
             // packet. The receiving Face owns any LP/raw framing policy.
-            if tx.send(msg.data).is_err() {
-                warn!(target: "face.webrtc", "recv channel closed; dropping inbound");
+            match tx.try_send(msg.data) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    warn!(target: "face.webrtc", "recv channel full; dropping inbound");
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    warn!(target: "face.webrtc", "recv channel closed; dropping inbound");
+                }
             }
         })
     }));

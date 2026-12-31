@@ -37,7 +37,7 @@ const BLE_WRITE_MTU: usize = 244;
 pub struct BleCentralFace {
     id: FaceId,
     remote_uri: String,
-    rx: Mutex<mpsc::UnboundedReceiver<Bytes>>,
+    rx: Mutex<mpsc::Receiver<Bytes>>,
     tx: mpsc::Sender<Bytes>,
 }
 

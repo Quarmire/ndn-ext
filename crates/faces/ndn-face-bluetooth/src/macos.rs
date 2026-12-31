@@ -26,7 +26,7 @@ use ndn_packet::fragment::FRAG_OVERHEAD;
 
 use super::{
     BLE_CS_CHAR_UUID, BLE_FRAMING_CHAR_UUID, BLE_SC_CHAR_UUID, BLE_SERVICE_UUID, BleError,
-    BleFraming, NdntsReassembler, PendingCentral, TxItem,
+    BleFraming, CHAN_DEPTH, NdntsReassembler, PendingCentral, TxItem,
 };
 
 type DispatchQueue = *mut c_void;
@@ -54,7 +54,7 @@ struct CentralEntry {
     /// (`onSubscribedCentrals:`) need it. Null until the central subscribes.
     central: *mut AnyObject,
     /// Inbound packets from this central → the per-central face.
-    in_tx: mpsc::UnboundedSender<Bytes>,
+    in_tx: mpsc::Sender<Bytes>,
     /// Latched on the first inbound write; the peripheral mirrors it on TX.
     framing: Option<BleFraming>,
     /// NDNts reassembly state (unused for the NDNLPv2 framing).
@@ -74,9 +74,9 @@ struct MacosShared {
     /// Advertised local name.
     local_name: String,
     /// Announces a newly connected central to the listener's accept loop.
-    new_central_tx: mpsc::UnboundedSender<PendingCentral>,
+    new_central_tx: mpsc::Sender<PendingCentral>,
     /// Outbound endpoint cloned into each `PendingCentral` (face → TX pump).
-    tx_sender: mpsc::UnboundedSender<TxItem>,
+    tx_sender: mpsc::Sender<TxItem>,
 }
 
 // SAFETY: accessed only from the serial `ble_queue` after setup completes.
@@ -228,10 +228,21 @@ unsafe fn central_identifier(central: *mut AnyObject) -> String {
 }
 
 /// Look up the entry for `key`, creating it (and announcing a new
-/// `PendingCentral` to the listener) on first contact. Must run on `ble_queue`.
-unsafe fn entry_for<'a>(shared: &'a mut MacosShared, key: &str) -> &'a mut CentralEntry {
+/// `PendingCentral` to the listener) on first contact. Returns `None` if the
+/// central accept queue is full or closed so no orphaned `CentralEntry` or
+/// retained `CBCentral *` is leaked. Must run on `ble_queue`.
+unsafe fn entry_for<'a>(shared: &'a mut MacosShared, key: &str) -> Option<&'a mut CentralEntry> {
     if !shared.centrals.contains_key(key) {
-        let (in_tx, in_rx) = mpsc::unbounded_channel::<Bytes>();
+        let (in_tx, in_rx) = mpsc::channel::<Bytes>(CHAN_DEPTH);
+        if let Err(e) = shared.new_central_tx.try_send(PendingCentral {
+            key: key.to_owned(),
+            peer_uri: format!("ble://{key}"),
+            in_rx,
+            tx: shared.tx_sender.clone(),
+        }) {
+            warn!(target: "face.system", %key, error = %e, "BLE/macOS: central accept queue full or closed; dropping central");
+            return None;
+        }
         shared.centrals.insert(
             key.to_owned(),
             CentralEntry {
@@ -242,15 +253,9 @@ unsafe fn entry_for<'a>(shared: &'a mut MacosShared, key: &str) -> &'a mut Centr
                 pending_tx: VecDeque::new(),
             },
         );
-        let _ = shared.new_central_tx.send(PendingCentral {
-            key: key.to_owned(),
-            peer_uri: format!("ble://{key}"),
-            in_rx,
-            tx: shared.tx_sender.clone(),
-        });
         debug!(target: "face.system", %key, "BLE/macOS: new central");
     }
-    shared.centrals.get_mut(key).unwrap()
+    shared.centrals.get_mut(key)
 }
 
 unsafe extern "C" fn cb_did_subscribe(
@@ -264,7 +269,9 @@ unsafe extern "C" fn cb_did_subscribe(
     if uuid.eq_ignore_ascii_case(BLE_SC_CHAR_UUID) {
         let key = central_identifier(central);
         let shared = shared_ref();
-        let entry = entry_for(shared, &key);
+        let Some(entry) = entry_for(shared, &key) else {
+            return;
+        };
         if entry.central != central {
             if !entry.central.is_null() {
                 let _: () = msg_send![entry.central, release];
@@ -322,18 +329,26 @@ unsafe extern "C" fn cb_did_receive_writes(
         }
         let raw = std::slice::from_raw_parts(bytes_ptr, len);
         let key = central_identifier(central);
-        let entry = entry_for(shared, &key);
+        let Some(entry) = entry_for(shared, &key) else {
+            continue;
+        };
         // Latch framing from the first inbound write, then mirror it on TX.
         let framing = *entry.framing.get_or_insert_with(|| BleFraming::detect(raw));
         match framing {
             // NDNLPv2: forward raw; the pipeline's ReassemblyBuffer handles it.
             BleFraming::Ndnlpv2 => {
-                let _ = entry.in_tx.send(Bytes::copy_from_slice(raw));
+                if let Err(mpsc::error::TrySendError::Full(_)) =
+                    entry.in_tx.try_send(Bytes::copy_from_slice(raw))
+                {
+                    warn!(target: "face.system", %key, "BLE/macOS: inbound queue full; dropping frame");
+                }
             }
             // NDNts: reassemble 1-byte-header fragments into whole packets.
             BleFraming::Ndnts => {
-                if let Some(pkt) = entry.reasm.feed(raw) {
-                    let _ = entry.in_tx.send(pkt);
+                if let Some(pkt) = entry.reasm.feed(raw)
+                    && let Err(mpsc::error::TrySendError::Full(_)) = entry.in_tx.try_send(pkt)
+                {
+                    warn!(target: "face.system", %key, "BLE/macOS: inbound queue full; dropping packet");
                 }
             }
         }
@@ -581,13 +596,13 @@ unsafe fn make_nsdata(bytes: &[u8]) -> *mut AnyObject {
 pub async fn bind(
     adapter: Option<&str>,
     local_name: Option<&str>,
-) -> Result<(Arc<BleServer>, mpsc::UnboundedReceiver<PendingCentral>), BleError> {
+) -> Result<(Arc<BleServer>, mpsc::Receiver<PendingCentral>), BleError> {
     if let Some(a) = adapter {
         debug!(target: "face.system", adapter = a, "BLE/macOS: adapter selection ignored (CoreBluetooth uses the system adapter)");
     }
     let local_name = local_name.unwrap_or("ndn-rs").to_owned();
-    let (new_central_tx, new_central_rx) = mpsc::unbounded_channel::<PendingCentral>();
-    let (tx_sender, mut tx_receiver) = mpsc::unbounded_channel::<TxItem>();
+    let (new_central_tx, new_central_rx) = mpsc::channel::<PendingCentral>(CHAN_DEPTH);
+    let (tx_sender, mut tx_receiver) = mpsc::channel::<TxItem>(CHAN_DEPTH);
 
     let ble_queue: DispatchQueue =
         unsafe { dispatch_queue_create(c"ndn.ble.peripheral".as_ptr(), std::ptr::null()) };

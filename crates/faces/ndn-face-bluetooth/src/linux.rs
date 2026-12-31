@@ -37,7 +37,7 @@ use tracing::{debug, info, warn};
 
 use super::{
     BLE_CS_CHAR_UUID, BLE_FRAMING_CHAR_UUID, BLE_SC_CHAR_UUID, BLE_SERVICE_UUID, BleError,
-    BleFraming, NdntsReassembler, PendingCentral, TxItem,
+    BleFraming, CHAN_DEPTH, NdntsReassembler, PendingCentral, TxItem,
 };
 
 /// ATT protocol overhead per write/notify (1-byte opcode + 2-byte handle).
@@ -62,7 +62,7 @@ impl BleServer {
 /// Per-connected-central state, keyed by `Address`.
 struct CentralState {
     /// Inbound packets from this central → the per-central face.
-    in_tx: mpsc::UnboundedSender<Bytes>,
+    in_tx: mpsc::Sender<Bytes>,
     /// Notify socket for this central; `None` until it subscribes.
     writer: Option<CharacteristicWriter>,
     /// Latched from the first inbound write; mirrored on TX.
@@ -76,14 +76,14 @@ type Registry = Arc<Mutex<HashMap<Address, CentralState>>>;
 async fn ensure_central(
     reg: &Registry,
     addr: Address,
-    new_central_tx: &mpsc::UnboundedSender<PendingCentral>,
-    tx_sender: &mpsc::UnboundedSender<TxItem>,
+    new_central_tx: &mpsc::Sender<PendingCentral>,
+    tx_sender: &mpsc::Sender<TxItem>,
 ) {
     let mut reg = reg.lock().await;
     if reg.contains_key(&addr) {
         return;
     }
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<Bytes>();
+    let (in_tx, in_rx) = mpsc::channel::<Bytes>(CHAN_DEPTH);
     reg.insert(
         addr,
         CentralState {
@@ -92,19 +92,23 @@ async fn ensure_central(
             framing: None,
         },
     );
-    let _ = new_central_tx.send(PendingCentral {
+    if let Err(e) = new_central_tx.try_send(PendingCentral {
         key: addr.to_string(),
         peer_uri: format!("ble://{addr}"),
         in_rx,
         tx: tx_sender.clone(),
-    });
+    }) {
+        warn!(target: "face.system", %addr, error = %e, "BLE/Linux: central accept queue full or closed; dropping central");
+        reg.remove(&addr);
+        return;
+    }
     debug!(target: "face.system", %addr, "BLE/Linux: new central");
 }
 
 pub async fn bind(
     adapter: Option<&str>,
     local_name: Option<&str>,
-) -> Result<(Arc<BleServer>, mpsc::UnboundedReceiver<PendingCentral>), BleError> {
+) -> Result<(Arc<BleServer>, mpsc::Receiver<PendingCentral>), BleError> {
     let session = Session::new().await?;
     let names = session.adapter_names().await?;
     let adapter_name = match adapter {
@@ -192,8 +196,8 @@ pub async fn bind(
         local_addr: addr.to_string(),
     });
 
-    let (new_central_tx, new_central_rx) = mpsc::unbounded_channel::<PendingCentral>();
-    let (tx_sender, mut tx_receiver) = mpsc::unbounded_channel::<TxItem>();
+    let (new_central_tx, new_central_rx) = mpsc::channel::<PendingCentral>(CHAN_DEPTH);
+    let (tx_sender, mut tx_receiver) = mpsc::channel::<TxItem>(CHAN_DEPTH);
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
 
     // RX: each CS Write event is a per-connection socket; read frames into the
@@ -248,7 +252,7 @@ pub async fn bind(
                                     _ => Some(Bytes::copy_from_slice(raw)),
                                 };
                                 if let Some(pkt) = deliver
-                                    && in_tx.send(pkt).is_err()
+                                    && in_tx.send(pkt).await.is_err()
                                 {
                                     break;
                                 }

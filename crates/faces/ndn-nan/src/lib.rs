@@ -149,12 +149,14 @@ struct Shared {
     matches: Mutex<Vec<NanMatch>>,
 }
 
+const NAN_CHAN_DEPTH: usize = 256;
+
 /// A NAN radio backend over a userspace monitor-mode engine. Construct with
 /// [`spawn`]; it implements [`NanBackend`], so it drops into
 /// `NanCoordFace::new(id, backend)` / `NanDiscovery::new(backend, ..)`.
 pub struct NanDriver {
-    cmd_tx: mpsc::UnboundedSender<Command>,
-    followups: tokio::sync::Mutex<mpsc::UnboundedReceiver<FollowupFrame>>,
+    cmd_tx: mpsc::Sender<Command>,
+    followups: tokio::sync::Mutex<mpsc::Receiver<FollowupFrame>>,
     shared: Arc<Shared>,
 }
 
@@ -185,8 +187,8 @@ pub fn spawn_with(
     channel: Option<Arc<dyn RadioChannel>>,
     ndi: Option<Arc<dyn DataInterface>>,
 ) -> Arc<NanDriver> {
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (fu_tx, fu_rx) = mpsc::unbounded_channel();
+    let (cmd_tx, cmd_rx) = mpsc::channel(NAN_CHAN_DEPTH);
+    let (fu_tx, fu_rx) = mpsc::channel(NAN_CHAN_DEPTH);
     let shared = Arc::new(Shared::default());
     let task = EngineTask {
         nmi: cfg.nmi,
@@ -217,8 +219,14 @@ impl NanDriver {
     /// [`NanBackend::publish`] sends empty info.
     pub fn publish_with_info(&self, service: &str, service_info: Vec<u8>) -> Result<(), FaceError> {
         self.cmd_tx
-            .send(Command::Publish(service.to_string(), service_info))
-            .map_err(|_| FaceError::Closed)
+            .try_send(Command::Publish(service.to_string(), service_info))
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => FaceError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "NAN command queue full",
+                )),
+                mpsc::error::TrySendError::Closed(_) => FaceError::Closed,
+            })
     }
 }
 
@@ -227,6 +235,7 @@ impl NanBackend for NanDriver {
     async fn broadcast(&self, frame: Bytes) -> Result<(), FaceError> {
         self.cmd_tx
             .send(Command::Broadcast(frame))
+            .await
             .map_err(|_| FaceError::Closed)
     }
 
@@ -242,6 +251,7 @@ impl NanBackend for NanDriver {
     async fn publish(&self, service: &NanServiceName) -> Result<(), FaceError> {
         self.cmd_tx
             .send(Command::Publish(service.0.clone(), Vec::new()))
+            .await
             .map_err(|_| FaceError::Closed)
     }
 
@@ -250,6 +260,7 @@ impl NanBackend for NanDriver {
         // (the symmetric coordination model NanCoordFace expects).
         self.cmd_tx
             .send(Command::Subscribe(service.0.clone(), true))
+            .await
             .map_err(|_| FaceError::Closed)
     }
 
@@ -264,6 +275,7 @@ impl NanBackend for NanDriver {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.cmd_tx
             .send(Command::RequestNdp(peer, tx))
+            .await
             .map_err(|_| FaceError::Closed)?;
         // The engine task answers when the handshake settles — or when it gives
         // up, which it always eventually does (the initiator's request has a
@@ -289,8 +301,8 @@ struct EngineTask {
     ndi_seq: u16,
     /// Drops 802.11 retransmissions before they reach the kernel twice.
     ndi_dupes: DuplicateFilter,
-    cmd_rx: mpsc::UnboundedReceiver<Command>,
-    fu_tx: mpsc::UnboundedSender<FollowupFrame>,
+    cmd_rx: mpsc::Receiver<Command>,
+    fu_tx: mpsc::Sender<FollowupFrame>,
     shared: Arc<Shared>,
     /// Callers blocked in `request_ndp`, keyed by the path they asked for.
     ndp_waiters: HashMap<([u8; 6], u8), NdpReply>,
@@ -311,12 +323,12 @@ impl EngineTask {
 
         // Reader task: forward captured frames in (decouples `recv_frame`
         // cancel-safety from the select loop below).
-        let (rx_tx, mut rx_rx) = mpsc::unbounded_channel::<CapturedFrame>();
+        let (rx_tx, mut rx_rx) = mpsc::channel::<CapturedFrame>(NAN_CHAN_DEPTH);
         {
             let fio = Arc::clone(&self.frame_io);
             tokio::spawn(async move {
                 while let Ok(cf) = fio.recv_frame().await {
-                    if rx_tx.send(cf).is_err() {
+                    if rx_tx.send(cf).await.is_err() {
                         break; // engine task gone
                     }
                 }
@@ -327,7 +339,7 @@ impl EngineTask {
         // on its own thread, into the loop below.
         let (mut ndi_rx, _pump) = match &self.ndi {
             Some(ndi) => {
-                let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(NAN_CHAN_DEPTH);
                 let ndi = Arc::clone(ndi);
                 let h = std::thread::spawn(move || {
                     let mut buf = [0u8; MAX_ETHERNET_FRAME];
@@ -335,7 +347,7 @@ impl EngineTask {
                         match ndi.read_frame(&mut buf) {
                             Ok(0) => break,
                             Ok(n) => {
-                                if tx.send(buf[..n].to_vec()).is_err() {
+                                if tx.blocking_send(buf[..n].to_vec()).is_err() {
                                     break; // engine task gone
                                 }
                             }
@@ -627,11 +639,15 @@ impl EngineTask {
                 ssi,
                 rssi_dbm,
             } => {
-                let _ = self.fu_tx.send(FollowupFrame {
-                    frame: Bytes::from(ssi),
-                    peer: Some(peer),
-                    rssi_dbm,
-                });
+                if let Err(mpsc::error::TrySendError::Full(_)) =
+                    self.fu_tx.try_send(FollowupFrame {
+                        frame: Bytes::from(ssi),
+                        peer: Some(peer),
+                        rssi_dbm,
+                    })
+                {
+                    tracing::warn!(target: "face.nan", "NAN followup queue full; dropping frame");
+                }
             }
             // `request_ndp` resolves these into a bound socket (see `ndp_link`);
             // this arm reports paths nobody is waiting on — e.g. one a peer

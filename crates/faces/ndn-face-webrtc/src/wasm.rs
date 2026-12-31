@@ -21,19 +21,20 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     MessageEvent, RtcConfiguration, RtcDataChannel, RtcDataChannelEvent, RtcDataChannelInit,
-    RtcIceCandidate, RtcIceCandidateInit, RtcPeerConnection, RtcPeerConnectionIceEvent, RtcSdpType,
-    RtcSessionDescriptionInit,
+    RtcIceCandidate, RtcIceCandidateInit, RtcPeerConnection, RtcSdpType, RtcSessionDescriptionInit,
 };
 
 use crate::{IceCandidate, IceServers, RtcChannel, SessionDescription, WebRtcError};
 
 const DATA_CHANNEL_LABEL: &str = "ndn";
 
+const RECV_CHAN_DEPTH: usize = 256;
+
 /// Wasm-side `RtcChannel`: [`RtcDataChannel`] for sends + mpsc receiver wired
 /// from the `onmessage` callback.
 pub struct WasmRtcChannel {
     dc: RtcDataChannel,
-    rx: RefCell<mpsc::UnboundedReceiver<Bytes>>,
+    rx: RefCell<mpsc::Receiver<Bytes>>,
     /// Held to keep the JS-side closures alive for the channel's lifetime.
     _closures: ClosureBag,
 }
@@ -342,7 +343,7 @@ fn wire_remote_datachannel(
 }
 
 fn wire_recv(dc: RtcDataChannel) -> Rc<WasmRtcChannel> {
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(RECV_CHAN_DEPTH);
     let mut bag = ClosureBag::default();
 
     // Force binary frames so on_message receives an ArrayBuffer (not a Blob,
@@ -357,8 +358,14 @@ fn wire_recv(dc: RtcDataChannel) -> Rc<WasmRtcChannel> {
             let view = Uint8Array::new(&buf);
             let mut out = vec![0u8; view.length() as usize];
             view.copy_to(&mut out);
-            if tx_msg.send(Bytes::from(out)).is_err() {
-                warn!(target: "face.webrtc.wasm", "recv channel closed; dropping inbound");
+            match tx_msg.try_send(Bytes::from(out)) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    warn!(target: "face.webrtc.wasm", "recv channel full; dropping inbound");
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    warn!(target: "face.webrtc.wasm", "recv channel closed; dropping inbound");
+                }
             }
         }
     });

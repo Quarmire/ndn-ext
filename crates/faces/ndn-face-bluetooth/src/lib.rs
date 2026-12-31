@@ -99,9 +99,9 @@ pub(crate) struct PendingCentral {
     pub key: CentralKey,
     pub peer_uri: String,
     /// Inbound packets from this central (backend → face).
-    pub in_rx: mpsc::UnboundedReceiver<Bytes>,
+    pub in_rx: mpsc::Receiver<Bytes>,
     /// Outbound endpoint into the backend's keyed TX pump (face → backend).
-    pub tx: mpsc::UnboundedSender<TxItem>,
+    pub tx: mpsc::Sender<TxItem>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -135,8 +135,8 @@ pub struct BleFace {
     local_uri: String,
     remote_uri: String,
     key: CentralKey,
-    rx: Mutex<mpsc::UnboundedReceiver<Bytes>>,
-    tx: mpsc::UnboundedSender<TxItem>,
+    rx: Mutex<mpsc::Receiver<Bytes>>,
+    tx: mpsc::Sender<TxItem>,
     /// Keeps the shared GATT server alive while any per-central face lives.
     _server: Arc<BleServer>,
 }
@@ -169,6 +169,7 @@ impl Transport for BleFace {
                 key: self.key.clone(),
                 pkt,
             })
+            .await
             .map_err(|_| FaceError::Closed)
     }
 }
@@ -193,7 +194,7 @@ impl Transport for BleFace {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct BleListener {
     server: Arc<BleServer>,
-    new_central_rx: mpsc::UnboundedReceiver<PendingCentral>,
+    new_central_rx: mpsc::Receiver<PendingCentral>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
