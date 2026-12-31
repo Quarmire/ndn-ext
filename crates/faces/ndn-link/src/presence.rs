@@ -160,7 +160,8 @@ impl Links {
                     .iter()
                     .filter(|o| o.fingerprint != to.fingerprint)
                     .filter(|o| {
-                        policy.allows_direct_path(to.identity.role.as_str(), o.identity.role.as_str())
+                        policy
+                            .allows_direct_path(to.identity.role.as_str(), o.identity.role.as_str())
                     })
                     .take(PRESENCE_MAX)
                     .map(|o| PresentDevice {

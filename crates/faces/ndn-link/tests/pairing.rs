@@ -1591,8 +1591,10 @@ async fn killed_at_every_step(laptop_dies: bool) {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             };
-            let joins = waits_as_hub(&server, waits, &of_server);
-            let lets_in = makes_a_hub(&laptop, &device, at, secret, key);
+            // Box both sides so debug builds do not inline four copies of the join/approve
+            // futures onto the 2 MiB test-thread stack.
+            let joins = Box::pin(waits_as_hub(&server, waits, &of_server));
+            let lets_in = Box::pin(makes_a_hub(&laptop, &device, at, secret, key));
             let run = async {
                 // The one killed goes no further; the other comes to its end.
                 if laptop_dies {
@@ -1629,8 +1631,8 @@ async fn killed_at_every_step(laptop_dies: bool) {
         let at = (key, server.bound.unwrap());
         let both = async {
             tokio::join!(
-                waits_as_hub(&server, waits, &of_server),
-                makes_a_hub(&laptop, &device, at, secret, key)
+                Box::pin(waits_as_hub(&server, waits, &of_server)),
+                Box::pin(makes_a_hub(&laptop, &device, at, secret, key))
             )
         };
         let (joined, let_in) = tokio::time::timeout(WITHIN, both).await.expect("in time");

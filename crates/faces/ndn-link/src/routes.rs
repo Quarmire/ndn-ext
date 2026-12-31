@@ -60,9 +60,9 @@ pub(crate) fn routes_for(
     match &admitted.enrollment {
         Some(
             Enrollment::Relay(..)
-                | Enrollment::OpenRelay(_)
-                | Enrollment::Introduction(_)
-                | Enrollment::Departure(_),
+            | Enrollment::OpenRelay(_)
+            | Enrollment::Introduction(_)
+            | Enrollment::Departure(_),
         ) => {
             return Vec::new();
         }

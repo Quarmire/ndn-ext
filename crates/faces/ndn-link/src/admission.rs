@@ -885,7 +885,11 @@ impl Judge<'_> {
         let ctx = self.keyring().context_for(&leaf.name);
         let identity = key_identity(&leaf.key_name())?;
         if !ctx.namespace().is_empty() {
-            return ctx.ca_endpoints().iter().find(|ca| **ca == identity).cloned();
+            return ctx
+                .ca_endpoints()
+                .iter()
+                .find(|ca| **ca == identity)
+                .cloned();
         }
         (!matches!(self.serve, ServePolicy::Own)
             && identity.len() >= 2
@@ -1630,9 +1634,8 @@ impl Judge<'_> {
         if admitted.enrollment.is_none() && admitted.grant.is_none() {
             let ids = &admitted.identities;
             let matches_id = |c: &CaHolding| {
-                ids.iter().any(|id| {
-                    c.endpoint.has_prefix(&id.namespace) && id.served == c.served_root
-                })
+                ids.iter()
+                    .any(|id| c.endpoint.has_prefix(&id.namespace) && id.served == c.served_root)
             };
             admitted.ca = ca.into_iter().filter(matches_id).collect();
         }
@@ -2681,7 +2684,10 @@ fn decide_known(
                         // joiner naming that namespace, while at least one device of it is linked.
                         if matches!(why, Unidentified::NoCertificate)
                             && config.is_none()
-                            && matches!(judge.serve, ServePolicy::Open { .. } | ServePolicy::Listed { .. })
+                            && matches!(
+                                judge.serve,
+                                ServePolicy::Open { .. } | ServePolicy::Listed { .. }
+                            )
                             && let Some(target) = enrollment_target
                             && let Some(ns) = judge.quotas.serving_namespace_for(target)
                         {
@@ -7826,7 +7832,10 @@ mod tests {
             Some(&n("/alice/admin/laptop")),
         )
         .expect("open relay admits scoped enrollment for live /alice");
-        assert_eq!(admitted.enrollment, Some(Enrollment::OpenRelay(alice.clone())));
+        assert_eq!(
+            admitted.enrollment,
+            Some(Enrollment::OpenRelay(alice.clone()))
+        );
         assert!(
             crate::routes::routes_for(&world.peers, &admitted, false, None).is_empty(),
             "open-relay enrollment installs no routes toward the joiner"

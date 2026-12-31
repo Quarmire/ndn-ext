@@ -1104,7 +1104,9 @@ impl Links {
             } else {
                 raw
             };
-            ndn_face_quic::check_enrollment_target(&ns).ok().map(|()| ns)
+            ndn_face_quic::check_enrollment_target(&ns)
+                .ok()
+                .map(|()| ns)
         };
         let (ours, shown, told) = if enrolling {
             let enrollment_target = if hub_proof.is_none() && asked_for.is_none() {
@@ -1141,11 +1143,12 @@ impl Links {
                 .and_then(|id| self.peers.get(id))
                 .and_then(|p| self.judge().told_follows(&p));
             let certificates = hello_chain(self.trust.as_ref());
-            let enrollment_target = if certificates.is_empty() && hub_proof.is_none() && asked_for.is_none() {
-                target_for(&origin)
-            } else {
-                None
-            };
+            let enrollment_target =
+                if certificates.is_empty() && hub_proof.is_none() && asked_for.is_none() {
+                    target_for(&origin)
+                } else {
+                    None
+                };
             let own = self.judge().own_devices();
             let own = own.first().filter(|_| !certificates.is_empty());
             let own = own.map(|device| self.judge().namespace_of(device));
@@ -1322,9 +1325,9 @@ impl Links {
             Some(Enrollment::Relay(..)) if only_asks_again => Some(&self.again_slots),
             Some(
                 Enrollment::Relay(..)
-                    | Enrollment::OpenRelay(_)
-                    | Enrollment::Introduction(_)
-                    | Enrollment::Departure(_),
+                | Enrollment::OpenRelay(_)
+                | Enrollment::Introduction(_)
+                | Enrollment::Departure(_),
             ) => Some(&self.enrollment_slots),
             // One this device dialled is asked for by nobody else.
             Some(Enrollment::News(..)) => dialed.is_none().then_some(&self.news_slots),
