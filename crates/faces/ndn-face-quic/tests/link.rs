@@ -2151,17 +2151,9 @@ async fn a_peer_without_channel_caps_gets_no_side_frames() {
     assert_eq!(recv(&b.face).await, pkt);
 }
 
-/// A link whose scope narrows in place (a grant's last entry ended: the departure link,
-/// ndn-link §8.8) stops carrying channel frames both ways at the moment the scope narrows,
-/// by the same judgement (`Narrowing::when`), and stays up: this side sends none (`NotCarried`),
-/// drops and counts the datagrams the peer sends, stops reading the peer's stream and delivers
-/// none of it.
-#[tokio::test]
-async fn a_link_whose_scope_narrows_stops_carrying_channel_frames_both_ways() {
-    let dialer = endpoint(ed_key(1), false);
-    let listener = endpoint(ec_key(2), true);
-    let narrowed = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&narrowed);
+/// How a side admits a link that a grant holds up, whose scope is narrow while `narrowed`.
+fn grant_link(narrowed: &Arc<AtomicBool>) -> Admission {
+    let flag = Arc::clone(narrowed);
     let scope = LinkScope {
         receives: Carries::Everything,
         sends: Carries::Everything,
@@ -2185,29 +2177,118 @@ async fn a_link_whose_scope_narrows_stops_carrying_channel_frames_both_ways() {
         }),
         counts: None,
     };
-    let grant_link = Admission {
+    Admission {
         scope: Some(scope),
         channel: ChannelPolicy {
             carry: true,
             quota: None,
         },
         ..Admission::default()
-    };
-    let (a, b) = link_with(
-        &dialer,
-        &listener,
-        (hello(1), carrying()),
-        (hello(2), grant_link),
-    )
-    .await;
+    }
+}
 
-    // While the grant stands, frames flow both ways on both carriers.
-    for (from, to) in [(&a, &b), (&b, &a)] {
+/// A packet crosses from `from` to `to`, as one does when a grant begins (the ask for a channel).
+async fn packet_crosses(from: &Link, to: &Link) {
+    let ask = InterestBuilder::new("/grant".parse::<Name>().unwrap()).build();
+    let pkt = ndn_packet::lp::encode_lp_packet(&ask);
+    from.face.send_bytes(pkt.clone()).await.unwrap();
+    assert_eq!(recv(&to.face).await, pkt);
+}
+
+/// Channel frames flow both ways on both carriers, waited for or not.
+async fn frames_flow(a: &Link, b: &Link) {
+    for (from, to) in [(a, b), (b, a)] {
         for class in [SideClass::Datagram, SideClass::Stream] {
             from.face.send_side(frame(1, 200), class).await.unwrap();
             assert_eq!(recv(&to.face).await, frame(1, 200));
         }
     }
+}
+
+/// A grant may come a moment after the link it holds up: the scope is narrow as the link comes up,
+/// and from the grant on channel frames flow. A frame the peer sends on the stream before waits with
+/// the peer, which is given no stream until then.
+#[tokio::test]
+async fn a_link_whose_grant_comes_later_carries_channel_frames_from_then_on() {
+    let (dialer, listener) = (endpoint(ed_key(1), false), endpoint(ec_key(2), true));
+    let narrowed = Arc::new(AtomicBool::new(true));
+    let sides = ((hello(1), carrying()), (hello(2), grant_link(&narrowed)));
+    let (a, b) = link_with(&dialer, &listener, sides.0, sides.1).await;
+    assert_eq!(
+        b.face.send_side(frame(1, 200), SideClass::Stream).await,
+        Err(SideRefused::NotCarried)
+    );
+    let early = async {
+        let sent = a.face.send_side(frame(9, 200), SideClass::Stream).await;
+        sent.unwrap();
+    };
+    let grant = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            a.handle.side_stats().stream_tx_frames,
+            0,
+            "it has no stream"
+        );
+        narrowed.store(false, Ordering::SeqCst);
+        packet_crosses(&a, &b).await;
+        assert_eq!(recv(&b.face).await, frame(9, 200));
+    };
+    tokio::join!(early, grant);
+    frames_flow(&a, &b).await;
+}
+
+/// A grant that comes after the peer gave up waiting for the stream brings it all the same, and
+/// until then nothing waits for it.
+#[tokio::test]
+async fn a_grant_that_comes_after_the_wait_brings_the_stream_too() {
+    let (dialer, listener) = (endpoint(ed_key(1), false), endpoint(ec_key(2), true));
+    let narrowed = Arc::new(AtomicBool::new(true));
+    let sides = ((hello(1), carrying()), (hello(2), grant_link(&narrowed)));
+    let (a, b) = link_with(&dialer, &listener, sides.0, sides.1).await;
+    let sent = a.face.send_side(frame(2, 200), SideClass::Stream).await;
+    assert!(matches!(sent, Err(SideRefused::Io(_))), "{sent:?}");
+    let again = a.face.send_side(frame(2, 200), SideClass::Stream);
+    let again = tokio::time::timeout(Duration::from_secs(1), again).await;
+    let again = again.expect("it is refused at once");
+    assert!(matches!(again, Err(SideRefused::Io(_))), "{again:?}");
+    narrowed.store(false, Ordering::SeqCst);
+    packet_crosses(&b, &a).await;
+    stream_comes_back(&a, &b).await;
+    frames_flow(&a, &b).await;
+}
+
+/// `a` sends on the stream again within a second, and `b` reads it.
+async fn stream_comes_back(a: &Link, b: &Link) {
+    for _ in 0..50 {
+        if (a.face.send_side(frame(3, 200), SideClass::Stream).await).is_ok() {
+            assert_eq!(recv(&b.face).await, frame(3, 200));
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the stream does not come back");
+}
+
+/// A link whose scope narrows in place (a grant's last entry ended: the departure link,
+/// ndn-link §8.8) stops carrying channel frames both ways at the moment the scope narrows,
+/// by the same judgement (`Narrowing::when`), and stays up: this side sends none (`NotCarried`),
+/// drops and counts the datagrams the peer sends, stops reading the peer's stream and delivers
+/// none of it. When it widens again, both carriers are back.
+#[tokio::test]
+async fn a_link_whose_scope_narrows_stops_carrying_channel_frames_both_ways() {
+    let dialer = endpoint(ed_key(1), false);
+    let listener = endpoint(ec_key(2), true);
+    let narrowed = Arc::new(AtomicBool::new(false));
+    let (a, b) = link_with(
+        &dialer,
+        &listener,
+        (hello(1), carrying()),
+        (hello(2), grant_link(&narrowed)),
+    )
+    .await;
+
+    // While the grant stands, frames flow both ways on both carriers.
+    frames_flow(&a, &b).await;
     let before = b.handle.side_stats();
     assert_eq!((before.datagram_rx_frames, before.stream_rx_frames), (1, 1));
 
@@ -2270,4 +2351,19 @@ async fn a_link_whose_scope_narrows_stops_carrying_channel_frames_both_ways() {
             .is_empty()
     );
     assert!(!a.handle.is_closed() && !b.handle.is_closed());
+
+    // Three times more it comes and goes.
+    for _ in 0..3 {
+        narrowed.store(false, Ordering::SeqCst);
+        packet_crosses(&b, &a).await;
+        stream_comes_back(&a, &b).await;
+        frames_flow(&a, &b).await;
+        narrowed.store(true, Ordering::SeqCst);
+        let mut sends = 0;
+        while (a.face.send_side(frame(4, 200), SideClass::Stream).await).is_ok() {
+            sends += 1;
+            assert!(sends < 500, "its stream goes with the scope");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
 }

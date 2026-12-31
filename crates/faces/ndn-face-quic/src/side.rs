@@ -30,9 +30,9 @@
 //! grant's last entry ended, the departure link) stops carrying at the moment its
 //! scope narrows, by the same judgement, in both directions: it sends none, drops
 //! and counts the datagrams the peer sends, and stops reading the peer's stream
-//! (which is not taken up again; datagrams follow the judgement). The link stays up.
+//! until the scope widens and a fresh stream is granted. The link stays up.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -158,13 +158,8 @@ const HEADROOM_RECHECK: Duration = Duration::from_millis(1);
 /// it waits to send, not a spin without end.
 const HEADROOM_YIELDS: u32 = 256;
 
-/// How long this side waits for the peer to grant its channel stream before it gives up
-/// the stream for good. The peer grants it right after the verdict, when both hellos
-/// carried `ChannelCaps` and its policy carries; a peer whose policy does not carry (the
-/// hello does not say) never does, and an open that waited for ever would hold the stream
-/// lane (and, through `forward_side`'s writer, its queue) for the life of the link. A
-/// resource bound: whether a stream is granted is the peer's frame, not this clock's, and
-/// a late grant is a peer that is not following the protocol.
+/// Only the first send waits for credit. A peer whose policy never carries must not
+/// hold the writer forever. Later sends can use credit as soon as it arrives.
 const STREAM_GRANT_WAIT: Duration = Duration::from_secs(10);
 
 /// The longest a write to the channel stream may make no progress before the link is closed:
@@ -179,6 +174,8 @@ pub const STREAM_STALL: Duration = Duration::from_secs(30);
 
 /// Why this side stopped a channel stream.
 const STREAM_MALFORMED: VarInt = VarInt::from_u32(1);
+/// A scope change stops this stream, not its successor.
+const STREAM_NARROWED: VarInt = VarInt::from_u32(2);
 
 /// The channel policy of an admitted link, decided by the side admitting it
 /// (ndn-link.md §17A): whether the link carries channel frames at all, and
@@ -358,6 +355,8 @@ impl Counters {
 enum StreamTx {
     /// Not opened: the first stream-class send opens it.
     Idle,
+    /// No credit yet. Look again at the next send without holding the writer.
+    Waiting,
     Open(quinn::SendStream),
     /// The peer stopped it, or a write failed: this link has no stream any
     /// more (the datagram carrier and the link are unaffected).
@@ -403,6 +402,10 @@ pub(crate) struct SideCarrier {
     /// queue's lock when `forward_side` queued nothing.
     queued_octets: AtomicUsize,
     wake: tokio::sync::Notify,
+    /// The peer is granted no stream until the scope carries.
+    narrow: AtomicBool,
+    /// The scope was seen to carry while `narrow`.
+    widened: tokio::sync::Notify,
     /// [`STREAM_STALL`] for this link, in milliseconds.
     stall_ms: AtomicU64,
     /// Calls to the face's reader, to let it look at every source now and then.
@@ -448,6 +451,8 @@ impl SideCarrier {
             queue: Mutex::new(Queue::default()),
             queued_octets: AtomicUsize::new(0),
             wake: tokio::sync::Notify::new(),
+            narrow: AtomicBool::new(false),
+            widened: tokio::sync::Notify::new(),
             stall_ms: AtomicU64::new(STREAM_STALL.as_millis() as u64),
             turn: AtomicU32::new(0),
             headroom: AtomicUsize::new(QUEUE_FLOOR),
@@ -477,6 +482,15 @@ impl SideCarrier {
         self.peer_caps && self.our_caps && self.carrying()
     }
 
+    /// A packet or a frame crosses the link: if the peer has no stream for the scope's sake, see
+    /// whether the scope carries now. Nobody tells a link that its scope widened, and a channel
+    /// is asked for, and kept, by what crosses it, so an idle link need not look.
+    pub(crate) fn crossed(&self) {
+        if self.narrow.load(Ordering::Acquire) && self.carrying() {
+            self.widened.notify_one();
+        }
+    }
+
     pub(crate) fn peer_caps(&self) -> bool {
         self.peer_caps
     }
@@ -503,11 +517,11 @@ impl SideCarrier {
         self.stall_ms.store(ms, Ordering::Relaxed);
     }
 
-    /// After the verdict: grant the peer its one stream and start the tasks
-    /// that read it and write what `forward_side` queued. Does nothing for a
-    /// link that does not carry.
+    /// After the verdict: start the tasks that grant the peer its stream while the scope
+    /// carries, read it, and write what `forward_side` queued. Does nothing for a link whose
+    /// policy does not carry.
     pub(crate) fn spawn(self: &Arc<Self>, face: FaceId) {
-        if !self.enabled() {
+        if !self.stream_lane() {
             return;
         }
         let inbox = self
@@ -516,8 +530,6 @@ impl SideCarrier {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         let Some(inbox) = inbox else { return };
-        self.connection
-            .set_max_concurrent_uni_streams(VarInt::from_u32(1));
         tokio::spawn(side_stream(Arc::clone(self), face, inbox));
         tokio::spawn(side_writer(Arc::clone(self)));
         tokio::spawn(side_pool_sweeper(Arc::clone(self)));
@@ -922,16 +934,27 @@ impl SideCarrier {
                     Ok(Ok(opened)) => opened,
                     Ok(Err(_)) => return Err(Self::closed()),
                     Err(_) => {
-                        *stream = StreamTx::Ended;
+                        *stream = StreamTx::Waiting;
                         return Err(SideRefused::Io(format!(
-                            "the peer of this link granted no channel stream in {} s (it does not \
-                         carry channel frames, or is not following the protocol): this link has \
-                         no channel stream; datagrams are unaffected",
+                            "the peer granted no channel stream in {} s; check the link's grants \
+                             and channel policy, then send again",
                             STREAM_GRANT_WAIT.as_secs()
                         )));
                     }
                 };
             *stream = StreamTx::Open(opened);
+        } else if let StreamTx::Waiting = stream {
+            let mut open = std::pin::pin!(self.connection.open_uni());
+            match std::future::poll_fn(|cx| Poll::Ready(open.as_mut().poll(cx))).await {
+                Poll::Ready(Ok(opened)) => *stream = StreamTx::Open(opened),
+                Poll::Ready(Err(_)) => return Err(Self::closed()),
+                Poll::Pending => {
+                    return Err(SideRefused::Io(
+                        "no channel stream granted; check the link's grants and channel policy"
+                            .into(),
+                    ));
+                }
+            }
         }
         // The stream is `Ended` while a write is in flight: a send that is
         // dropped half way leaves half a record, and no record may follow it.
@@ -985,6 +1008,12 @@ impl SideCarrier {
             }
             Err(e) => Err(match e {
                 quinn::WriteError::ConnectionLost(_) => Self::closed(),
+                quinn::WriteError::Stopped(STREAM_NARROWED) => {
+                    *stream = StreamTx::Waiting;
+                    SideRefused::Io(
+                        "the peer narrowed the link; renew the grant and send again".into(),
+                    )
+                }
                 other => SideRefused::Io(other.to_string()),
             }),
         }
@@ -1092,152 +1121,164 @@ async fn side_pool_sweeper(side: Arc<SideCarrier>) {
     }
 }
 
-/// Accept the peer's one stream and read its records into the face's inbound
-/// queue, for the life of the link. A record over the limit closes the link
-/// (the peer sent more than this side granted); a malformed one stops the
-/// stream and leaves the link up.
+/// Grant the peer one stream while the scope carries, none before, so that nothing it sends waits
+/// here, and read its records into the face's inbound queue, for the life of the link. A scope
+/// that narrows stops the stream, and one that widens grants another. A record over the limit
+/// closes the link (the peer sent more than this side granted); a malformed one stops the
+/// stream for good and leaves the link up.
 async fn side_stream(side: Arc<SideCarrier>, face: FaceId, inbox: mpsc::Sender<Inbound>) {
-    let accepted = tokio::select! {
-        accepted = side.connection.accept_uni() => accepted,
-        _ = side.connection.closed() => return,
-    };
-    let Ok(mut recv) = accepted else { return };
-    // The one stream this side grants is taken: grant no other. quinn hands the peer the
-    // credit for another stream when the first finishes or is reset, and nothing here would
-    // ever accept it (the peer could buffer a flow-control window of bytes nobody reads).
-    side.connection
-        .set_max_concurrent_uni_streams(VarInt::from_u32(0));
-    // The record's length prefix, as far as it has been read.
-    let mut head = [0u8; 4];
-    let mut head_len = 0usize;
-    // The record being read: the buffer its octets go into (from the pool, at least its length;
-    // only the octets read are ever exposed, so a recycled buffer's old contents are never seen,
-    // and handed on as the frame: no octet is copied twice), its length and its permit.
-    let mut record: Option<(PoolBuf, usize, OwnedSemaphorePermit)> = None;
-    // What is left of the last chunk the stream gave: a slice of quinn's own buffer, not a copy.
-    let mut chunk = Bytes::new();
-    loop {
-        if !side.carrying() {
-            bump(&side.counters.refused);
-            stop_stream(face, &mut recv, "the link no longer carries channel frames");
-            return;
+    'grant: loop {
+        side.narrow.store(true, Ordering::Release);
+        while !side.carrying() {
+            tokio::select! {
+                () = side.widened.notified() => {}
+                _ = side.connection.closed() => return,
+            }
         }
-        // Every octet of the chunk: the rest of a length prefix, the rest of a record, whole
-        // records.
-        while !chunk.is_empty() {
-            let Some((buf, len, _)) = record.as_mut() else {
-                let take = (4 - head_len).min(chunk.len());
-                head[head_len..head_len + take].copy_from_slice(&chunk[..take]);
-                head_len += take;
-                chunk.advance(take);
-                if head_len < 4 {
-                    break;
-                }
-                head_len = 0;
-                let len = u32::from_be_bytes(head) as usize;
-                if len > STREAM_FRAME_MAX {
-                    bump(&side.counters.dropped_malformed);
-                    side.close_protocol(&format!(
+        side.narrow.store(false, Ordering::Release);
+        side.connection
+            .set_max_concurrent_uni_streams(VarInt::from_u32(1));
+        let accepted = tokio::select! {
+            accepted = side.connection.accept_uni() => accepted,
+            _ = side.connection.closed() => return,
+        };
+        let Ok(mut recv) = accepted else { return };
+        // The one stream this side grants is taken: grant no other. quinn hands the peer the
+        // credit for another stream when the first finishes or is reset, and nothing here would
+        // ever accept it (the peer could buffer a flow-control window of bytes nobody reads).
+        side.connection
+            .set_max_concurrent_uni_streams(VarInt::from_u32(0));
+        // The record's length prefix, as far as it has been read.
+        let mut head = [0u8; 4];
+        let mut head_len = 0usize;
+        // The record being read: the buffer its octets go into (from the pool, at least its length;
+        // only the octets read are ever exposed, so a recycled buffer's old contents are never seen,
+        // and handed on as the frame: no octet is copied twice), its length and its permit.
+        let mut record: Option<(PoolBuf, usize, OwnedSemaphorePermit)> = None;
+        // What is left of the last chunk the stream gave: a slice of quinn's own buffer, not a copy.
+        let mut chunk = Bytes::new();
+        loop {
+            if !side.carrying() {
+                bump(&side.counters.refused);
+                let _ = recv.stop(STREAM_NARROWED);
+                continue 'grant;
+            }
+            // Every octet of the chunk: the rest of a length prefix, the rest of a record, whole
+            // records.
+            while !chunk.is_empty() {
+                let Some((buf, len, _)) = record.as_mut() else {
+                    let take = (4 - head_len).min(chunk.len());
+                    head[head_len..head_len + take].copy_from_slice(&chunk[..take]);
+                    head_len += take;
+                    chunk.advance(take);
+                    if head_len < 4 {
+                        break;
+                    }
+                    head_len = 0;
+                    let len = u32::from_be_bytes(head) as usize;
+                    if len > STREAM_FRAME_MAX {
+                        bump(&side.counters.dropped_malformed);
+                        side.close_protocol(&format!(
                         "your device sent a channel frame of {len} bytes on the channel stream, over the \
                          {STREAM_FRAME_MAX} bytes this device grants"
                     ));
-                    return;
-                }
-                if len == 0 {
-                    bump(&side.counters.dropped_malformed);
-                    stop_stream(face, &mut recv, "a channel record of no octets");
-                    return;
-                }
-                let permit = tokio::select! {
-                    permit = Arc::clone(&side.inbox_budget).acquire_many_owned(len as u32) => match permit {
-                        Ok(permit) => permit,
-                        Err(_) => return,
-                    },
-                    _ = side.connection.closed() => return,
-                };
-                record = Some((side.record_pool.take(len), len, permit));
-                continue;
-            };
-            let take = (*len - buf.len()).min(chunk.len());
-            buf.extend_from_slice(&chunk[..take]);
-            chunk.advance(take);
-            if buf.len() < *len {
-                break;
-            }
-            let Some((buf, len, permit)) = record.take() else {
-                return;
-            };
-            let frame = buf.freeze();
-            if frame[0] != SIDE_MARKER {
-                bump(&side.counters.dropped_malformed);
-                stop_stream(
-                    face,
-                    &mut recv,
-                    "a channel record that does not start with the marker",
-                );
-                return;
-            }
-            // A stream cannot drop a frame without breaking the channel's order:
-            // over the quota the reader waits, and flow control slows the peer.
-            if let Some(quota) = &side.quota {
-                while let Err(wait) = quota.admit(Flow::Rx, len) {
-                    tokio::select! {
-                        () = tokio::time::sleep(wait.max(HEADROOM_RECHECK)) => {}
-                        _ = side.connection.closed() => return,
+                        return;
                     }
+                    if len == 0 {
+                        bump(&side.counters.dropped_malformed);
+                        stop_stream(face, &mut recv, "a channel record of no octets");
+                        return;
+                    }
+                    let permit = tokio::select! {
+                        permit = Arc::clone(&side.inbox_budget).acquire_many_owned(len as u32) => match permit {
+                            Ok(permit) => permit,
+                            Err(_) => return,
+                        },
+                        _ = side.connection.closed() => return,
+                    };
+                    record = Some((side.record_pool.take(len), len, permit));
+                    continue;
+                };
+                let take = (*len - buf.len()).min(chunk.len());
+                buf.extend_from_slice(&chunk[..take]);
+                chunk.advance(take);
+                if buf.len() < *len {
+                    break;
                 }
-            }
-            // The wait may have been long: judge again before the frame is delivered.
-            if !side.carrying() {
-                bump(&side.counters.refused);
-                stop_stream(face, &mut recv, "the link no longer carries channel frames");
-                return;
-            }
-            bump(&side.counters.stream_rx_frames);
-            add(&side.counters.stream_rx_bytes, len);
-            if inbox.send((frame, permit)).await.is_err() {
-                return;
-            }
-        }
-        // More octets: one read takes what the stream has (a chunk, which may hold many records).
-        // A record begun (the prefix, or the prefix and some octets) is held in this task along
-        // with the permit for the length it named and the buffer asked for: the peer finishes it
-        // within the link's stall bound or its stream ends. Only this wait counts: the time
-        // spent handing a frame on (the inbox, the quota) is the face's, not the peer's.
-        let read = recv.read_chunk(READ_CHUNK, true);
-        let read = if head_len != 0 || record.is_some() {
-            match tokio::time::timeout(side.stream_stall(), read).await {
-                Ok(read) => read,
-                Err(_) => {
+                let Some((buf, len, permit)) = record.take() else {
+                    return;
+                };
+                let frame = buf.freeze();
+                if frame[0] != SIDE_MARKER {
                     bump(&side.counters.dropped_malformed);
                     stop_stream(
                         face,
                         &mut recv,
-                        "a channel record the peer left half written",
+                        "a channel record that does not start with the marker",
                     );
                     return;
                 }
-            }
-        } else {
-            read.await
-        };
-        match read {
-            Ok(Some(next)) => chunk = next.bytes,
-            // The peer finished its stream: between two records, or inside one.
-            Ok(None) => {
-                if head_len != 0 || record.is_some() {
-                    bump(&side.counters.dropped_malformed);
+                // A stream cannot drop a frame without breaking the channel's order:
+                // over the quota the reader waits, and flow control slows the peer.
+                if let Some(quota) = &side.quota {
+                    while let Err(wait) = quota.admit(Flow::Rx, len) {
+                        tokio::select! {
+                            () = tokio::time::sleep(wait.max(HEADROOM_RECHECK)) => {}
+                            _ = side.connection.closed() => return,
+                        }
+                    }
                 }
-                return;
+                // The wait may have been long: judge again before the frame is delivered.
+                if !side.carrying() {
+                    bump(&side.counters.refused);
+                    let _ = recv.stop(STREAM_NARROWED);
+                    continue 'grant;
+                }
+                bump(&side.counters.stream_rx_frames);
+                add(&side.counters.stream_rx_bytes, len);
+                if inbox.send((frame, permit)).await.is_err() {
+                    return;
+                }
             }
-            // Reset, stopped, or the connection is gone.
-            Err(_) => return,
+            // More octets: one read takes what the stream has (a chunk, which may hold many records).
+            // A record begun (the prefix, or the prefix and some octets) is held in this task along
+            // with the permit for the length it named and the buffer asked for: the peer finishes it
+            // within the link's stall bound or its stream ends. Only this wait counts: the time
+            // spent handing a frame on (the inbox, the quota) is the face's, not the peer's.
+            let read = recv.read_chunk(READ_CHUNK, true);
+            let read = if head_len != 0 || record.is_some() {
+                match tokio::time::timeout(side.stream_stall(), read).await {
+                    Ok(read) => read,
+                    Err(_) => {
+                        bump(&side.counters.dropped_malformed);
+                        stop_stream(
+                            face,
+                            &mut recv,
+                            "a channel record the peer left half written",
+                        );
+                        return;
+                    }
+                }
+            } else {
+                read.await
+            };
+            match read {
+                Ok(Some(next)) => chunk = next.bytes,
+                // The peer finished its stream: between two records, or inside one.
+                Ok(None) => {
+                    if head_len != 0 || record.is_some() {
+                        bump(&side.counters.dropped_malformed);
+                    }
+                    return;
+                }
+                // Reset, stopped, or the connection is gone.
+                Err(_) => return,
+            }
         }
     }
 }
 
-/// Stop the peer's channel stream (a malformed record, or a link that no longer carries): the
-/// link stays up. No other stream is granted: the credit went with the stream's acceptance.
+/// A malformed record ends the stream for good but leaves the link up.
 fn stop_stream(face: FaceId, recv: &mut quinn::RecvStream, why: &str) {
     debug!(target: "face.quic", face = %face, "stopping the channel stream: {why}");
     let _ = recv.stop(STREAM_MALFORMED);

@@ -1062,6 +1062,7 @@ impl LinkFace {
     /// other frame is judged by the link's scope, if it has one. `None`: the
     /// frame was dropped.
     fn judge_datagram(&self, wire: Bytes) -> Option<Bytes> {
+        self.side.crossed();
         if wire.first() == Some(&SIDE_MARKER) {
             return self.side.received_datagram(&wire).then_some(wire);
         }
@@ -1159,6 +1160,7 @@ impl Transport for LinkFace {
     }
 
     async fn send_bytes(&self, wire: Bytes) -> Result<(), FaceError> {
+        self.side.crossed();
         if let Some(scope) = &self.scope {
             match scope.sending(&wire) {
                 Judged::Pass => {}
@@ -1195,10 +1197,12 @@ impl Transport for LinkFace {
     }
 
     async fn send_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
+        self.side.crossed();
         self.side.send(frame, class).await
     }
 
     fn forward_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
+        self.side.crossed();
         self.side.forward(frame, class)
     }
 
@@ -1439,6 +1443,81 @@ mod tests {
         );
         assert_eq!(b.handle.side_stats().refused, 1);
         drop(a);
+    }
+
+    /// A peer has a stream exactly while the scope carries, however it changes: none before, so
+    /// that nothing it sends waits here, one then, and never two.
+    #[tokio::test]
+    async fn the_peer_has_its_stream_while_the_scope_carries() {
+        use crate::scope::{Carries, LinkScope, Narrowing, RateLimit};
+        let (dialer, listener) = (endpoint(1, false), endpoint(2, true));
+        let narrowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = Arc::clone(&narrowed);
+        let scope = LinkScope {
+            receives: Carries::Everything,
+            sends: Carries::Everything,
+            names: Box::new(|_: &ndn_packet::Name| true),
+            rate: RateLimit {
+                burst: 1000,
+                per_sec: 1000,
+            },
+            bandwidth: None,
+            rated: Vec::new(),
+            interests: None,
+            answered: None,
+            shared: None,
+            explain: "a grant".into(),
+            answers_in: None,
+            interests_in: None,
+            narrowing: Some(Narrowing {
+                when: Box::new(move || flag.load(std::sync::atomic::Ordering::SeqCst)),
+                receives: Carries::Everything,
+                sends: Carries::Everything,
+            }),
+            counts: None,
+        };
+        let grant = Admission {
+            scope: Some(scope),
+            ..carrying()
+        };
+        let (mut d, mut l) = handshaken(&dialer, &listener).await;
+        let raw = d.connection.clone();
+        hellos(&mut d, &mut l, (hello(1), hello(1))).await;
+        let (a, b) = admitted(d, l, (carrying(), grant)).await;
+        let ask =
+            ndn_packet::encode::InterestBuilder::new("/grant".parse::<ndn_packet::Name>().unwrap())
+                .build();
+        let pkt = ndn_packet::lp::encode_lp_packet(&ask);
+        for _ in 0..3 {
+            assert!(
+                !stream_opens(&raw, NEVER).await,
+                "it has one while narrowed"
+            );
+            narrowed.store(false, std::sync::atomic::Ordering::SeqCst);
+            a.face.send_bytes(pkt.clone()).await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(T, b.face.recv_bytes())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                pkt
+            );
+            let mut one = tokio::time::timeout(T, raw.open_uni())
+                .await
+                .expect("the scope carries")
+                .unwrap();
+            assert!(!stream_opens(&raw, NEVER).await, "it has a second one");
+            narrowed.store(true, std::sync::atomic::Ordering::SeqCst);
+            // What it writes now is not kept: its stream ends.
+            one.write_all(&[0, 0, 0, 3, 0, 1, 2]).await.unwrap();
+            assert!(
+                tokio::time::timeout(T, one.stopped())
+                    .await
+                    .expect("it is stopped")
+                    .unwrap()
+                    .is_some()
+            );
+        }
     }
 
     /// What a peer sends on the channel stream that is not a channel frame is dropped and
