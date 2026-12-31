@@ -1649,6 +1649,7 @@ mod tests {
             endpoint: n("/a/CA"),
             certificates: vec![n("/a/CA/KEY/ca/NA/v=1")],
             lapses: None,
+            served_root: None,
         }];
         let face = a.path.face;
         let _direct = put(&table, a);
@@ -1675,6 +1676,7 @@ mod tests {
             endpoint: n("/a/CA"),
             certificates: vec![n("/a/CA/KEY/ca/NA/v=1")],
             lapses: None,
+            served_root: None,
         }];
         let up = put(&table, path);
         let dropped = revoke(&table, "/a");

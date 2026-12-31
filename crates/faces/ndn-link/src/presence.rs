@@ -17,9 +17,12 @@
 //! signature or polling. A presence entry is a device name and its key
 //! fingerprint, never an address: addresses travel only in the signed punch
 //! messages, to a device whose punch the other admitted under the same
-//! role matrix. A relay that does not hold the namespace's trust context
-//! (it serves the namespace by its root fingerprint, or is open) sends no
-//! presence for it: it could not apply the namespace's policy.
+//! role matrix. A relay that serves a namespace without holding its trust
+//! context (`ServePolicy::Open` or `ServePolicy::Listed`) announces
+//! presence only among devices that proved the exact same verified root
+//! (`served_root`); presence carries zero addresses, and both endpoints
+//! enforce their own `SignedTrustContext::link_policy()` (`pair_off`)
+//! before exchanging signed punch candidates.
 //!
 //! A device takes presence from the relays it uses. For each namespace
 //! listed that it is a member of, and each device listed whose key
@@ -138,28 +141,54 @@ impl Links {
     /// Tell each device of `namespace` linked here which others are (as
     /// its role pairs it).
     pub(crate) fn announce_presence(&self, namespace: &Name) {
-        let Some(ctx) = self
+        if let Some(ctx) = self
             .trust
             .keyring()
             .contexts()
             .into_iter()
             .find(|c| c.namespace() == namespace)
-        else {
+        {
+            let policy = ctx.link_policy();
+            let members: Vec<_> = self
+                .table
+                .members(namespace)
+                .into_iter()
+                .filter(|m| m.identity.served.is_none())
+                .collect();
+            for to in &members {
+                let devices: Vec<PresentDevice> = members
+                    .iter()
+                    .filter(|o| o.fingerprint != to.fingerprint)
+                    .filter(|o| {
+                        policy.allows_direct_path(to.identity.role.as_str(), o.identity.role.as_str())
+                    })
+                    .take(PRESENCE_MAX)
+                    .map(|o| PresentDevice {
+                        device: o.identity.device.clone(),
+                        key: o.fingerprint,
+                    })
+                    .collect();
+                to.handle.send_presence(&Presence {
+                    namespace: namespace.clone(),
+                    devices,
+                });
+            }
             return;
-        };
-        let policy = ctx.link_policy();
-        let members: Vec<_> = self
+        }
+        if matches!(self.service.serve, crate::ServePolicy::Own) {
+            return;
+        }
+        let served: Vec<_> = self
             .table
             .members(namespace)
             .into_iter()
-            .filter(|m| m.identity.served.is_none())
+            .filter(|m| m.identity.served.is_some())
             .collect();
-        for to in &members {
-            let devices: Vec<PresentDevice> = members
+        for to in &served {
+            let devices: Vec<PresentDevice> = served
                 .iter()
-                .filter(|o| o.fingerprint != to.fingerprint)
                 .filter(|o| {
-                    policy.allows_direct_path(to.identity.role.as_str(), o.identity.role.as_str())
+                    o.fingerprint != to.fingerprint && o.identity.served == to.identity.served
                 })
                 .take(PRESENCE_MAX)
                 .map(|o| PresentDevice {

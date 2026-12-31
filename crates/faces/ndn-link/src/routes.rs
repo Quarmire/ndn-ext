@@ -58,7 +58,12 @@ pub(crate) fn routes_for(
     relay: Option<RelayRoutes>,
 ) -> Vec<Route> {
     match &admitted.enrollment {
-        Some(Enrollment::Relay(..) | Enrollment::Introduction(_) | Enrollment::Departure(_)) => {
+        Some(
+            Enrollment::Relay(..)
+                | Enrollment::OpenRelay(_)
+                | Enrollment::Introduction(_)
+                | Enrollment::Departure(_),
+        ) => {
             return Vec::new();
         }
         Some(Enrollment::Device(ns)) => {
@@ -503,6 +508,7 @@ mod tests {
             endpoint: n("/home/CA"),
             certificates: vec![n("/home/CA/KEY/ca/NA/v=1")],
             lapses: None,
+            served_root: None,
         };
         let mut laptop = admitted(None, Some(id("/home/admin/laptop", Role::Admin)), None);
         assert_eq!(

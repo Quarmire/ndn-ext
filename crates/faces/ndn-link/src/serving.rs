@@ -304,6 +304,19 @@ impl QuotaState {
         };
         Some(live.take(&self.live, namespace, (root, held), quotas, serving))
     }
+
+    /// The live served namespace matching `target` (either `target` itself, or a namespace that is
+    /// a prefix of `target`), if at least one device of that namespace is currently linked here.
+    pub(crate) fn serving_namespace_for(&self, target: &Name) -> Option<Name> {
+        let live = self.live.lock();
+        if !target.is_empty() && live.names.contains_key(target) {
+            return Some(target.clone());
+        }
+        live.names
+            .keys()
+            .find(|ns| !ns.is_empty() && target.has_prefix(ns))
+            .cloned()
+    }
 }
 
 impl Live {

@@ -419,3 +419,81 @@ async fn a_members_1_mib_note_crosses_a_grant_link_with_nothing_dropped() {
         "a 1 MiB note met a rate at one end of a grant link"
     );
 }
+
+/// T1 Part A: an open community relay holding NO certificate or trust context
+/// in `/alice` admits an unauthenticated joiner's `dial_first` (`EnrollmentTarget`
+/// TLV `0x0460`) while a device of `/alice` is linked to the relay, forwarding
+/// strictly scoped pairing-hint / enrollment Interests to `/alice` and Nacking
+/// data-plane Interests (`32=obj`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_community_relay_carries_scoped_enrollment_for_a_live_namespace() {
+    let (alice, relay_ns, stranger_ns) = (
+        Person::with_ca("/alice").await,
+        Person::new("/relay").await,
+        Person::new("/stranger").await,
+    );
+    let relay = embedded(&relay_ns, "/relay/node/public", Setup::open()).await;
+    let relay_addr = relay.addr.expect("open relay listens");
+
+    let ann = embedded(&alice, ANN, Setup::dialer()).await;
+    let hint_name = n("/alice/member/laptop/32=hint/tok");
+    let obj_name = n("/alice/32=obj/secret");
+
+    let hint_prod = ann
+        .engine
+        .register_producer(hint_name.clone(), ann.cancel.child_token());
+    tokio::spawn(async move {
+        let _ = hint_prod
+            .serve(|interest, responder| async move {
+                let _ = responder
+                    .respond((*interest.name).clone(), Bytes::from_static(b"hint-ok"))
+                    .await;
+            })
+            .await;
+    });
+    let obj_prod = ann
+        .engine
+        .register_producer(obj_name.clone(), ann.cancel.child_token());
+    tokio::spawn(async move {
+        let _ = obj_prod
+            .serve(|interest, responder| async move {
+                let _ = responder
+                    .respond((*interest.name).clone(), Bytes::from_static(b"secret"))
+                    .await;
+            })
+            .await;
+    });
+
+    // Ann links to the open community relay; relay serves /alice without holding its context.
+    dials(&ann, &relay).await.expect("ann links to open relay");
+    until("relay serves ann", LONG, async || linked(&relay, ann.key)).await;
+
+    // Unauthenticated joiner dials the community relay via dial_first targeting Ann's device.
+    let joiner = embedded(&stranger_ns, "/stranger/member/new", Setup::dialer()).await;
+    let contact = joiner
+        .links
+        .dial_first(
+            n(ANN),
+            relay_addr,
+            Duration::from_secs(10),
+            vec![n("/alice")],
+        )
+        .await
+        .expect("open relay admits scoped enrollment for live /alice");
+    assert_eq!(contact.key, relay.key);
+
+    // 1. Pairing hint under /alice/<role>/<dev>/32=hint/… succeeds end-to-end through relay.
+    let mut consumer = joiner.engine.app_consumer(joiner.cancel.child_token());
+    let data = consumer
+        .fetch(hint_name)
+        .await
+        .expect("pairing hint crosses community relay to Ann");
+    assert_eq!(data.content().map(|b| b.as_ref()), Some(&b"hint-ok"[..]));
+
+    // 2. Data-plane Interest (/alice/32=obj/secret) is refused by the relay's enrollment scope.
+    let refused = consumer.fetch(obj_name).await;
+    assert!(
+        refused.is_err(),
+        "data-plane Interest must not cross a community-relay enrollment link"
+    );
+}

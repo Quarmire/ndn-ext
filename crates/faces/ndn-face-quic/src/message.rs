@@ -77,6 +77,10 @@ pub(crate) const PRESENCE: u64 = 0x0446;
 const PRESENT_DEVICE: u64 = 0x0448;
 const KEY_DIGEST: u64 = 0x044A;
 pub(crate) const DEPARTURE: u64 = 0x044C;
+/// Optional namespace (or device under it) an unauthenticated joiner asks an open relay to enroll in (even = skippable).
+const ENROLLMENT_TARGET: u64 = 0x0460;
+/// Most components of an enrollment target name in a hello.
+pub const ENROLLMENT_TARGET_DEPTH_MAX: usize = 8;
 /// What proves that the sender has the code of a server that waits to become a Hub.
 const HUB_PROOF: u64 = 0x046E;
 /// What shows that the sender knows a person's trust context: ndn-link's second block.
@@ -164,6 +168,9 @@ pub struct LinkHello {
     /// that to whoever holds one of them too, for this connection alone; nobody else can tell
     /// whom the sender looks for. At most [`LINE_PROOFS_MAX`].
     pub line_proofs: Vec<[u8; 32]>,
+    /// Optional target namespace an unauthenticated joiner wants to reach through an open relay
+    /// for enrollment, recovery, or first contact (even TLV `0x0460`, skippable by older peers).
+    pub enrollment_target: Option<Name>,
 }
 
 impl Default for LinkHello {
@@ -176,8 +183,40 @@ impl Default for LinkHello {
             channel_caps: CHANNEL_CAPS_V1 | ROUTES_MANY_GROUPS,
             hub_proof: None,
             line_proofs: Vec::new(),
+            enrollment_target: None,
         }
     }
+}
+
+/// Whether `name` is a valid enrollment target in a [`LinkHello`]: non-empty, not host-scoped
+/// (`/localhost` or `/localhop`), at most [`ENROLLMENT_TARGET_DEPTH_MAX`] components, and no
+/// keyword or digest components.
+pub fn check_enrollment_target(name: &Name) -> Result<(), String> {
+    use ndn_packet::tlv_type::{IMPLICIT_SHA256, KEYWORD, PARAMETERS_SHA256};
+    let comps = name.components();
+    if comps.is_empty() {
+        return Err("enrollment target is empty".into());
+    }
+    if name.is_host_scoped() {
+        return Err(format!(
+            "{name} is under /localhost or /localhop: never an enrollment target"
+        ));
+    }
+    if comps.len() > ENROLLMENT_TARGET_DEPTH_MAX {
+        return Err(format!(
+            "{name} has {} components (enrollment target max is {ENROLLMENT_TARGET_DEPTH_MAX})",
+            comps.len()
+        ));
+    }
+    if comps
+        .iter()
+        .any(|c| matches!(c.typ, KEYWORD | IMPLICIT_SHA256 | PARAMETERS_SHA256))
+    {
+        return Err(format!(
+            "{name} has a keyword or digest component (invalid enrollment target)"
+        ));
+    }
+    Ok(())
 }
 
 /// Whether `name` is a space group a device can follow, as the data layer
@@ -286,6 +325,12 @@ impl LinkHello {
                 let shown = self.line_proofs.len().min(LINE_PROOFS_MAX);
                 w.write_tlv(LINE_PROOFS, self.line_proofs[..shown].as_flattened());
             }
+            if let Some(target) = &self.enrollment_target
+                && check_enrollment_target(target).is_ok()
+            {
+                let wire = target.encode_to_tlv();
+                w.write_nested(ENROLLMENT_TARGET, |w| w.write_raw(&wire));
+            }
         });
         w.finish()
     }
@@ -299,6 +344,7 @@ impl LinkHello {
         let mut channel_caps = 0;
         let mut hub_proof = None;
         let mut line_proofs = Vec::new();
+        let mut enrollment_target = None;
         let mut version = None;
         let mut cur = value;
         while !cur.is_empty() {
@@ -363,6 +409,19 @@ impl LinkHello {
                     let (proofs, _) = cur[start..end].as_chunks::<32>();
                     line_proofs = proofs.iter().take(LINE_PROOFS_MAX).copied().collect();
                 }
+                ENROLLMENT_TARGET => {
+                    let inner = &cur[start..end];
+                    let (nt, nstart, nend) = split_tlv(inner)
+                        .map_err(|e| format!("enrollment target in the link hello: {e}"))?;
+                    if nt != NAME || nend != inner.len() {
+                        return Err("malformed enrollment target in the link hello".into());
+                    }
+                    let target = Name::decode(Bytes::copy_from_slice(&inner[nstart..nend]))
+                        .map_err(|e| format!("enrollment target in the link hello: {e}"))?;
+                    check_enrollment_target(&target)
+                        .map_err(|e| format!("enrollment target in the link hello: {e}"))?;
+                    enrollment_target = Some(target);
+                }
                 t if skippable(t) => {}
                 t => return Err(format!("unknown critical field {t:#x} in the link hello")),
             }
@@ -377,6 +436,7 @@ impl LinkHello {
                 channel_caps,
                 hub_proof,
                 line_proofs,
+                enrollment_target,
             }),
             Some(v) => Err(format!(
                 "the peer speaks link protocol version {v}; this device speaks version \
@@ -932,6 +992,7 @@ mod tests {
                 channel_caps: 0,
                 hub_proof: Some(Bytes::from_static(&[9; 32])),
                 line_proofs: vec![[3; 32], [4; 32]],
+                enrollment_target: Some("/user/alice".parse().unwrap()),
             },
             LinkHello {
                 follows: vec!["/a/32=sync/x".parse().unwrap()],
@@ -1394,5 +1455,40 @@ mod tests {
         assert!(Departure::decode(&critical).is_err());
         // A name that is not a Name.
         assert!(Departure::decode(&[0x07, 0x01, 0xFF, 0x07, 0x00]).is_err());
+    }
+
+    #[test]
+    fn enrollment_target_round_trips_and_validates_bounds() {
+        let target: Name = "/user/alice".parse().unwrap();
+        let hello = LinkHello {
+            enrollment_target: Some(target.clone()),
+            ..LinkHello::default()
+        };
+        let wire = hello.encode();
+        let (_, start, end) = split_tlv(&wire).unwrap();
+        let decoded = LinkHello::decode(&wire[start..end]).unwrap();
+        assert_eq!(decoded.enrollment_target, Some(target));
+
+        // Reject host-scoped, empty, keyword, and overly deep targets.
+        assert!(check_enrollment_target(&"/".parse().unwrap()).is_err());
+        assert!(check_enrollment_target(&"/localhost/foo".parse().unwrap()).is_err());
+        assert!(check_enrollment_target(&"/localhop/foo".parse().unwrap()).is_err());
+        assert!(check_enrollment_target(&"/user/32=sync/a".parse().unwrap()).is_err());
+        assert!(check_enrollment_target(&"/a/b/c/d/e/f/g/h/i".parse().unwrap()).is_err());
+        assert!(check_enrollment_target(&"/a/b/c/d/e/f/g/h".parse().unwrap()).is_ok());
+
+        // Malformed wire value for ENROLLMENT_TARGET is refused.
+        let bad = LinkHello::default().encode().to_vec();
+        let inner_len = bad[3] as usize;
+        // Build a valid hello body plus an invalid ENROLLMENT_TARGET naming /localhost.
+        let bad_name = "/localhost/x".parse::<Name>().unwrap().encode_to_tlv();
+        let mut w = TlvWriter::new();
+        w.write_nested(LINK_HELLO, |w| {
+            w.write_raw(&bad[4..4 + inner_len]);
+            w.write_nested(ENROLLMENT_TARGET, |w| w.write_raw(&bad_name));
+        });
+        let bad_wire = w.finish();
+        let (_, bs, be) = split_tlv(&bad_wire).unwrap();
+        assert!(LinkHello::decode(&bad_wire[bs..be]).is_err());
     }
 }

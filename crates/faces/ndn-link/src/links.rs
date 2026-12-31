@@ -1079,12 +1079,45 @@ impl Links {
             let trust = self.trust.as_ref();
             self.lines.proofs(trust, person, side, &channel)
         };
+        // When dialling an unauthenticated first contact / enrollment link (not a Hub code or
+        // recovery news ask), name the target namespace in the hello so an open community relay
+        // serving that namespace can route strictly scoped enrollment traffic toward it.
+        let target_for = |origin: &Origin| -> Option<Name> {
+            let Origin::Dialed(id) = origin else {
+                return None;
+            };
+            let p = self.peers.get(*id)?;
+            let raw = p.device.clone().or_else(|| {
+                p.unidentified_routes
+                    .as_ref()
+                    .and_then(|r| r.first().cloned())
+            })?;
+            let c = raw.components();
+            let ns = if c.len() >= 3
+                && matches!(
+                    c[c.len() - 2].value.as_ref(),
+                    b"admin" | b"member" | b"guest" | b"node"
+                ) {
+                Name::from_components(c[..c.len() - 2].iter().cloned())
+            } else if c.len() >= 2 && c[c.len() - 1].value.as_ref() == b"CA" {
+                Name::from_components(c[..c.len() - 1].iter().cloned())
+            } else {
+                raw
+            };
+            ndn_face_quic::check_enrollment_target(&ns).ok().map(|()| ns)
+        };
         let (ours, shown, told) = if enrolling {
+            let enrollment_target = if hub_proof.is_none() && asked_for.is_none() {
+                target_for(&origin)
+            } else {
+                None
+            };
             (
                 LinkHello {
                     direct_path: session,
                     line_proofs: asked_for.as_ref().map(proofs_of).unwrap_or_default(),
                     hub_proof,
+                    enrollment_target,
                     ..LinkHello::default()
                 },
                 Vec::new(),
@@ -1108,6 +1141,11 @@ impl Links {
                 .and_then(|id| self.peers.get(id))
                 .and_then(|p| self.judge().told_follows(&p));
             let certificates = hello_chain(self.trust.as_ref());
+            let enrollment_target = if certificates.is_empty() && hub_proof.is_none() && asked_for.is_none() {
+                target_for(&origin)
+            } else {
+                None
+            };
             let own = self.judge().own_devices();
             let own = own.first().filter(|_| !certificates.is_empty());
             let own = own.map(|device| self.judge().namespace_of(device));
@@ -1118,6 +1156,7 @@ impl Links {
                     memberships,
                     follows: told.clone().unwrap_or_default(),
                     direct_path: session,
+                    enrollment_target,
                     ..LinkHello::default()
                 },
                 self.shown_namespaces(),
@@ -1282,7 +1321,10 @@ impl Links {
         let slots = match &admitted.enrollment {
             Some(Enrollment::Relay(..)) if only_asks_again => Some(&self.again_slots),
             Some(
-                Enrollment::Relay(..) | Enrollment::Introduction(_) | Enrollment::Departure(_),
+                Enrollment::Relay(..)
+                    | Enrollment::OpenRelay(_)
+                    | Enrollment::Introduction(_)
+                    | Enrollment::Departure(_),
             ) => Some(&self.enrollment_slots),
             // One this device dialled is asked for by nobody else.
             Some(Enrollment::News(..)) => dialed.is_none().then_some(&self.news_slots),
@@ -1904,6 +1946,13 @@ impl Links {
                 } else {
                     ""
                 }
+            ),
+            Some(Enrollment::OpenRelay(ns)) => tracing::info!(
+                target: "face.quic",
+                face = face.0,
+                "admitted {peer} on a community-relay enrollment link for {ns}: it carries only \
+                 enrollment, pairing hint, trust context, and certificate Interests for {ns} while \
+                 a device of {ns} is linked here"
             ),
             Some(Enrollment::Device(ns)) => tracing::info!(
                 target: "face.quic",

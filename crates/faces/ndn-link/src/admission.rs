@@ -174,6 +174,9 @@ pub(crate) struct CaHolding {
     /// The certificate of the chain that lapses first, and its NotAfter:
     /// the route ends then.
     pub(crate) lapses: Option<(Name, SystemTime)>,
+    /// For a served (unheld) namespace on an Open/Listed relay, the root key fingerprint this CA
+    /// chained to; must match the admitted served identity's `served` root.
+    pub(crate) served_root: Option<KeyFingerprint>,
 }
 
 impl CaHolding {
@@ -196,6 +199,9 @@ impl CaHolding {
     /// adopted for the endpoint's namespace: it names the endpoint no
     /// longer, or revokes a certificate of the chain.
     pub(crate) fn ended_by(&self, ctx: &SignedTrustContext) -> Option<String> {
+        if self.served_root.is_some() && ctx.namespace().is_empty() {
+            return None;
+        }
         if !self.endpoint.has_prefix(ctx.namespace()) {
             return None;
         }
@@ -271,6 +277,10 @@ pub(crate) enum Enrollment {
     /// joiner of an open offer (a first contact's hello is empty), so while
     /// an offer is open the link carries the introduction's surface too.
     Relay(Vec<Name>, Option<crate::introduce::Surface>),
+    /// An open/listed community relay admitted an unauthenticated joiner for
+    /// strictly scoped enrollment/hint/recovery traffic toward a single
+    /// namespace that currently has a live served device linked on this relay.
+    OpenRelay(Name),
     /// This device, holding no certificate in the namespace, dialled a relay
     /// of it that it cannot confirm yet.
     Device(Name),
@@ -873,14 +883,17 @@ impl Judge<'_> {
     /// context names), if it is one.
     fn ca_endpoint_of(&self, leaf: &Certificate) -> Option<Name> {
         let ctx = self.keyring().context_for(&leaf.name);
-        if ctx.namespace().is_empty() {
-            return None;
-        }
         let identity = key_identity(&leaf.key_name())?;
-        ctx.ca_endpoints()
-            .iter()
-            .find(|ca| **ca == identity)
-            .cloned()
+        if !ctx.namespace().is_empty() {
+            return ctx.ca_endpoints().iter().find(|ca| **ca == identity).cloned();
+        }
+        (!matches!(self.serve, ServePolicy::Own)
+            && identity.len() >= 2
+            && identity
+                .components()
+                .last()
+                .is_some_and(|c| c.value.as_ref() == b"CA"))
+        .then_some(identity)
     }
 
     /// Whether the CA certificate `leaf` of `endpoint` (its Data
@@ -917,13 +930,58 @@ impl Judge<'_> {
         if !leaf.is_valid_now() {
             return Err(format!("{} is not valid now", leaf.name));
         }
-        let verified = match self.validate(leaf_data, &chain).await {
-            ValidationResult::Valid(safe) if safe.is_authenticated() => {
-                verified_issuers(&chain, safe.trust_path())
+        let (verified, served_root) = if ctx.namespace().is_empty() {
+            if matches!(self.serve, ServePolicy::Own) {
+                return Err("its issuer chain is not known".into());
             }
-            ValidationResult::Valid(_) => return Err("it is not authenticated".into()),
-            ValidationResult::Invalid(e) => return Err(format!("it does not validate: {e}")),
-            ValidationResult::Pending => return Err("its issuer chain is not known".into()),
+            let root = chain
+                .last()
+                .filter(|c| is_self_signed(c))
+                .ok_or_else(|| "its issuer chain has no self-signed root".to_owned())?;
+            let ns = key_identity(&root.key_name())
+                .filter(|ns| !ns.is_empty() && endpoint.has_prefix(ns))
+                .ok_or_else(|| "its root does not match the CA namespace".to_owned())?;
+            if let Ok(Some(digest)) = self_certifying_digest(&ns) {
+                let ok = <[u8; 32]>::try_from(root.public_key.as_ref())
+                    .is_ok_and(|key| key_digest(&key) == digest);
+                if !ok {
+                    return Err("its root does not match the self-certifying namespace".into());
+                }
+            }
+            let fctx = namespace_context(&ns)
+                .ok_or_else(|| "its root names no valid namespace".to_owned())?;
+            if !fctx.add_anchor(root.clone()) {
+                return Err("its root certificate is outside its validity period".into());
+            }
+            let keyring = Keyring::of_claim(Arc::new(fctx))
+                .map_err(|e| format!("foreign CA keyring: {e}"))?;
+            let cache = Arc::new(CertCache::new());
+            for cert in &chain {
+                cache.insert(cert.clone());
+            }
+            let validator = Validator::with_keyring(Arc::new(keyring), cache, None, MAX_CHAIN);
+            match validator.validate_chain_cached(leaf_data).await.0 {
+                ValidationResult::Valid(safe) if safe.is_authenticated() => (
+                    verified_issuers(&chain, safe.trust_path()),
+                    Some(KeyFingerprint::of_ndn_key(&root.public_key)),
+                ),
+                ValidationResult::Valid(_) => return Err("it is not authenticated".into()),
+                ValidationResult::Invalid(e) => {
+                    return Err(format!("it does not validate against its root: {e}"));
+                }
+                ValidationResult::Pending => {
+                    return Err("its issuer chain is not complete".into());
+                }
+            }
+        } else {
+            match self.validate(leaf_data, &chain).await {
+                ValidationResult::Valid(safe) if safe.is_authenticated() => {
+                    (verified_issuers(&chain, safe.trust_path()), None)
+                }
+                ValidationResult::Valid(_) => return Err("it is not authenticated".into()),
+                ValidationResult::Invalid(e) => return Err(format!("it does not validate: {e}")),
+                ValidationResult::Pending => return Err("its issuer chain is not known".into()),
+            }
         };
         let mut certificates = vec![(*leaf.name).clone()];
         certificates.extend(chain.iter().map(|c| (*c.name).clone()));
@@ -931,6 +989,7 @@ impl Judge<'_> {
             endpoint,
             certificates,
             lapses: first_lapse(leaf, &verified),
+            served_root,
         })
     }
 
@@ -1279,7 +1338,12 @@ impl Judge<'_> {
         admitted.identities.is_empty()
             && !matches!(
                 admitted.enrollment,
-                Some(Enrollment::Introduction(_) | Enrollment::Departure(_) | Enrollment::News(..))
+                Some(
+                    Enrollment::OpenRelay(_)
+                        | Enrollment::Introduction(_)
+                        | Enrollment::Departure(_)
+                        | Enrollment::News(..)
+                )
             )
             && admitted
                 .peer
@@ -1506,7 +1570,7 @@ impl Judge<'_> {
         let itself = (codes && !proven.identities.is_empty())
             .then(|| {
                 let identities = Ok(proven.identities.clone());
-                decide_known(self, fingerprint, identities, None, None, false).ok()
+                decide_known(self, fingerprint, identities, None, None, false, None).ok()
             })
             .flatten()
             .filter(|a| a.enrollment.is_none() && !a.identities.is_empty());
@@ -1514,7 +1578,15 @@ impl Judge<'_> {
         let may_ask = hello.certificates.is_empty() && !self.of_another_person(&fingerprint, peer);
         let mut admitted = match itself {
             Some(admitted) => admitted,
-            None => match decide_known(self, fingerprint, identities, peer, dialed, may_ask) {
+            None => match decide_known(
+                self,
+                fingerprint,
+                identities,
+                peer,
+                dialed,
+                may_ask,
+                hello.enrollment_target.as_ref(),
+            ) {
                 Err(refusal) if unproven => {
                     let known = self.news_of(hello, &fingerprint, peer, dialed);
                     if let Some(ns) = known
@@ -1557,11 +1629,12 @@ impl Judge<'_> {
         // introduction, departure or grant link).
         if admitted.enrollment.is_none() && admitted.grant.is_none() {
             let ids = &admitted.identities;
-            let of_held = |c: &CaHolding| {
-                ids.iter()
-                    .any(|id| id.served.is_none() && c.endpoint.has_prefix(&id.namespace))
+            let matches_id = |c: &CaHolding| {
+                ids.iter().any(|id| {
+                    c.endpoint.has_prefix(&id.namespace) && id.served == c.served_root
+                })
             };
-            admitted.ca = ca.into_iter().filter(of_held).collect();
+            admitted.ca = ca.into_iter().filter(matches_id).collect();
         }
         Ok(admitted)
     }
@@ -2137,6 +2210,37 @@ impl Judge<'_> {
                     ..Admission::default()
                 }
             }
+            Some(Enrollment::OpenRelay(ns)) => {
+                let ns_scope = ns.clone();
+                Admission {
+                    verdict: LinkVerdict {
+                        enrollment_link: Some(vec![ns.clone()]),
+                        ..LinkVerdict::default()
+                    },
+                    scope: Some(LinkScope {
+                        receives: Carries::Interests,
+                        sends: Carries::Answers,
+                        names: Box::new(move |name: &Name| in_open_enrollment(&ns_scope, name)),
+                        rate: ENROLLMENT_INTERESTS,
+                        bandwidth: None,
+                        rated: Vec::new(),
+                        interests: None,
+                        answered: None,
+                        shared: None,
+                        answers_in: None,
+                        interests_in: None,
+                        counts: None,
+                        narrowing: None,
+                        explain: format!(
+                            "this community relay carries only key {}'s enrollment, pairing hint, \
+                             trust context, and certificate Interests for {ns} while a device of \
+                             {ns} is linked here; it links fully once it enrolls",
+                            admitted.fingerprint
+                        ),
+                    }),
+                    ..Admission::default()
+                }
+            }
             Some(Enrollment::News(ns, _)) if admitted.reads_only => {
                 let context = rdr_prefix(ns);
                 let pointer = rdr_metadata_name(ns);
@@ -2360,6 +2464,7 @@ fn decide_known(
     peer: Option<PeerId>,
     dialed: Option<PeerId>,
     may_ask: bool,
+    enrollment_target: Option<&Name>,
 ) -> Result<Admitted, Refusal> {
     // A remembered peer (ndn-link §17C) is a peer entry for the dial this
     // device made and for no link it did not dial: a link that came in is
@@ -2570,7 +2675,25 @@ fn decide_known(
                             Vec::new(),
                         ));
                     }
-                    Err(why_not) => Some(why_not),
+                    Err(why_not) => {
+                        // A community relay (Open or Listed) serving a namespace may forward
+                        // strictly scoped enrollment/hint/recovery traffic for an unauthenticated
+                        // joiner naming that namespace, while at least one device of it is linked.
+                        if matches!(why, Unidentified::NoCertificate)
+                            && config.is_none()
+                            && matches!(judge.serve, ServePolicy::Open { .. } | ServePolicy::Listed { .. })
+                            && let Some(target) = enrollment_target
+                            && let Some(ns) = judge.quotas.serving_namespace_for(target)
+                        {
+                            return Ok(admitted(
+                                Vec::new(),
+                                Some(Enrollment::OpenRelay(ns)),
+                                None,
+                                Vec::new(),
+                            ));
+                        }
+                        Some(why_not)
+                    }
                 }
             } else {
                 None
@@ -3079,6 +3202,36 @@ pub(crate) fn in_enrollment(
             || is_key_or_certificate_name(&name.components()[ns.len()..])
             || ndn_cert::enc_material(ns, name).is_some()
     })
+}
+
+/// Whether `name` is permitted on a community relay's blind enrollment link for `ns`: trust context
+/// (`32=trust-context`), CA endpoint (`<ns>/CA`), keys/certificates (`KEY`), sealed recovery escrow
+/// material (`32=enc`), or pairing hint/introduction records under a device of `ns`
+/// (`<ns>/<role>/<dev>/32=hint` or `32=intro`). Data-plane names (`32=obj`, `32=sync`, `32=pol`,
+/// `32=acl`, `32=chan`, etc.) and names outside `ns` are always refused.
+pub(crate) fn in_open_enrollment(ns: &Name, name: &Name) -> bool {
+    if ns.is_empty() || !name.has_prefix(ns) || name.is_host_scoped() {
+        return false;
+    }
+    let tail = &name.components()[ns.len()..];
+    if name.has_prefix(&rdr_prefix(ns))
+        || name.has_prefix(&ns.clone().append("CA"))
+        || is_key_or_certificate_name(tail)
+        || ndn_cert::enc_material(ns, name).is_some()
+    {
+        return true;
+    }
+    // Pairing hint or introduction record under a device of `ns`: `<ns>/<role>/<dev>/32=hint|intro/...`
+    use ndn_packet::tlv_type::{KEYWORD, NAME_COMPONENT};
+    tail.len() >= 3
+        && tail[0].typ == NAME_COMPONENT
+        && matches!(
+            tail[0].value.as_ref(),
+            b"admin" | b"member" | b"guest" | b"node"
+        )
+        && tail[1].typ == NAME_COMPONENT
+        && tail[2].typ == KEYWORD
+        && matches!(tail[2].value.as_ref(), b"hint" | b"intro")
 }
 
 /// Whether this device, running `ns`'s CA with a role that may not relay, admits the
@@ -5781,7 +5934,7 @@ mod tests {
         peer: Option<PeerId>,
         dialed: Option<PeerId>,
     ) -> Result<Admitted, Refusal> {
-        decide_known(judge, fingerprint, identities, peer, dialed, true)
+        decide_known(judge, fingerprint, identities, peer, dialed, true, None)
     }
 
     /// Pairing codes open for each namespace of `open` (each listing the record
@@ -7604,5 +7757,100 @@ mod tests {
         // routes, and nowhere else.
         assert!((scope.names)(&held));
         assert!(!(scope.names)(&other));
+    }
+
+    #[test]
+    fn open_relay_admits_scoped_enrollment_only_for_live_served_namespace() {
+        let alice = n("/alice");
+        let bob = n("/bob");
+        let alice_root = KeyFingerprint([0x11; 32]);
+        let joiner = KeyFingerprint([0x22; 32]);
+        let world = World::new(
+            Bare(Arc::new(Keyring::new()), None, Vec::new()),
+            Vec::new(),
+            ServePolicy::Open {
+                quotas: Quotas::default(),
+            },
+        );
+        // Before any device of /alice links to the community relay, a stranger naming /alice is refused.
+        {
+            let judge = world.judge();
+            let err = decide_known(
+                &judge,
+                joiner,
+                Err(Unidentified::NoCertificate),
+                None,
+                None,
+                false,
+                Some(&alice),
+            )
+            .err()
+            .expect("open relay must refuse enrollment for an offline namespace");
+            assert_eq!(err.reason, CloseReason::NotServed);
+        }
+
+        // Once a device of /alice is actively served on this open relay, the joiner is admitted on
+        // a strictly scoped OpenRelay enrollment link — while offline /bob stays refused.
+        let _live_alice = world
+            .quotas
+            .take(
+                &alice,
+                crate::serving::RootOf::Shown(alice_root),
+                Some(&Quotas::default()),
+                Serving::Stranger,
+            )
+            .expect("root slot")
+            .expect("alice served");
+
+        let judge = world.judge();
+        let bob_err = decide_known(
+            &judge,
+            joiner,
+            Err(Unidentified::NoCertificate),
+            None,
+            None,
+            false,
+            Some(&bob),
+        )
+        .err()
+        .expect("open relay must refuse enrollment for unserved /bob");
+        assert_eq!(bob_err.reason, CloseReason::NotServed);
+
+        let admitted = decide_known(
+            &judge,
+            joiner,
+            Err(Unidentified::NoCertificate),
+            None,
+            None,
+            false,
+            Some(&n("/alice/admin/laptop")),
+        )
+        .expect("open relay admits scoped enrollment for live /alice");
+        assert_eq!(admitted.enrollment, Some(Enrollment::OpenRelay(alice.clone())));
+        assert!(
+            crate::routes::routes_for(&world.peers, &admitted, false, None).is_empty(),
+            "open-relay enrollment installs no routes toward the joiner"
+        );
+
+        let admission = judge.admission_for(&admitted);
+        assert_eq!(admission.verdict.enrollment_link, Some(vec![alice.clone()]));
+        let scope = admission.scope.expect("open-relay enrollment is scoped");
+        assert_eq!(scope.receives, Carries::Interests);
+        assert_eq!(scope.sends, Carries::Answers);
+
+        // Allowed enrollment, hint, intro, CA, cert, and trust-context names under /alice.
+        assert!((scope.names)(&n("/alice/32=trust-context/v=1")));
+        assert!((scope.names)(&n("/alice/CA/INFO")));
+        assert!((scope.names)(&n("/alice/admin/laptop/KEY/k1/ca/v=1")));
+        assert!((scope.names)(&n("/alice/admin/laptop/32=hint/tok")));
+        assert!((scope.names)(&n("/alice/admin/laptop/32=intro/offer/1")));
+
+        // Data-plane names, other namespaces, and host-scoped names are refused.
+        assert!(!(scope.names)(&n("/alice/32=obj/doc")));
+        assert!(!(scope.names)(&n("/alice/32=sync/notes")));
+        assert!(!(scope.names)(&n("/alice/32=pol/notes")));
+        assert!(!(scope.names)(&n("/alice/admin/laptop/32=chan/live")));
+        assert!(!(scope.names)(&n("/bob/32=trust-context/v=1")));
+        assert!(!(scope.names)(&n("/localhost/ndn-agent/status")));
     }
 }
