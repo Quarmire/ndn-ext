@@ -49,20 +49,6 @@ impl Transport for ComputeFace {
         FaceTrust::Program
     }
 
-    /// `send_bytes` decodes an Interest and drops anything else, so a side frame
-    /// would be reported as sent and discarded. Refused instead.
-    async fn send_side(
-        &self,
-        _frame: Bytes,
-        _class: ndn_transport::SideClass,
-    ) -> Result<(), ndn_transport::SideRefused> {
-        Err(ndn_transport::SideRefused::NotCarried)
-    }
-
-    fn side_frame_max(&self) -> usize {
-        0
-    }
-
     async fn recv_bytes(&self) -> Result<Bytes, FaceError> {
         self.rx.lock().await.recv().await.ok_or(FaceError::Closed)
     }

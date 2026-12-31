@@ -41,13 +41,9 @@ pub struct RingDir {
     shown: PathBuf,
 }
 
-/// The leaf of the ring sockets: `$XDG_RUNTIME_DIR/ndn/ring/`.
-pub const RING_LEAF: &str = "ring";
-
 impl RingDir {
     /// Open `$XDG_RUNTIME_DIR/ndn/<leaf>/`, creating `ndn/` and the leaf (mode `0700`) when
-    /// `create`. `Ok(None)` when it does not exist and is not to be created. The ring sockets use
-    /// [`RING_LEAF`]; another leaf (ndn-agent's `holder`) gets the same checks.
+    /// `create`. `Ok(None)` when it does not exist and is not to be created.
     pub fn open(leaf: &str, create: bool) -> Result<Option<RingDir>, RingDirError> {
         Self::open_with(std::env::var_os("XDG_RUNTIME_DIR"), leaf, create)
     }
@@ -250,7 +246,7 @@ fn check_leaf(leaf: &str) -> Result<(), RingDirError> {
     if let Some(fault) = component_fault(leaf, "a leaf", "directory") {
         return Err(RingDirError(format!(
             "{leaf:?} is not a leaf of $XDG_RUNTIME_DIR/ndn/: {fault}; pass a name such as \
-             \"{RING_LEAF}\""
+             \"holder\""
         )));
     }
     Ok(())
@@ -418,8 +414,8 @@ mod tests {
         }
     }
 
-    /// Every rule holds for the ring's leaf and for another one (ndn-agent's `holder`).
-    const LEAVES: [&str; 2] = [RING_LEAF, "holder"];
+    /// Every rule holds for any leaf name (such as ndn-agent's `holder`).
+    const LEAVES: [&str; 1] = ["holder"];
 
     #[test]
     fn an_unset_or_empty_runtime_dir_is_refused_saying_what_to_set() {

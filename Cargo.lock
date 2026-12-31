@@ -3301,7 +3301,6 @@ dependencies = [
  "ndn-engine",
  "ndn-face",
  "ndn-face-shm",
- "ndn-heap",
  "ndn-ipc",
  "ndn-mgmt",
  "ndn-mgmt-wire",
@@ -3310,7 +3309,6 @@ dependencies = [
  "ndn-packet",
  "ndn-policy",
  "ndn-refusal",
- "ndn-ring-host",
  "ndn-security",
  "ndn-signer",
  "ndn-sync",
@@ -3825,32 +3823,6 @@ dependencies = [
 [[package]]
 name = "ndn-refusal"
 version = "0.1.0"
-
-[[package]]
-name = "ndn-ring-host"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "futures",
- "getrandom 0.2.17",
- "libc",
- "ndn-app",
- "ndn-engine",
- "ndn-face-quic",
- "ndn-face-shm",
- "ndn-foundation-types",
- "ndn-heap",
- "ndn-namespace",
- "ndn-security",
- "ndn-sync",
- "ndn-transport",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "zeroize",
-]
 
 [[package]]
 name = "ndn-routing"

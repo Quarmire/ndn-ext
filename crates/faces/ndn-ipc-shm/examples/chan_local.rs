@@ -5,8 +5,6 @@
 //! |---|---|---|
 //! | `core-shm` | `ndn-channel` | through the forwarder, on each program's shared-memory face |
 //! | `core-socket` | `ndn-channel` | through the forwarder, on each program's socket |
-//! | `heap-shm` | `ndn-heap` | the same as `core-shm` |
-//! | `heap-ring` | `ndn-heap` | straight, on the sender's ring (`ndn-ring-host`); only asks and sessions cross the forwarder |
 //!
 //! | row | what |
 //! |---|---|
@@ -28,7 +26,7 @@
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    println!("chan_local: Linux only (the ring is, and /proc is read)");
+    println!("chan_local: Linux only (/proc is read)");
 }
 
 #[cfg(target_os = "linux")]
@@ -51,16 +49,12 @@ mod linux {
     use ndn_app::{Connection, IpcConnection};
     use ndn_channel::{Channels, Core, CoreFuture, Epoch, Found, Live, Object, Parties, Standing};
     use ndn_engine::EngineBuilder;
-    use ndn_heap::{ChannelMode, EmitOptions, GetOptions, Heap, Node as HeapNode, Readers, Share};
     use ndn_ipc::ForwarderClient;
     use ndn_object::VersionName;
     use ndn_packet::{Data, Interest, Name};
     use ndn_policy::{Changed, PolicyId, Signer as Who};
     use ndn_refusal::{NextStep, Reason, Refused};
-    use ndn_ring_host::{RingHost, RingHostConfig};
-    use ndn_security::{
-        Ed25519Signer, SecurityManager, SecurityProfile, SignedTrustContext, TrustSchema, Validator,
-    };
+    use ndn_security::{Ed25519Signer, SecurityProfile};
     use ndn_signer::LocalSigner;
     use tokio::sync::watch;
     use tokio_util::sync::CancellationToken;
@@ -263,17 +257,11 @@ mod linux {
     }
 
     #[derive(Clone)]
-    enum Place {
-        Heap(Heap),
-        Core(Live),
-    }
+    struct Place(Live);
 
     /// What must live as long as the program.
     #[allow(dead_code)]
-    enum Keep {
-        Heap(HeapNode),
-        Core(Arc<Channels>),
-    }
+    struct Keep(Arc<Channels>);
 
     async fn connection(way: &str, socket: &str) -> Arc<dyn Connection> {
         let shm = way != "core-socket";
@@ -287,172 +275,57 @@ mod linux {
 
     /// Device `me` (0 sends) and `places` collections, over connections to the forwarder.
     async fn program(way: &str, socket: &str, me: usize, places: usize) -> (Vec<Place>, Keep) {
-        if way.starts_with("core") {
-            let device = match me {
-                0 => name("/bob/phone"),
-                i => name(&format!("/carol/tablet{i}")),
-            };
-            let key = device.clone().append("KEY").append("1");
-            let signer = Ed25519Signer::from_seed(&[me as u8 + 1; 32], key.clone());
-            let signer = Arc::new(LocalSigner::new(Arc::new(signer)));
-            let core = Arc::new(Fixed {
-                me: who(&key),
-                counters: Default::default(),
-                ticks: watch::Sender::new(0),
-            });
-            let over = connection(way, socket).await;
-            let channels = Channels::open(core, signer, over, device, now_ms)
-                .await
-                .expect("the channels open");
-            let at = |i| {
-                Place::Core(channels.at(&PolicyId {
-                    owner: name("/bob"),
-                    pid: name(&format!("/bench{i}")),
-                }))
-            };
-            return ((0..places).map(at).collect(), Keep::Core(channels));
-        }
-        let (device, keys, validator) = heap_device(me).await;
-        let transport = ndn_heap::Transport {
-            node: ndn_app::Node::from_connection(connection(way, socket).await),
-            sync: connection(way, socket).await,
+        let device = match me {
+            0 => name("/bob/phone"),
+            i => name(&format!("/carol/tablet{i}")),
         };
-        let config = ndn_heap::Config {
-            first_look: Duration::from_millis(50),
-            ..ndn_heap::Config::new()
-        };
-        let store = Arc::new(ndn_sync::MemoryStore::new());
-        let node = HeapNode::start(transport, device, keys, validator, store, config)
+        let key = device.clone().append("KEY").append("1");
+        let signer = Ed25519Signer::from_seed(&[me as u8 + 1; 32], key.clone());
+        let signer = Arc::new(LocalSigner::new(Arc::new(signer)));
+        let core = Arc::new(Fixed {
+            me: who(&key),
+            counters: Default::default(),
+            ticks: watch::Sender::new(0),
+        });
+        let over = connection(way, socket).await;
+        let channels = Channels::open(core, signer, over, device, now_ms)
             .await
-            .expect("the node starts");
-        node.attach_forwarder().expect("it carries frames");
-        if way == "heap-ring" {
-            node.attach_ring_host(Arc::new(RingHost::new(
-                RingHostConfig {
-                    local_only: true,
-                    ..RingHostConfig::default()
-                },
-                None,
-            )));
-        }
-        let mut made = Vec::new();
-        for i in 0..places {
-            let space = name(&format!("/alice/32=data/bench{i}"));
-            let heap = if me == 0 {
-                let share = Share {
-                    readers: Readers::Anyone,
-                    writers: vec![],
-                };
-                node.create(&space, share).await.expect("it is made")
-            } else {
-                let heap = node.open(&space).await.expect("it opens");
-                while !heap.ready() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                heap
-            };
-            made.push(Place::Heap(heap));
-        }
-        (made, Keep::Heap(node))
-    }
-
-    fn heap_name(i: usize) -> Name {
-        name(&format!("/alice/d{i}"))
-    }
-
-    /// The same keys and certificates in every process, from fixed seeds.
-    async fn heap_device(me: usize) -> (Name, Arc<SecurityManager>, Arc<Validator>) {
-        let ns = name("/alice");
-        let root = SecurityManager::new();
-        let root_key = ns.clone().append("KEY").append("root");
-        root.generate_ed25519_from_seed(root_key.clone(), &[1; 32])
-            .unwrap();
-        let public = root.get_signer_sync(&root_key).unwrap().public_key();
-        let anchor = root
-            .issue_self_signed(&root_key, public.unwrap(), u64::MAX)
-            .unwrap();
-        let validator = Arc::new(Validator::new(TrustSchema::hierarchical()));
-        let ctx = SignedTrustContext::hierarchical(ns);
-        assert!(ctx.add_anchor(anchor));
-        validator.adopt_context(Arc::new(ctx)).unwrap();
-        let mut mine = None;
-        for i in 0..5 {
-            let keys = Arc::new(SecurityManager::new());
-            let key = heap_name(i).append("KEY").append("1");
-            let key = keys
-                .generate_ed25519_from_seed(key, &[10 + i as u8; 32])
-                .unwrap();
-            let public = keys.get_signer_sync(&key).unwrap().public_key().unwrap();
-            let year = 365 * 24 * 3600 * 1000;
-            let cert = root.certify(&key, public, &root_key, year).await.unwrap();
-            validator.cert_cache().insert(cert);
-            if i == me {
-                mine = Some(keys);
-            }
-        }
-        (heap_name(me), mine.unwrap(), validator)
+            .expect("the channels open");
+        let at = |i| {
+            Place(channels.at(&PolicyId {
+                owner: name("/bob"),
+                pid: name(&format!("/bench{i}")),
+            }))
+        };
+        ((0..places).map(at).collect(), Keep(channels))
     }
 
     impl Place {
         async fn emit(&self, path: &Name, bytes: Bytes, reliable: bool) {
-            match self {
-                Place::Heap(heap) => {
-                    let options = match reliable {
-                        true => EmitOptions::reliable(),
-                        false => EmitOptions::latest(),
-                    };
-                    heap.emit(path, bytes, options).await.expect("it is taken");
-                }
-                Place::Core(live) => {
-                    let mode = match reliable {
-                        true => ndn_channel::Mode::Reliable,
-                        false => ndn_channel::Mode::Latest,
-                    };
-                    live.emit(path, bytes, mode).await.expect("it is taken");
-                }
-            }
+            let mode = match reliable {
+                true => ndn_channel::Mode::Reliable,
+                false => ndn_channel::Mode::Latest,
+            };
+            self.0.emit(path, bytes, mode).await.expect("it is taken");
         }
     }
 
-    // Two of them a process.
-    #[allow(clippy::large_enum_variant)]
-    enum Items {
-        Heap(ndn_heap::Items),
-        Core(ndn_channel::Items),
-    }
+    struct Items(ndn_channel::Items);
 
     impl Items {
         async fn of(place: &Place) -> Items {
-            match place {
-                Place::Heap(heap) => {
-                    let options = GetOptions {
-                        kept: false,
-                        ..GetOptions::default()
-                    };
-                    let all = ndn_heap::Select::Prefix(Name::root());
-                    Items::Heap(heap.get(all, options).expect("a member reads"))
-                }
-                Place::Core(live) => {
-                    let all = ndn_channel::Select::Prefix(Name::root());
-                    Items::Core(live.get(all).await.expect("a reader reads"))
-                }
-            }
+            let all = ndn_channel::Select::Prefix(Name::root());
+            Items(place.0.get(all).await.expect("a reader reads"))
         }
 
         /// The octets of the next message, or what a notice says.
         async fn next(&mut self) -> Result<Bytes, String> {
-            match self {
-                Items::Heap(items) => match items.next().await.expect("it goes on") {
-                    Ok(got) => Ok(got.bytes),
-                    Err(notice) => Err(format!("{notice:?}")),
-                },
-                Items::Core(items) => match items.next().await {
-                    Some(Ok(ndn_channel::Got::Live(m))) => Ok(m.bytes),
-                    Some(Ok(_)) => Err("kept".into()),
-                    Some(Err(notice)) => Err(format!("{notice:?}")),
-                    // The world is taken down, the forwarder first.
-                    None => std::process::exit(0),
-                },
+            match self.0.next().await {
+                Some(Ok(ndn_channel::Got::Live(m))) => Ok(m.bytes),
+                Some(Ok(_)) => Err("kept".into()),
+                Some(Err(notice)) => Err(format!("{notice:?}")),
+                // The world is taken down, the forwarder first.
+                None => std::process::exit(0),
             }
         }
     }
@@ -547,17 +420,6 @@ mod linux {
     /// `R <run> <got> <p50> <p99> <p99.9> <max> <longest pause> <notices...>`, times in ns.
     async fn reader(way: String, socket: String, me: usize, places: usize) {
         let (at, _keep) = program(&way, &socket, me, places).await;
-        if let (Keep::Heap(node), true) = (&_keep, places > 0) {
-            for i in 0..places {
-                let space = name(&format!("/alice/32=data/bench{i}"));
-                let modes = [ChannelMode::Latest, ChannelMode::Reliable];
-                for mode in modes.into_iter().take(if i == 0 { 2 } else { 1 }) {
-                    while let Err(_e) = node.ask_channel_in(&space, &heap_name(0), mode).await {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                }
-            }
-        }
         let heard = Arc::new(AtomicUsize::new(0));
         for place in at.iter().skip(1) {
             let (mut items, heard) = (Items::of(place).await, Arc::clone(&heard));
@@ -928,7 +790,7 @@ mod linux {
             let all = get(key, default);
             all.iter().map(|n| n.parse().expect("a number")).collect()
         };
-        let ways = get("ways", "core-shm,heap-shm,heap-ring");
+        let ways = get("ways", "core-shm,core-socket");
         let (readers, sizes) = (numbers("readers", "1,4"), numbers("sizes", "64,1024"));
         let scale: f64 = get("scale", "1")[0].parse().expect("a number");
         for row in get("rows", "idle,stop,slow,fast,paced") {

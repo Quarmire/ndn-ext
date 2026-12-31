@@ -1415,20 +1415,10 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 const AUTH_TAG_SERVER: u8 = b'S';
 const AUTH_TAG_CLIENT: u8 = b'C';
 
-/// Handshake MAC over the capability: `SHA-256(K ++ tag ++ Nc ++ Ns)`. `K` is a
+/// Handshake MAC over the capability: `SHA-256(K ++ tag ++ Nc ++ Ns ++ ctx)`. `K` is a
 /// 32-byte uniformly-random secret and the message is fixed-length, so this is a
-/// sound MAC here — length-extension doesn't apply to a fixed-format message, and
-/// the `S`/`C` tag domain-separates the two directions (defeats reflection).
-#[cfg(all(test, target_os = "linux"))]
-fn auth_mac(k: &ShmToken, tag: u8, nc: &[u8; 32], ns: &[u8; 32]) -> [u8; 32] {
-    auth_mac_ctx(k, tag, nc, ns, &[])
-}
-
-/// [`auth_mac`] with a **context** the two ends each derive for themselves, mixed in after the
-/// nonces: a proof computed for one context does not verify in another. The ring's relay proof uses
-/// the two processes' pids as the kernel gives them to each end (`SO_PEERCRED`), so a process that
-/// merely forwards bytes between a forwarder and a ring's owner cannot make the forwarder's proof
-/// verify at the owner, nor the owner's at the forwarder.
+/// sound MAC here — the `S`/`C` tag domain-separates the two directions (defeats reflection)
+/// and `ctx` binds any peer context.
 fn auth_mac_ctx(k: &ShmToken, tag: u8, nc: &[u8; 32], ns: &[u8; 32], ctx: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -1790,7 +1780,7 @@ impl UnauthGate {
     }
 
     /// A gate that bounds each process and never a uid as a whole.
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(test)]
     fn per_process_only() -> Self {
         Self {
             by_uid: false,
@@ -1941,8 +1931,8 @@ fn run_handshake(mut s: std::os::unix::net::UnixStream, token: ShmToken) -> Hand
 /// ended by [`HANDSHAKE_TIMEOUT`]), so a peer that connects and sends nothing, or one
 /// octet at a time, holds one place for five seconds and never the loop. The
 /// [`UnauthGate`] is applied on accept and fed when a handshake ends: a wrong proof or a
-/// silent peer counts against the peer, a connect-and-close with no octet (a probe, such
-/// as [`bind_exclusive`](crate::ring_carrier::bind_exclusive)'s) does not.
+/// silent peer counts against the peer, a connect-and-close with no octet (a probe) does
+/// not.
 ///
 /// **Only a failure of the listener ends the loop** — a connection's failure, at any
 /// step, is logged with its reason and what to do, and the loop goes on.
@@ -1974,15 +1964,6 @@ impl Handoff {
         }
     }
 
-    /// A ring's: the same loop, with a gate that bounds each process and never a uid as a whole (the
-    /// uid is the ring's whole legitimate population).
-    #[cfg(target_os = "linux")]
-    fn for_ring(listener: tokio::net::UnixListener, token: ShmToken, what: &'static str) -> Self {
-        let mut hs = Self::new(listener, token, what);
-        hs.gate = UnauthGate::per_process_only();
-        hs
-    }
-
     fn uid(peer: Peer) -> Option<u32> {
         match peer {
             Peer::Process { uid, .. } => Some(uid),
@@ -1994,15 +1975,16 @@ impl Handoff {
     async fn next_authorized(&mut self) -> std::io::Result<std::os::unix::net::UnixStream> {
         loop {
             tokio::select! {
-                accepted = self.listener.accept() => match accepted {
-                    Ok((stream, _addr)) => self.admit(stream),
-                    Err(e) => self.accept_failed(e).await?,
-                },
+                biased;
                 Some(done) = self.in_flight.join_next(), if !self.in_flight.is_empty() => {
                     if let Some(s) = self.settle(done) {
                         return Ok(s);
                     }
                 }
+                accepted = self.listener.accept() => match accepted {
+                    Ok((stream, _addr)) => self.admit(stream),
+                    Err(e) => self.accept_failed(e).await?,
+                },
             }
         }
     }
@@ -2799,6 +2781,9 @@ impl SpscFace {
     /// more unread slots than the ring holds, an honest peer's ring called corrupt. Under the
     /// lock the write cursor is still and the read cursor can only trail it.
     fn check_e2a(&self) -> Result<(), FaceError> {
+        if self.closed_reason().is_some() {
+            return Err(FaceError::Closed);
+        }
         let _push = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         let tail = unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_E2A_TAIL) as *mut u32) };
         let head = unsafe { AtomicU32::from_ptr(self.shm.as_ptr().add(OFF_E2A_HEAD) as *mut u32) };
@@ -3266,6 +3251,9 @@ impl Transport for SpscFace {
     async fn send_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
         let (lane, max) = self.lane_for(class)?;
         Self::check_frame(&frame, max)?;
+        if lane.closed_reason().is_some() {
+            return Err(SideRefused::Closed);
+        }
         let head = channel_record_head(FaceId::INVALID);
         loop {
             if lane.try_push_record(&head, &frame) {
@@ -3296,6 +3284,9 @@ impl Transport for SpscFace {
     ) -> Result<(), SideRefused> {
         let (lane, max) = self.lane_for(class)?;
         Self::check_frame(&frame, max)?;
+        if lane.closed_reason().is_some() {
+            return Err(SideRefused::Closed);
+        }
         if lane.try_push_record(&channel_record_head(ingress), &frame) {
             return Ok(());
         }
@@ -3329,7 +3320,7 @@ impl Transport for SpscFace {
     }
 
     /// Event-driven wait for room in the channel lane toward the app via its `RoomPipe`.
-    /// Cancel-safe (delegates to [`await_room`]).
+    /// Cancel-safe (delegates to `await_room`).
     async fn side_room_ready(&self, class: SideClass, needed: usize) -> Option<()> {
         let Ok((lane, max)) = self.lane_for(class) else {
             return Some(());
@@ -4285,25 +4276,6 @@ impl SharedBufferReader {
     }
 }
 
-// The broadcast ring (lossy SPMC, one writer, up to 32 sealed read-only readers) and its wake:
-// its own file, a child of this module because it uses the regions, the descriptors and the
-// control-socket hand-over defined here.
-#[cfg(target_os = "linux")]
-#[path = "broadcast.rs"]
-mod broadcast;
-#[cfg(target_os = "linux")]
-pub(crate) use broadcast::RELAY_SLOT_TAKEN;
-#[cfg(all(test, target_os = "linux"))]
-use broadcast::bcast_data_size;
-#[cfg(target_os = "linux")]
-pub use broadcast::{
-    BroadcastReader, BroadcastWriter, RING_HOLD_FRESH, RING_HOLD_MAX, RING_LOSSY_BASE,
-    RING_LOSSY_MAX, RING_MAX_READERS, RING_READMIT_WITHIN, RING_RELAY_HOLD_MAX, RING_WATCHDOG,
-    RingAccess, RingFds, RingRole, RingTiming, STREAM_FRAME_MAX, STREAM_SLOT_SIZE, STREAM_SLOTS,
-    StreamGap, StreamItem, StreamRefusal, connect_broadcast_handoff, connect_broadcast_handoff_as,
-    serve_broadcast_handoff,
-};
-
 /// The channel lanes' tests, a child module of this one: they reach the lanes themselves.
 #[cfg(test)]
 #[path = "spsc_channel_tests.rs"]
@@ -5095,150 +5067,6 @@ mod tests {
         }
     }
 
-    // ---- Broadcast ring (lossy SPMC) ----
-
-    #[cfg(target_os = "linux")]
-    fn reader_from(writer: &BroadcastWriter) -> BroadcastReader {
-        BroadcastReader::from_fds(writer.register_consumer().unwrap()).unwrap()
-    }
-
-    /// One producer fans out to N readers, each with an independent cursor; within
-    /// the ring capacity every reader sees every frame, in order.
-    #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn broadcast_fans_out_to_all_readers() {
-        let writer = BroadcastWriter::create(8, 64, 4).unwrap();
-        let r0 = reader_from(&writer);
-        let r1 = reader_from(&writer);
-        let r2 = reader_from(&writer);
-        assert_eq!(writer.consumer_count(), 3);
-
-        for i in 0u32..5 {
-            assert!(writer.publish(&i.to_le_bytes()));
-        }
-        for r in [&r0, &r1, &r2] {
-            for i in 0u32..5 {
-                let f = r.recv().await.unwrap();
-                assert_eq!(u32::from_le_bytes(f.try_into().unwrap()), i);
-            }
-            assert_eq!(r.dropped(), 0);
-        }
-    }
-
-    /// A reader that never keeps up is *lapped*: it loses the overrun frames (counted
-    /// in `dropped`) and resumes at the oldest still-retained frame — the producer is
-    /// never blocked.
-    #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn broadcast_drops_old_for_lagging_reader() {
-        let writer = BroadcastWriter::create(4, 64, 1).unwrap();
-        let r = reader_from(&writer); // cursor starts at 0
-
-        for i in 0u32..10 {
-            assert!(writer.publish(&i.to_le_bytes())); // never blocks; laps the reader
-        }
-        // Capacity 4 ⇒ only frames 6..10 remain; 0..6 were dropped.
-        let mut got = Vec::new();
-        while let Some(f) = r.try_recv() {
-            got.push(u32::from_le_bytes(f.try_into().unwrap()));
-        }
-        assert_eq!(got, vec![6, 7, 8, 9]);
-        assert_eq!(r.dropped(), 6);
-    }
-
-    /// Kernel-enforced single-writer: a consumer's data fd cannot be escalated to a
-    /// writable mapping — it can read the producer's frames but never forge one.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn broadcast_consumer_cannot_write_data_region() {
-        let writer = BroadcastWriter::create(4, 64, 1).unwrap();
-        let data_ro = writer.register_consumer().unwrap().data;
-        let attempt = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                bcast_data_size(4, 64),
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                data_ro.as_raw_fd(),
-                0,
-            )
-        };
-        let errno = std::io::Error::last_os_error().raw_os_error();
-        assert_eq!(
-            attempt,
-            libc::MAP_FAILED,
-            "writable mapping must be refused"
-        );
-        assert!(matches!(errno, Some(libc::EACCES) | Some(libc::EPERM)));
-    }
-
-    /// When the producer goes away, a parked reader's blocking `recv` returns `None`
-    /// (wakeup-pipe EOF) — the broadcast end-of-stream signal.
-    #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn broadcast_end_of_stream_on_producer_drop() {
-        let writer = BroadcastWriter::create(4, 64, 1).unwrap();
-        let r = reader_from(&writer);
-        writer.publish(&7u32.to_le_bytes());
-        assert_eq!(
-            u32::from_le_bytes(r.recv().await.unwrap().try_into().unwrap()),
-            7
-        );
-        drop(writer); // closes the wake pipe write end
-        assert!(r.recv().await.is_none(), "producer gone ⇒ end of stream");
-    }
-
-    /// The full socket handoff path: serve to two consumers over a control socket
-    /// with mutual auth, then broadcast to both.
-    #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn broadcast_handoff_round_trip() {
-        let token = mint_token().unwrap();
-        let path = control_socket_path(&token);
-        let _ = std::fs::remove_file(&path);
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let writer = std::sync::Arc::new(BroadcastWriter::create(8, 64, 4).unwrap());
-        let serve = tokio::spawn(serve_broadcast_handoff(
-            listener,
-            token,
-            writer.clone(),
-            RingAccess::default(),
-        ));
-
-        let mut readers = Vec::new();
-        for _ in 0..2 {
-            let p = path.clone();
-            let fds =
-                tokio::task::spawn_blocking(move || connect_broadcast_handoff(&p, &token, None))
-                    .await
-                    .unwrap()
-                    .unwrap();
-            readers.push(BroadcastReader::from_fds(fds).unwrap());
-        }
-        // Give the serve loop a moment to register both before publishing.
-        for _ in 0..1000 {
-            if writer.consumer_count() == 2 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(writer.consumer_count(), 2);
-
-        for i in 0u32..3 {
-            writer.publish(&i.to_le_bytes());
-        }
-        for r in &readers {
-            for i in 0u32..3 {
-                assert_eq!(
-                    u32::from_le_bytes(r.recv().await.unwrap().try_into().unwrap()),
-                    i
-                );
-            }
-        }
-        serve.abort();
-        let _ = std::fs::remove_file(&path);
-    }
-
     /// Env var that turns [`bad_peer_helper_process`] into the misbehaving peer.
     const BAD_PEER_ENV: &str = "NDN_SHM_TEST_BAD_PEER_SOCK";
 
@@ -5274,20 +5102,14 @@ mod tests {
     /// stop the producer serving *other* processes (it used to give up after 16
     /// unauthorized connections, so any local process knowing the path could deny
     /// every later attach).
-    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unauthorized_peer_does_not_lock_out_other_peers() {
         let token = mint_token().unwrap();
         let path = control_socket_path(&token);
         let _ = std::fs::remove_file(&path);
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let writer = std::sync::Arc::new(BroadcastWriter::create(8, 64, 4).unwrap());
-        let serve = tokio::spawn(serve_broadcast_handoff(
-            listener,
-            token,
-            writer.clone(),
-            RingAccess::default(),
-        ));
+        let (_face, fds) = SpscFace::create_anon(FaceId(99)).unwrap();
+        let serve = tokio::spawn(serve_fd_handoff(listener, token, fds));
 
         let sock = path.clone();
         let out = tokio::task::spawn_blocking(move || {
@@ -5312,17 +5134,15 @@ mod tests {
 
         // A different process (this one) still attaches.
         let p = path.clone();
-        let attached =
-            tokio::task::spawn_blocking(move || connect_broadcast_handoff(&p, &token, None))
-                .await
-                .unwrap();
+        let attached = tokio::task::spawn_blocking(move || connect_fd_handoff(&p, &token))
+            .await
+            .unwrap();
         assert!(
             attached.is_ok(),
             "legitimate attach after another peer's bad connects failed: {:?}",
             attached.err()
         );
-        assert!(!serve.is_finished(), "serve loop must keep running");
-        serve.abort();
+        serve.await.unwrap().unwrap();
         let _ = std::fs::remove_file(&path);
     }
 

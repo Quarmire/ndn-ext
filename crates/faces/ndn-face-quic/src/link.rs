@@ -1843,4 +1843,47 @@ mod tests {
             "a buffer returned after the link ended was kept by a pool no task sweeps: {stats:?}"
         );
     }
+
+    #[tokio::test]
+    async fn link_face_satisfies_shared_transport_contract() {
+        use ndn_transport::contract::{
+            ContractPair, assert_send_batch_order, assert_side_backpressure_and_peer_death,
+            assert_side_refusal_contract,
+        };
+        let (dialer, listener) = (endpoint(41, false), endpoint(42, true));
+        let (mut d, mut l) = handshaken(&dialer, &listener).await;
+        hellos(&mut d, &mut l, (hello(1), hello(1))).await;
+        let (a, b) = admitted(d, l, (carrying(), carrying())).await;
+
+        let face = Arc::new(ndn_transport::Face::from_transport(a.face));
+        let b_face = Arc::new(b.face);
+        let b_ndn = Arc::clone(&b_face);
+        let b_side = Arc::clone(&b_face);
+        let b_handle = b.handle;
+        let a_handle = a.handle;
+        let mut pair = ContractPair {
+            face,
+            recv_peer: Box::new(move || {
+                let p = Arc::clone(&b_ndn);
+                Box::pin(async move { p.recv_bytes().await.ok() })
+            }),
+            recv_side_peer: Some(Box::new(move |class| {
+                let p = Arc::clone(&b_side);
+                Box::pin(async move {
+                    match class {
+                        SideClass::Stream => p.recv_side_stream().await.ok(),
+                        SideClass::Datagram => p.recv_bytes().await.ok(),
+                    }
+                })
+            })),
+            close_peer: Box::new(move || {
+                b_handle.close(CloseReason::Shutdown, "contract peer death");
+                drop(b_face);
+                drop(a_handle);
+            }),
+        };
+        assert_send_batch_order(&mut pair, 24).await;
+        assert_side_refusal_contract(&mut pair).await;
+        assert_side_backpressure_and_peer_death(pair, SideClass::Stream, 16 * 1024, 512).await;
+    }
 }

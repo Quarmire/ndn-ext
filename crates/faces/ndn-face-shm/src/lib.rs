@@ -26,9 +26,6 @@
 pub mod spsc;
 
 #[cfg(target_os = "linux")]
-pub mod ring_carrier;
-
-#[cfg(target_os = "linux")]
 pub mod ring_dir;
 
 /// Re-export of [`spsc::slot_size_for_mtu`] for callers that don't depend
@@ -98,26 +95,3 @@ pub use spsc::{SharedBuffer, SharedBufferReader, recv_fds, send_fds};
 /// Mutual authentication over a control socket (both ends prove the token).
 #[cfg(unix)]
 pub use spsc::{mutual_auth_client, mutual_auth_server};
-
-/// Broadcast ring (sealed): one producer, N read-only consumers, each with its own cursor. Its
-/// **datagram lane** is lossy: a reader that lags by more than the lane's slots is lapped (DropOld)
-/// and never blocks the producer or its peers. Its **stream lane** is reliable: the producer is
-/// held by its slowest live reader, a reader that holds it for 2 s is demoted (60 s doubling to
-/// 1 h, told it lost frames) and the others flow. The SHM transport for fan-out live streams (e.g.
-/// NDF Spark) and for a channel's frames between processes of a host — kernel-RO data + per-consumer
-/// registry. Linux only, as is the ring carrier.
-#[cfg(target_os = "linux")]
-pub use spsc::{
-    BroadcastReader, BroadcastWriter, RING_HOLD_FRESH, RING_HOLD_MAX, RING_LOSSY_BASE,
-    RING_LOSSY_MAX, RING_MAX_READERS, RING_READMIT_WITHIN, RING_RELAY_HOLD_MAX, RING_WATCHDOG,
-    RingAccess, RingFds, RingRole, RingTiming, STREAM_FRAME_MAX, STREAM_SLOT_SIZE, STREAM_SLOTS,
-    StreamGap, StreamItem, StreamRefusal, connect_broadcast_handoff, connect_broadcast_handoff_as,
-    serve_broadcast_handoff,
-};
-
-/// The channel ring as a face ([`ring_carrier`]).
-#[cfg(target_os = "linux")]
-pub use ring_carrier::{
-    FDS_PER_RING_PLACE, FDS_PER_RING_READER, FDS_PER_RING_WRITER, RelayView, RingBudget,
-    RingConfig, RingError, RingFace, RingSecret, RingStats,
-};

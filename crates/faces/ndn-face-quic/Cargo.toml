@@ -35,6 +35,7 @@ socket2       = "0.6"
 ring          = { workspace = true }
 
 [dev-dependencies]
+ndn-transport = { workspace = true, features = ["test-support"] }
 tokio    = { workspace = true, features = ["full"] }
 # examples/carrier_bench.rs: a self-signed certificate for the raw quinn pair it measures, and
 # `libc` for the Linux-only sampling profile (per-thread CPU timers) and the UDP_GRO switch.
