@@ -521,7 +521,8 @@ pub(crate) trait Standing {
     /// A trust context of the namespace governing `device` is held here.
     fn holds_namespace_of(&self, device: &Name) -> bool;
     /// This device holds a certificate in the namespace governing `device`:
-    /// its serving policy `own` serves the device's links.
+    /// its serving policy `own` serves the device's links. Or a recovery ended its
+    /// certificate and not its key: it looks for the computer recovered on, to ask there.
     fn is_in_namespace_of(&self, device: &Name) -> bool;
     /// A live grant covers `key` (a person this device introduced), or the
     /// person of `device` shares a collection with this device's.
@@ -1317,7 +1318,8 @@ impl Standing for Links {
 
     fn is_in_namespace_of(&self, device: &Name) -> bool {
         let judge = self.judge();
-        judge.own_role_in(&judge.namespace_of(device)).is_some()
+        let namespace = judge.namespace_of(device);
+        judge.own_role_in(&namespace).is_some() || judge.may_come_back_to(&namespace)
     }
 
     fn granted(&self, key: &KeyFingerprint, device: &Name) -> bool {

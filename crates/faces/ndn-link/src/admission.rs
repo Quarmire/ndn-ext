@@ -1693,6 +1693,16 @@ impl Judge<'_> {
         (self.own_role_in(ns).is_none() && revokes_a_ca(&ctx)).then(|| ns.clone())
     }
 
+    /// Whether this device is one of `namespace` that a recovery cut off and that can be
+    /// certified again: its own key wasn't removed.
+    pub(crate) fn may_come_back_to(&self, namespace: &Name) -> bool {
+        let removed = |key: &Name| {
+            let ctx = self.keyring().held(namespace);
+            ctx.is_none_or(|ctx| ctx.is_revoked(key))
+        };
+        self.cut_off().as_ref() == Some(namespace) && !self.own_key.as_ref().is_some_and(removed)
+    }
+
     /// The held namespace of the device that `key` is known for here: by the entry `peer`, if it
     /// has a key, or, of who dialled in, by the links there were.
     fn namespace_known_of(
@@ -4461,6 +4471,27 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A device whose certificate a recovery ended still looks for its own person's devices, and for
+    /// nobody else's; one removed doesn't, nor one that no recovery cut off.
+    #[tokio::test]
+    async fn only_a_device_cut_off_by_a_recovery_may_come_back() {
+        let a = namespace("/a", 40).await;
+        let own = "/a/member/laptop/KEY/1";
+        let recovered = || a.context().with_revocation(n("/a/CA/KEY/old"));
+        for (ctx, key, may) in [
+            (recovered(), own, true),
+            (recovered().with_revocation(n(own)), own, false),
+            (recovered(), "/b/member/laptop/KEY/1", false),
+            (a.context(), own, false),
+        ] {
+            let trust = Bare(Arc::new(keyring_with(ctx)), None, Vec::new());
+            let mut world = World::new(trust, Vec::new(), ServePolicy::Own);
+            world.own_key = Some(n(key));
+            assert_eq!(world.judge().may_come_back_to(&n("/a")), may, "{key}");
+            assert!(!world.judge().may_come_back_to(&n("/b")));
         }
     }
 

@@ -1,13 +1,17 @@
 //! wy12: after a person recovered, the devices of others reach them again by themselves.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ndn_face_quic::{LinkEndpoint, LinkHello, LinkKey, LinkTransportConfig};
+use ndn_face_quic::{Admission, LinkEndpoint, LinkHello, LinkKey, LinkTransportConfig};
 use ndn_link::Introductions;
+use ndn_link::policy::NEWS_LINKS_MAX;
 use ndn_packet::Name;
 use ndn_policy::PolicyId;
-use ndn_security::Ed25519Signer;
+use ndn_security::{Ed25519Signer, encode_cert_data};
+use ndn_transport::FaceId;
+use tokio::task::JoinSet;
 use tokio::time::sleep;
 
 use super::people::n;
@@ -397,6 +401,65 @@ async fn w1k_who_knew_only_the_lost_computer_hears_of_the_recovery() {
             .await;
         }
     }
+}
+
+/// Strangers with a certificate made up in the name of a device of hers hold every place for news on
+/// the new computer, and dial again as soon as one of them loses his. Bob still gets one, and hears.
+#[tokio::test(flavor = "multi_thread")]
+async fn wy15_strangers_in_every_place_for_news_keep_nobody_out() {
+    let w = World::new().await;
+    let (tablet, bob, _p) = before(&w, true).await;
+    bob.links.set_online(false);
+    until("away", LONG, async || !tablet.linked(bob.key)).await;
+    let new = (tablet.recovers_on_an_empty_one("tablet", &["laptop"])).await;
+    let mut strangers = JoinSet::new();
+    let held = Arc::new(AtomicUsize::new(0));
+    for i in 1..=NEWS_LINKS_MAX as u8 {
+        let (to, held) = (new.addr, Arc::clone(&held));
+        strangers.spawn(async move {
+            let name = n(&format!("/alice/member/d{i}/KEY/1"));
+            let signer = Ed25519Signer::from_seed(&[100 + i; 32], name.clone());
+            let certificate = name.append("NA").append_version(1);
+            let public = signer.public_key_bytes();
+            let certificate = encode_cert_data(&certificate, &public, &signer, 0, u64::MAX);
+            let hello = LinkHello {
+                certificates: vec![certificate.await.unwrap()],
+                ..LinkHello::default()
+            };
+            let key = LinkKey::from_signer(Arc::new(signer)).unwrap();
+            // One place is all that an address gets.
+            let at = format!("127.0.1.{i}:0").parse().unwrap();
+            let transport = LinkTransportConfig::default();
+            let from = LinkEndpoint::bind(at, Arc::new(key), &transport, false).unwrap();
+            let link = async || {
+                let mut hs = from.connect(to, None).await.ok()?;
+                hs.exchange_hello(&hello, SOON).await.ok()?;
+                hs.admit(FaceId(1), SOON, Admission::default()).await.ok()
+            };
+            loop {
+                if let Some(link) = link().await {
+                    held.fetch_add(1, Ordering::SeqCst);
+                    link.handle.closed().await;
+                    held.fetch_sub(1, Ordering::SeqCst);
+                } else {
+                    sleep(Duration::from_secs(1)).await;
+                }
+            }
+        });
+    }
+    until("they have every place", LONG, async || {
+        held.load(Ordering::SeqCst) == NEWS_LINKS_MAX
+    })
+    .await;
+    bob.links.set_online(true);
+    // His first dials find none, and after eight the computer takes none of his for a minute.
+    let within = Duration::from_secs(150);
+    until("a place", within, async || new.linked(bob.key)).await;
+    bob.hears_of_all("/alice").await;
+    until("known by its new key", LONG, async || {
+        bob.remembers(new.key)
+    })
+    .await;
 }
 
 /// The new computer has a code open while Bob, who knows it by now, dials with his name: it knows
