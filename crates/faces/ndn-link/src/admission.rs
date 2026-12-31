@@ -343,12 +343,21 @@ impl Admitted {
         ns: Name,
         introductions: Option<crate::introduce::Surface>,
     ) -> Self {
+        Self::enrolling(fingerprint, peer, Enrollment::News(ns, introductions))
+    }
+
+    /// A link that is `of` this kind and no more, whoever the peer is.
+    pub(crate) fn enrolling(
+        fingerprint: KeyFingerprint,
+        peer: Option<PeerId>,
+        of: Enrollment,
+    ) -> Self {
         Self {
             fingerprint,
             identities: Vec::new(),
             proved: Vec::new(),
             peer,
-            enrollment: Some(Enrollment::News(ns, introductions)),
+            enrollment: Some(of),
             quota: None,
             quotas: Vec::new(),
             grant: None,
@@ -1939,6 +1948,7 @@ impl Judge<'_> {
                 Admission {
                     verdict: LinkVerdict {
                         enrollment_link: Some(namespaces.clone()),
+                        ..LinkVerdict::default()
                     },
                     scope: Some(LinkScope {
                         receives: Carries::Interests,
@@ -2111,6 +2121,7 @@ impl Judge<'_> {
                         sends: Carries::Interests,
                         names: Box::new(move |name: &Name| {
                             in_enrollment(&keyring, &scoped, name, false)
+                                || is_pairing_record(&scoped[0], name)
                         }),
                         rate: ENROLLMENT_ANSWERS,
                         bandwidth: None,
@@ -3125,6 +3136,18 @@ pub(crate) fn at_ca_endpoint(keyring: &Keyring, namespaces: &[Name], name: &Name
             && ctx.admits_enrollment_links()
             && ctx.ca_endpoints().iter().any(|ca| name.has_prefix(ca))
     })
+}
+
+/// Whether `name` is that of a record of `ns`'s CA for a pairing code: a device that is offered a
+/// code over its enrollment link asks for it there, before it holds the namespace.
+#[cfg(feature = "pairing")]
+fn is_pairing_record(ns: &Name, name: &Name) -> bool {
+    ndn_pair_code::parse_hint_name(name).is_some_and(|(ca, _)| ca == ns.clone().append("CA"))
+}
+
+#[cfg(not(feature = "pairing"))]
+fn is_pairing_record(_: &Name, _: &Name) -> bool {
+    false
 }
 
 /// Whether `name` is public key material of the namespace `ns`: its trust

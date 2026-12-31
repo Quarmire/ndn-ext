@@ -492,6 +492,9 @@ impl PartialEq for Surface {
 
 impl Eq for Surface {}
 
+/// The fact of a failed dial that a device there answered, but takes no links from here for now.
+pub(crate) const HELD_OFF: &str = "held-off";
+
 impl Links {
     /// This device takes introduction links from devices it does not know,
     /// while `surface` says an offer is open ([`Introductions::open`]): links
@@ -1211,6 +1214,7 @@ impl Links {
             return Err(crate::online::offline_detail());
         }
         let mut failed: Vec<String> = Vec::new();
+        let mut held_off = false;
         let mut attempts = JoinSet::new();
         for &addr in addrs {
             match self.endpoint_for(addr) {
@@ -1231,6 +1235,13 @@ impl Links {
                         if let LinkError::UnexpectedKey { presented, .. } = &e {
                             others.push((*presented, addr));
                         }
+                        held_off |= matches!(
+                            &e,
+                            LinkError::Refused {
+                                reason: Some(CloseReason::Busy),
+                                ..
+                            }
+                        );
                         failed.push(format!("{addr}: {e}"));
                     }
                     Ok(None) => failed.push(
@@ -1244,16 +1255,21 @@ impl Links {
         };
         let outcome = tokio::time::timeout(within, handshake).await;
         attempts.abort_all();
+        // What a device there says before a handshake is a fact of its own: it is up.
+        let failure = |text: String| {
+            let detail = LinkDetail::new(code::DIAL_FAILED, text);
+            match held_off {
+                true => detail.with(HELD_OFF, "true"),
+                false => detail,
+            }
+        };
         let hs = match outcome {
             Ok(Some(hs)) => hs,
             Ok(None) => {
-                return Err(LinkDetail::new(
-                    code::DIAL_FAILED,
-                    format!(
-                        "no address linked to the device with key {key}: {}",
-                        failed.join("; ")
-                    ),
-                ));
+                return Err(failure(format!(
+                    "no address linked to the device with key {key}: {}",
+                    failed.join("; ")
+                )));
             }
             Err(_) => {
                 let answered = if failed.is_empty() {
@@ -1261,14 +1277,11 @@ impl Links {
                 } else {
                     format!(": {}; the others did not answer", failed.join("; "))
                 };
-                return Err(LinkDetail::new(
-                    code::DIAL_FAILED,
-                    format!(
-                        "no address linked to the device with key {key} within {} s ({} tried){answered}",
-                        within.as_secs_f32(),
-                        addrs.len()
-                    ),
-                ));
+                return Err(failure(format!(
+                    "no address linked to the device with key {key} within {} s ({} tried){answered}",
+                    within.as_secs_f32(),
+                    addrs.len()
+                )));
             }
         };
         self.establish(hs, Origin::Dialed(id))
@@ -1278,7 +1291,7 @@ impl Links {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! [`Links::dial_first`] on real QUIC between two [`Links`] over loopback:
     //! the party at an address is linked by whatever key its handshake
     //! proves, and the link routes only what it was dialled for.
@@ -1295,7 +1308,7 @@ mod tests {
     use super::*;
     use crate::{ConfiguredEndpoints, FaceSink, LinkSetup, LinkTrust, RelayService, Route};
 
-    fn key(seed: u8) -> LinkKey {
+    pub(crate) fn key(seed: u8) -> LinkKey {
         LinkKey::from_signer(Arc::new(Ed25519Signer::from_seed(
             &[seed; 32],
             format!("/ns/member/d{seed}/KEY/k").parse().unwrap(),
@@ -1347,7 +1360,7 @@ mod tests {
     /// The forwarder's side, remembering the link faces and the routes the
     /// links gave them.
     #[derive(Default)]
-    struct Faces {
+    pub(crate) struct Faces {
         next: AtomicU64,
         live: Mutex<Vec<FaceId>>,
         routes: Mutex<Vec<(FaceId, Route)>>,
@@ -1355,7 +1368,7 @@ mod tests {
 
     impl Faces {
         /// The prefixes routed over link faces now, sorted.
-        fn prefixes(&self) -> Vec<Name> {
+        pub(crate) fn prefixes(&self) -> Vec<Name> {
             let mut out: Vec<Name> = self
                 .routes
                 .lock()
@@ -1400,11 +1413,11 @@ mod tests {
 
     /// One device: its links, what its forwarder was given, the address it
     /// listens at (when it does) and its key; and whether it is slow.
-    struct Party {
-        links: Arc<Links>,
-        faces: Arc<Faces>,
-        addr: Option<SocketAddr>,
-        key: KeyFingerprint,
+    pub(crate) struct Party {
+        pub(crate) links: Arc<Links>,
+        pub(crate) faces: Arc<Faces>,
+        pub(crate) addr: Option<SocketAddr>,
+        pub(crate) key: KeyFingerprint,
         slow: Arc<AtomicBool>,
     }
 
@@ -1423,7 +1436,12 @@ mod tests {
 
     /// A device with key seed `seed`. `listen`: a loopback socket, taking an
     /// introduction link from a stranger while `offer_open`.
-    fn party(seed: u8, listen: bool, offer_open: bool, cancel: &CancellationToken) -> Party {
+    pub(crate) fn party(
+        seed: u8,
+        listen: bool,
+        offer_open: bool,
+        cancel: &CancellationToken,
+    ) -> Party {
         party_showing(Vec::new(), seed, listen, offer_open, cancel)
     }
 
@@ -1496,7 +1514,7 @@ mod tests {
         names
     }
 
-    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    pub(crate) async fn until(what: &str, mut done: impl FnMut() -> bool) {
         let start = Instant::now();
         while !done() {
             assert!(

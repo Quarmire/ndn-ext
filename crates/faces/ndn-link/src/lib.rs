@@ -350,6 +350,8 @@ mod grants;
 #[cfg(feature = "pairing")]
 mod hints;
 mod host;
+#[cfg(feature = "pairing")]
+mod hub;
 mod introduce;
 mod joined;
 #[cfg(feature = "collections")]
@@ -392,6 +394,8 @@ pub use hints::LinkHints;
 pub use host::{
     ConfiguredEndpoints, FaceSink, LinkTrust, OwnMembership, PathCandidate, PathSource, Route,
 };
+#[cfg(feature = "pairing")]
+pub use hub::{HubDial, HubDialled, HubLink, HubWait};
 pub use introduce::{CodePoll, CodeRequest, FirstContact, Introductions, PairingCodes};
 pub use joined::{CollectionPaths, InviterPaths, JoinedRoutes};
 #[cfg(feature = "collections")]

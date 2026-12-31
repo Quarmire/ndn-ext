@@ -17,7 +17,7 @@ use ndn_transport::{
 
 use crate::endpoint::Permit;
 use crate::key::{KeyFingerprint, LinkKey, PeerKey};
-use crate::membership::{ChannelBinding, MEMBERSHIP_EXPORTER_LABEL};
+use crate::membership::{ChannelBinding, HUB_EXPORTER_LABEL, MEMBERSHIP_EXPORTER_LABEL};
 use crate::message::{
     CloseReason, DEPARTURE, DEPARTURES_MAX, Departure, LINK_HELLO, LINK_VERDICT, LinkHello,
     LinkVerdict, MAX_MESSAGE, OBSERVED_ADDRESS, PRESENCE, Presence, REACHABILITY, Reachability,
@@ -127,6 +127,10 @@ pub struct Handshaken {
     peer_caps: bool,
     /// This side's hello did.
     our_caps: bool,
+    /// This side's verdict was told before the link was admitted ([`tell`](Self::tell)).
+    told: bool,
+    /// The peer's, where it was waited for then ([`hear`](Self::hear)).
+    heard: Option<LinkVerdict>,
 }
 
 impl Handshaken {
@@ -156,6 +160,8 @@ impl Handshaken {
             local,
             peer_caps: false,
             our_caps: false,
+            told: false,
+            heard: None,
         })
     }
 
@@ -190,9 +196,20 @@ impl Handshaken {
     /// and an empty context. Both sides of this connection compute the
     /// same value, and no other connection has it.
     pub fn channel_binding(&self) -> Result<ChannelBinding, LinkError> {
+        self.exported(MEMBERSHIP_EXPORTER_LABEL)
+    }
+
+    /// As [`channel_binding`](Self::channel_binding), under
+    /// [`HUB_EXPORTER_LABEL`](crate::HUB_EXPORTER_LABEL): what the proofs of a
+    /// Hub's code are made for.
+    pub fn hub_binding(&self) -> Result<ChannelBinding, LinkError> {
+        self.exported(HUB_EXPORTER_LABEL)
+    }
+
+    fn exported(&self, label: &[u8]) -> Result<ChannelBinding, LinkError> {
         let mut out = [0u8; 32];
         self.connection
-            .export_keying_material(&mut out, MEMBERSHIP_EXPORTER_LABEL, &[])
+            .export_keying_material(&mut out, label, &[])
             .map_err(|_| LinkError::Tls("the TLS exporter of the link is not available".into()))?;
         Ok(out)
     }
@@ -240,8 +257,47 @@ impl Handshaken {
         Ok(hello)
     }
 
+    /// Tell the peer `verdict` before this side admits the link: what it says
+    /// lets the peer go on, and what the peer says then decides what the link
+    /// carries here.
+    pub async fn tell(
+        &mut self,
+        verdict: &LinkVerdict,
+        deadline: Duration,
+    ) -> Result<(), LinkError> {
+        let wire = verdict.encode();
+        let connection = self.connection.clone();
+        let Some((send, _)) = self.control.as_mut() else {
+            return Err(no_hello());
+        };
+        let told = tokio::time::timeout(deadline, write(send, &connection, &wire)).await;
+        told.unwrap_or(Err(LinkError::Timeout))
+            .map_err(|e| self.fail(e, deadline))?;
+        self.told = true;
+        Ok(())
+    }
+
+    /// Wait for the peer's verdict before this side tells its own.
+    pub async fn hear(&mut self, deadline: Duration) -> Result<LinkVerdict, LinkError> {
+        let connection = self.connection.clone();
+        let Some((_, recv)) = self.control.as_mut() else {
+            return Err(no_hello());
+        };
+        let heard = async {
+            let theirs = read_message(recv, &connection, LINK_VERDICT).await?;
+            LinkVerdict::decode(&theirs).map_err(LinkError::Protocol)
+        };
+        let heard = tokio::time::timeout(deadline, heard).await;
+        let heard = heard
+            .unwrap_or(Err(LinkError::Timeout))
+            .map_err(|e| self.fail(e, deadline))?;
+        self.heard = Some(heard.clone());
+        Ok(heard)
+    }
+
     /// Admit the link: tell the peer (`admission.verdict`), and wait (up to
-    /// `deadline`) for it to admit the link too. The face is `id`; NDN
+    /// `deadline`) for it to admit the link too, each unless that is done
+    /// ([`tell`](Self::tell), [`hear`](Self::hear)). The face is `id`; NDN
     /// packets flow from here on, within `admission.scope` when set.
     pub async fn admit(
         mut self,
@@ -254,14 +310,17 @@ impl Handshaken {
                         NDN packets in";
             return Err(self.fail(LinkError::Protocol(text.into()), deadline));
         }
-        let (mut send, mut recv) = self
-            .control
-            .take()
-            .ok_or_else(|| LinkError::Protocol("no hello was exchanged".into()))?;
+        let (mut send, mut recv) = self.control.take().ok_or_else(no_hello)?;
         let connection = self.connection.clone();
         let ours = admission.verdict.encode();
+        let (told, heard) = (self.told, self.heard.take());
         let verdicts = async {
-            write(&mut send, &connection, &ours).await?;
+            if !told {
+                write(&mut send, &connection, &ours).await?;
+            }
+            if let Some(theirs) = heard {
+                return Ok(theirs);
+            }
             let theirs = read_message(&mut recv, &connection, LINK_VERDICT).await?;
             LinkVerdict::decode(&theirs).map_err(LinkError::Protocol)
         };
@@ -373,6 +432,10 @@ impl Handshaken {
             other => other,
         }
     }
+}
+
+fn no_hello() -> LinkError {
+    LinkError::Protocol("no hello was exchanged".into())
 }
 
 /// Write a link message. A connection the peer closed reports the peer's
@@ -1281,6 +1344,31 @@ mod tests {
     /// Whether the peer of `raw` grants it a unidirectional stream within `within`.
     async fn stream_opens(raw: &quinn::Connection, within: Duration) -> bool {
         tokio::time::timeout(within, raw.open_uni()).await.is_ok()
+    }
+
+    /// The two sides of a Hub's code: the server tells its verdict and only then hears the other's,
+    /// which comes after it was heard; each admits the link after that, and nothing is told twice.
+    #[tokio::test]
+    async fn a_verdict_can_be_told_and_heard_before_the_link_is_admitted() {
+        let (dialer, listener) = (endpoint(1, false), endpoint(2, true));
+        let (mut d, mut l) = handshaken(&dialer, &listener).await;
+        assert_eq!(d.hub_binding().unwrap(), l.hub_binding().unwrap());
+        assert_ne!(d.hub_binding().unwrap(), d.channel_binding().unwrap());
+        hellos(&mut d, &mut l, (hello(1), hello(1))).await;
+        let proves = LinkVerdict {
+            hub_proof: Some(Bytes::from_static(b"proof")),
+            ..LinkVerdict::default()
+        };
+        let offers = LinkVerdict {
+            hub_offer: Some(Bytes::from_static(b"offer")),
+            ..LinkVerdict::default()
+        };
+        l.tell(&proves, T).await.unwrap();
+        assert_eq!(d.hear(T).await.unwrap(), proves);
+        d.tell(&offers, T).await.unwrap();
+        assert_eq!(l.hear(T).await.unwrap(), offers);
+        let (d, l) = admitted(d, l, (carrying(), carrying())).await;
+        assert_eq!((d.peer_verdict, l.peer_verdict), (proves, offers));
     }
 
     #[tokio::test]

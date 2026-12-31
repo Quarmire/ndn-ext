@@ -408,6 +408,7 @@ async fn an_enrollment_link_carries_only_its_scope_and_says_so() {
         let admission = Admission {
             verdict: LinkVerdict {
                 enrollment_link: Some(vec!["/home".parse().unwrap()]),
+                ..LinkVerdict::default()
             },
             scope: Some(scope),
             ..Admission::default()

@@ -130,6 +130,8 @@ struct Trust {
     keyring: Arc<Keyring>,
     chain: Vec<Bytes>,
     ca_keys: Vec<OwnMembership>,
+    /// The certificate it knows of any key it is asked about.
+    known: Option<Certificate>,
 }
 
 impl LinkTrust for Trust {
@@ -146,7 +148,7 @@ impl LinkTrust for Trust {
         None
     }
     fn known_certificate_of_key(&self, _: &KeyFingerprint) -> Option<Certificate> {
-        None
+        self.known.clone()
     }
 }
 
@@ -221,7 +223,17 @@ struct Laptop {
     p: Participant,
     /// `/home/bob`'s CA certificate then its anchor: the issuers a device of it shows.
     issuers: Vec<Bytes>,
+    kept: Kept,
     _shutdown: ShutdownHandle,
+}
+
+/// What the laptop's host starts from again.
+#[derive(Clone)]
+struct Kept {
+    context: Arc<ndn_security::SignedTrustContext>,
+    device_key: Name,
+    /// Its certificate, the CA's and the anchor.
+    chain: Vec<Bytes>,
 }
 
 /// Asks no secret: the laptop's root is in a `file` store.
@@ -269,11 +281,22 @@ async fn laptop_with(dir: &Path, recovered: bool, cancel: &CancellationToken) ->
     .await
     .expect("namespace init")
     .persisted;
-    let pib = FilePib::open(dir, None).unwrap();
     if recovered {
         let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
         ndn_cert::asked_again::open_after_recovery(dir, &n("/home/bob"), 1, None, now).unwrap();
     }
+    let chain = [&made.device_cert, &made.ca_cert, &made.init.anchor];
+    let kept = Kept {
+        context: Arc::clone(&made.init.context),
+        device_key: made.device_key.clone(),
+        chain: chain.map(|c| c.data_wire().unwrap()).to_vec(),
+    };
+    start_laptop(dir, kept, cancel).await
+}
+
+/// The laptop's host started, over what `dir` keeps.
+async fn start_laptop(dir: &Path, kept: Kept, cancel: &CancellationToken) -> Laptop {
+    let pib = FilePib::open(dir, None).unwrap();
     let cfg = CaHostConfig {
         identity: n("/home/bob/CA"),
         prefix: n("/home/bob"),
@@ -298,7 +321,7 @@ async fn laptop_with(dir: &Path, recovered: bool, cancel: &CancellationToken) ->
         .start(&engine, cancel.child_token())
         .expect("CA starts");
     let keyring = Arc::new(Keyring::new());
-    keyring.adopt(Arc::clone(&made.init.context)).unwrap();
+    keyring.adopt(Arc::clone(&kept.context)).unwrap();
     let ca_keys: Vec<OwnMembership> = host
         .own_membership()
         .map(|m| OwnMembership {
@@ -308,12 +331,9 @@ async fn laptop_with(dir: &Path, recovered: bool, cancel: &CancellationToken) ->
         })
         .into_iter()
         .collect();
-    let chain: Vec<Bytes> = [&made.device_cert, &made.ca_cert, &made.init.anchor]
-        .iter()
-        .map(|c| c.data_wire().unwrap())
-        .collect();
+    let chain = kept.chain.clone();
     let issuers = chain[1..].to_vec();
-    let signer = pib.get_signer(&made.device_key).unwrap();
+    let signer = pib.get_signer(&kept.device_key).unwrap();
     let key: Arc<dyn LinkKeySource> = Arc::new(LinkKey::from_signer(signer).unwrap());
     let links = links(
         &engine,
@@ -322,6 +342,7 @@ async fn laptop_with(dir: &Path, recovered: bool, cancel: &CancellationToken) ->
             keyring,
             chain,
             ca_keys,
+            known: None,
         },
         Some(loopback()),
         cancel,
@@ -343,6 +364,7 @@ async fn laptop_with(dir: &Path, recovered: bool, cancel: &CancellationToken) ->
         links,
         p,
         issuers,
+        kept,
         _shutdown: shutdown,
     }
 }
@@ -374,12 +396,19 @@ async fn joiner_with(
     cancel: &CancellationToken,
 ) -> Phone {
     let (engine, shutdown, mgr) = engine_with(profile).await;
-    let keys = SecurityManager::new();
-    let link_key = keys
-        .generate_ed25519(n("/phone/link/KEY/1"))
-        .expect("a link key");
-    let key: Arc<dyn LinkKeySource> =
-        Arc::new(LinkKey::from_signer(keys.get_signer_sync(&link_key).unwrap()).unwrap());
+    // It keeps its link key: what it asked for by a link that broke is still its own.
+    let kept = dir.join("link-key");
+    let seed: [u8; 32] = match std::fs::read(&kept) {
+        Ok(seed) => seed.try_into().unwrap(),
+        Err(_) => {
+            let mut seed = [0; 32];
+            getrandom::getrandom(&mut seed).unwrap();
+            std::fs::write(&kept, seed).unwrap();
+            seed
+        }
+    };
+    let link_key = ndn_security::Ed25519Signer::from_seed(&seed, n("/phone/link/KEY/1"));
+    let key: Arc<dyn LinkKeySource> = Arc::new(LinkKey::from_signer(Arc::new(link_key)).unwrap());
     let (links, bound) = links(
         &engine,
         key,
@@ -387,6 +416,7 @@ async fn joiner_with(
             keyring: Arc::clone(mgr.keyring()),
             chain: Vec::new(),
             ca_keys: Vec::new(),
+            known: None,
         },
         bind,
         cancel,
@@ -623,6 +653,7 @@ async fn relay_of(
             keyring: Arc::clone(node.p.keyring()),
             chain,
             ca_keys: Vec::new(),
+            known: None,
         },
         Some(bind),
         cancel,
@@ -1117,4 +1148,508 @@ async fn a_member_paired_over_real_links_holds_the_person_key_when_join_returns(
     );
     drop(enc);
     cancel.cancel();
+}
+
+/// What a server's links are to its join, as a daemon's: the link it was offered the code over.
+/// With `false` the server never says that it has its certificate.
+struct ServerLinks<'a>(&'a Arc<Links>, &'a ndn_link::HubDialled, bool);
+
+impl ndn_namespace::pair::join::HubLinks for ServerLinks<'_> {
+    fn link_fingerprint(&self) -> Option<[u8; 32]> {
+        self.0.key_fingerprint().map(|key| key.0)
+    }
+
+    fn enrolled(&self) {
+        if self.2 {
+            self.0.identities_changed();
+            self.1.enrolled();
+        }
+    }
+
+    fn ended<'a>(&'a self) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {
+            self.1.link.closed().await;
+        })
+    }
+}
+
+type Refused = ndn_cert::report::TrustRefusal;
+
+/// The server's side of becoming a Hub, from its code on.
+async fn waits_as_hub(
+    server: &Phone,
+    mut waits: ndn_link::HubWait,
+    cancel: &CancellationToken,
+) -> Option<Result<Joined, Refused>> {
+    let dialled = waits.dialled().await?;
+    Some(joins(server, &dialled, true, cancel).await)
+}
+
+async fn joins(
+    server: &Phone,
+    dialled: &ndn_link::HubDialled,
+    says_so: bool,
+    cancel: &CancellationToken,
+) -> Result<Joined, Refused> {
+    let hint = ndn_pair_code::hint_prefix(&dialled.namespace.clone().append("CA"));
+    server.p.engine().transit().add(&hint, || {});
+    let links = ServerLinks(&server.links, dialled, says_so);
+    let code = std::str::from_utf8(&dialled.offer).unwrap();
+    let key = dialled.key.0;
+    ndn_namespace::pair::join::join_offered(
+        &server.p,
+        &server.vault,
+        &links,
+        &dialled.namespace,
+        code,
+        key,
+        cancel,
+    )
+    .await
+}
+
+/// The laptop's side: the person pasted the server's code and said yes. `meant` is the link key
+/// the offer is for.
+async fn makes_a_hub(
+    laptop: &Laptop,
+    device: &str,
+    (key, addr): (KeyFingerprint, SocketAddr),
+    secret: ndn_pair_code::HubSecret,
+    meant: KeyFingerprint,
+) -> Result<ndn_cert::approval::ApprovalRecord, String> {
+    makes_a_hub_within(laptop, device, (key, addr), secret, meant, None).await
+}
+
+/// [`makes_a_hub`], by an offer that is over after `within` seconds.
+async fn makes_a_hub_within(
+    laptop: &Laptop,
+    device: &str,
+    (key, addr): (KeyFingerprint, SocketAddr),
+    secret: ndn_pair_code::HubSecret,
+    meant: KeyFingerprint,
+    within: Option<u64>,
+) -> Result<ndn_cert::approval::ApprovalRecord, String> {
+    let own = laptop.links.key_fingerprint().unwrap();
+    let pairing = laptop.host.pairing();
+    let offer = pairing.offer(device, meant.0, own.0, "bob").await;
+    let mut offer = offer.map_err(|e| format!("{e:?}"))?;
+    if let Some(within) = within {
+        offer.until = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() + within;
+    }
+    let dial = ndn_link::HubDial {
+        key,
+        secret,
+        addrs: vec![addr],
+        namespace: n("/home/bob"),
+        offer: Bytes::from(offer.code.clone()),
+    };
+    let link = laptop
+        .links
+        .dial_hub(dial, Duration::from_secs(10), |_| ())
+        .await;
+    let link = link.map_err(|e| format!("{e:?}"))?;
+    let let_in = pairing.let_in(&offer, "bob", link.ended()).await;
+    let_in.map_err(|e| format!("{e:?}"))
+}
+
+fn hub_secret() -> ndn_pair_code::HubSecret {
+    let mut secret = [0; 16];
+    getrandom::getrandom(&mut secret).unwrap();
+    ndn_pair_code::HubSecret::new(secret)
+}
+
+/// hs1: a server that waits by its code is dialled by the laptop, which can't be reached from
+/// there, and both prove the code. The server asks to be let in over that very link and is,
+/// though nobody confirms six digits: the person said yes before it was dialled. The code it was
+/// offered is used then, and the server is a node of the namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_becomes_a_hub_by_its_code() {
+    let cancel = CancellationToken::new();
+    common::log_to_file();
+    let (laptop_dir, server_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let laptop = laptop(laptop_dir.path(), &cancel).await;
+    let server = joiner(server_dir.path(), Some(loopback()), &cancel).await;
+    let (key, secret) = (server.links.key_fingerprint().unwrap(), hub_secret());
+    let waits = server.links.wait_as_hub(secret.clone(), WITHIN);
+    let at = (key, server.bound.unwrap());
+    let both = async {
+        tokio::join!(
+            waits_as_hub(&server, waits, &cancel),
+            makes_a_hub(&laptop, "hub", at, secret, key)
+        )
+    };
+    let (joined, let_in) = tokio::time::timeout(WITHIN, both).await.expect("in time");
+    match joined {
+        Some(Ok(Joined::Enrolled { identity, .. })) => {
+            assert_eq!(identity, n("/home/bob/node/hub"));
+        }
+        other => panic!("the server is no node: {other:?}"),
+    }
+    assert!(let_in.unwrap().endpoints.is_empty(), "it says no addresses");
+    assert!(!laptop.host.pairing().code_open_for(&n("/home/bob")));
+    cancel.cancel();
+}
+
+const WITHIN: Duration = Duration::from_secs(60);
+
+/// hs11: whoever else asks by what the server was offered, by another link key, is denied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offer_lets_in_the_server_it_was_made_for_alone() {
+    let cancel = CancellationToken::new();
+    common::log_to_file();
+    let (laptop_dir, server_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let laptop = laptop(laptop_dir.path(), &cancel).await;
+    let server = joiner(server_dir.path(), Some(loopback()), &cancel).await;
+    let (key, secret) = (server.links.key_fingerprint().unwrap(), hub_secret());
+    let waits = server.links.wait_as_hub(secret.clone(), WITHIN);
+    let at = (key, server.bound.unwrap());
+    let both = async {
+        tokio::join!(
+            waits_as_hub(&server, waits, &cancel),
+            makes_a_hub(&laptop, "hub", at, secret, KeyFingerprint([0x77; 32]))
+        )
+    };
+    let (joined, let_in) = tokio::time::timeout(WITHIN, both).await.expect("in time");
+    assert!(let_in.is_err(), "{let_in:?}");
+    assert!(matches!(joined, Some(Err(_))), "{joined:?}");
+    cancel.cancel();
+}
+
+/// The laptop made `role`'s code of `/home/bob` and sends it over a link it says is for
+/// `namespace`: what the server's join says, and whether it holds the context then.
+async fn offered(role: Role, namespace: &str) -> (Refused, bool) {
+    let cancel = CancellationToken::new();
+    let (laptop_dir, server_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let laptop = laptop(laptop_dir.path(), &cancel).await;
+    let server = joiner(server_dir.path(), Some(loopback()), &cancel).await;
+    let own = LinkHints::new(Arc::clone(&laptop.links)).hint();
+    let request = PairRequest {
+        role: Some(role),
+        device: Some("hub".into()),
+        own,
+        ..PairRequest::default()
+    };
+    let made = laptop
+        .host
+        .pairing()
+        .make(&request, &SystemResolver)
+        .await
+        .unwrap();
+    let secret = hub_secret();
+    let waits = server.links.wait_as_hub(secret.clone(), WITHIN);
+    let dial = ndn_link::HubDial {
+        key: server.links.key_fingerprint().unwrap(),
+        secret,
+        addrs: vec![server.bound.unwrap()],
+        namespace: n(namespace),
+        offer: Bytes::from(made.code.clone()),
+    };
+    let dials = async {
+        let link = laptop.links.dial_hub(dial, WITHIN, |_| ()).await.unwrap();
+        // It ends with the server's join, though nobody here closes it.
+        assert!(!link.ended().await);
+    };
+    let both = async { tokio::join!(waits_as_hub(&server, waits, &cancel), dials) };
+    let (joined, ()) = tokio::time::timeout(WITHIN, both)
+        .await
+        .expect("the link ends");
+    let held = !server
+        .p
+        .keyring()
+        .contexts()
+        .iter()
+        .all(|c| c.namespace().is_empty());
+    let left = async {
+        while !server.links.report().links.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let gone = tokio::time::timeout(Duration::from_secs(5), left).await;
+    gone.expect("no link is left");
+    cancel.cancel();
+    (joined.unwrap().unwrap_err(), held)
+}
+
+/// A server is let in as a node alone, by an offer of the namespace its link is for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_takes_no_offer_for_another_role_or_namespace() {
+    use ndn_cert::report::code;
+    let (member, held) = offered(Role::Member, "/home/bob").await;
+    assert!(member.is(code::INVITE_FOR_ANOTHER_ROLE), "{member:?}");
+    assert!(!held, "nothing is adopted");
+    let (other, held) = offered(Role::Node, "/home/ann").await;
+    assert!(other.is(code::PAIR_CODE_UNREADABLE), "{other:?}");
+    assert!(!held, "nothing is adopted");
+}
+
+/// The key in the code is one that a recovery ended: nothing is dialled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_with_an_ended_key_isn_t_dialled() {
+    let cancel = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    let server = joiner(dir.path(), Some(loopback()), &cancel).await;
+    let (engine, _shutdown, _) = engine().await;
+    let keys = SecurityManager::new();
+    let ended = keys
+        .generate_ed25519(n("/home/bob/node/hub/KEY/1"))
+        .unwrap();
+    let signer = keys.get_signer_sync(&ended).unwrap();
+    let certificate = Certificate {
+        name: Arc::new(ended.clone().append("CA").append("1")),
+        public_key: signer.public_key().unwrap(),
+        valid_from: 0,
+        valid_until: u64::MAX,
+        issuer: None,
+        signed_region: None,
+        sig_value: None,
+        sig_type: ndn_packet::SignatureType::SignatureEd25519,
+    };
+    let context = ndn_security::SignedTrustContext::hierarchical(n("/home/bob"))
+        .with_version(2)
+        .with_revocation(ended);
+    let keyring = Arc::new(Keyring::new());
+    keyring.adopt(Arc::new(context)).unwrap();
+    let trust = Trust {
+        keyring,
+        chain: Vec::new(),
+        ca_keys: Vec::new(),
+        known: Some(certificate),
+    };
+    let own = keys.generate_ed25519(n("/desk/KEY/1")).unwrap();
+    let own = LinkKey::from_signer(keys.get_signer_sync(&own).unwrap()).unwrap();
+    let (desk, _) = links(&engine, Arc::new(own), trust, None, &cancel);
+    let secret = hub_secret();
+    let mut waits = server
+        .links
+        .wait_as_hub(secret.clone(), Duration::from_secs(2));
+    let dial = ndn_link::HubDial {
+        key: server.links.key_fingerprint().unwrap(),
+        secret,
+        addrs: vec![server.bound.unwrap()],
+        namespace: n("/home/bob"),
+        offer: Bytes::from_static(b"a code"),
+    };
+    let refused = desk.dial_hub(dial, WITHIN, |_| ()).await.err().unwrap();
+    assert_eq!(refused.code, "key-revoked", "{refused:?}");
+    assert!(waits.dialled().await.is_none(), "it wasn't dialled");
+    cancel.cancel();
+}
+
+/// A server that says it has its certificate and never asked for one isn't taken for the Hub
+/// that has the name already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_never_asked_doesn_t_pass_for_an_older_hub() {
+    let cancel = CancellationToken::new();
+    let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let laptop = laptop(dirs[0].path(), &cancel).await;
+    for (dir, asks) in [(&dirs[1], true), (&dirs[2], false)] {
+        let server = joiner(dir.path(), Some(loopback()), &cancel).await;
+        let (key, secret) = (server.links.key_fingerprint().unwrap(), hub_secret());
+        let mut waits = server.links.wait_as_hub(secret.clone(), WITHIN);
+        let its_side = async {
+            match asks {
+                true => {
+                    let joined = waits_as_hub(&server, waits, &cancel).await;
+                    assert!(matches!(joined, Some(Ok(_))), "{joined:?}");
+                }
+                false => waits.dialled().await.unwrap().enrolled(),
+            }
+        };
+        let at = (key, server.bound.unwrap());
+        let both = async { tokio::join!(its_side, makes_a_hub(&laptop, "hub", at, secret, key)) };
+        let ((), let_in) = tokio::time::timeout(WITHIN, both).await.expect("in time");
+        assert_eq!(let_in.is_ok(), asks, "{let_in:?}");
+    }
+    cancel.cancel();
+}
+
+/// A server that holds the link open and never asks, or is let in and never says that it has its
+/// certificate, isn't waited for beyond the offer's end and a little.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_goes_no_further_isn_t_waited_for_without_end() {
+    let cancel = CancellationToken::new();
+    let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let laptop = laptop(dirs[0].path(), &cancel).await;
+    for (dir, asks) in [(&dirs[1], false), (&dirs[2], true)] {
+        let server = joiner(dir.path(), Some(loopback()), &cancel).await;
+        let (key, secret) = (server.links.key_fingerprint().unwrap(), hub_secret());
+        let mut waits = server.links.wait_as_hub(secret.clone(), WITHIN);
+        let its_side = async {
+            let dialled = waits.dialled().await.unwrap();
+            if asks {
+                let joined = joins(&server, &dialled, false, &cancel).await;
+                assert!(joined.is_ok(), "{joined:?}");
+            }
+            dialled
+        };
+        let device = format!("hub-{asks}");
+        let at = (key, server.bound.unwrap());
+        let makes = makes_a_hub_within(&laptop, &device, at, secret, key, Some(5));
+        let both = async { tokio::join!(its_side, makes) };
+        let ended = tokio::time::timeout(Duration::from_secs(30), both).await;
+        let (_dialled, let_in) = ended.expect("the wait ends");
+        assert!(let_in.is_err(), "{let_in:?}");
+    }
+    cancel.cancel();
+}
+
+/// How far a server has come to be a Hub, as either side's disk or links show it.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// The server waits, and is dialled.
+    Dialled,
+    /// It holds the person's trust context.
+    Adopted,
+    /// The CA has its request.
+    Asked,
+    /// The request is approved.
+    Approved,
+    /// Its certificate is made.
+    Issued,
+    /// It has its certificate.
+    Stored,
+}
+
+impl Step {
+    const ALL: [Step; 6] = [
+        Step::Dialled,
+        Step::Adopted,
+        Step::Asked,
+        Step::Approved,
+        Step::Issued,
+        Step::Stored,
+    ];
+
+    fn reached(self, laptop: &Laptop, server: &Phone, identity: &Name) -> bool {
+        use ndn_cert::approval::ApprovalState::Approved;
+        let records = laptop.host.approvals().unwrap().records();
+        let of_it = |r: &&ndn_cert::approval::ApprovalRecord| {
+            r.key_name.starts_with(&format!("{identity}/"))
+        };
+        let state = records.iter().find(of_it).map(|r| &r.state);
+        match self {
+            Step::Dialled => !server.links.report().links.is_empty(),
+            Step::Adopted => server.p.held_context(&n("/home/bob")).is_some(),
+            Step::Asked => state.is_some(),
+            Step::Approved => matches!(state, Some(Approved { .. })),
+            Step::Issued => matches!(
+                state,
+                Some(Approved {
+                    issued: Some(_),
+                    ..
+                })
+            ),
+            Step::Stored => is_node(server, identity),
+        }
+    }
+}
+
+/// Whether the server keeps a certificate as `identity`: it is that person's Hub.
+fn is_node(server: &Phone, identity: &Name) -> bool {
+    let keys = server.vault.keys().unwrap();
+    let mut keys = keys.iter().filter(|key| key.has_prefix(identity));
+    keys.any(|key| matches!(server.vault.issued_certificate(key), Ok(Some(_))))
+}
+
+/// A server's host started, over what `dir` keeps.
+async fn start_server(dir: &Path, cancel: &CancellationToken) -> Phone {
+    let server = joiner(dir, Some(loopback()), cancel).await;
+    let store = PibContextStore::new(&server.vault.root);
+    let stored = ndn_namespace::ContextStore::stored_contexts(&store);
+    for stored in stored.unwrap_or_default() {
+        server
+            .p
+            .keyring()
+            .adopt(Arc::new(stored.read.unwrap().0))
+            .unwrap();
+    }
+    server
+}
+
+/// hs7: either side is killed as each step is reached, and starts again from its disk. The other
+/// notices by itself. The server is then the person's Hub, or becomes it by a new code: nothing
+/// that was left behind is in the way.
+async fn killed_at_every_step(laptop_dies: bool) {
+    let all = CancellationToken::new();
+    common::log_to_file();
+    let laptop_dir = tempfile::tempdir().unwrap();
+    let mut of_laptop = all.child_token();
+    let mut laptop = laptop(laptop_dir.path(), &of_laptop).await;
+    for step in Step::ALL {
+        eprintln!("killed when {step:?}, the laptop: {laptop_dies}");
+        let device = format!("hub-{step:?}").to_lowercase();
+        let identity = n("/home/bob/node").append(&device);
+        let server_dir = tempfile::tempdir().unwrap();
+        let mut of_server = all.child_token();
+        let mut server = start_server(server_dir.path(), &of_server).await;
+        let (key, secret) = (server.links.key_fingerprint().unwrap(), hub_secret());
+        let waits = server.links.wait_as_hub(secret.clone(), WITHIN);
+        let at = (key, server.bound.unwrap());
+        {
+            let reached = async {
+                while !step.reached(&laptop, &server, &identity) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let joins = waits_as_hub(&server, waits, &of_server);
+            let lets_in = makes_a_hub(&laptop, &device, at, secret, key);
+            let run = async {
+                // The one killed goes no further; the other comes to its end.
+                if laptop_dies {
+                    let dies = async {
+                        tokio::select! { _ = lets_in => (), () = reached => () }
+                        of_laptop.cancel();
+                    };
+                    let (joined, ()) = tokio::join!(joins, dies);
+                    eprintln!("the server says {joined:?}");
+                } else {
+                    let dies = async {
+                        tokio::select! { _ = joins => (), () = reached => () }
+                        of_server.cancel();
+                    };
+                    let (let_in, ()) = tokio::join!(lets_in, dies);
+                    eprintln!("the laptop says {let_in:?}");
+                }
+            };
+            let ended = tokio::time::timeout(WITHIN, run).await;
+            ended.unwrap_or_else(|_| panic!("{step:?}: the other never noticed"));
+        }
+        if laptop_dies {
+            of_laptop = all.child_token();
+            laptop = start_laptop(laptop_dir.path(), laptop.kept.clone(), &of_laptop).await;
+        } else {
+            of_server = all.child_token();
+            server = start_server(server_dir.path(), &of_server).await;
+        }
+        if is_node(&server, &identity) {
+            continue;
+        }
+        let (key, secret) = (server.links.key_fingerprint().unwrap(), hub_secret());
+        let waits = server.links.wait_as_hub(secret.clone(), WITHIN);
+        let at = (key, server.bound.unwrap());
+        let both = async {
+            tokio::join!(
+                waits_as_hub(&server, waits, &of_server),
+                makes_a_hub(&laptop, &device, at, secret, key)
+            )
+        };
+        let (joined, let_in) = tokio::time::timeout(WITHIN, both).await.expect("in time");
+        assert!(
+            matches!(joined, Some(Ok(Joined::Enrolled { .. }))),
+            "{step:?}: {joined:?}"
+        );
+        assert!(let_in.is_ok(), "{step:?}: {let_in:?}");
+        assert!(is_node(&server, &identity));
+    }
+    all.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_killed_at_every_step_becomes_a_hub_all_the_same() {
+    killed_at_every_step(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_laptop_killed_at_every_step_makes_the_server_a_hub_all_the_same() {
+    killed_at_every_step(true).await;
 }

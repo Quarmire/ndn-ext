@@ -101,8 +101,8 @@ pub use link::{
     Admission, DATAGRAM_FLOOR, Direction, Handshaken, Link, LinkError, LinkFace, LinkHandle,
 };
 pub use membership::{
-    BINDING_LABEL, ChannelBinding, MEMBERSHIP, MEMBERSHIP_EXPORTER_LABEL, MEMBERSHIPS_MAX,
-    Membership, binding_transcript,
+    BINDING_LABEL, ChannelBinding, HUB_EXPORTER_LABEL, MEMBERSHIP, MEMBERSHIP_EXPORTER_LABEL,
+    MEMBERSHIPS_MAX, Membership, binding_transcript,
 };
 pub use message::{
     CHANNEL_CAPS_V1, CloseReason, DEPARTURES_MAX, Departure, FOLLOW_DEPTH_MAX, FOLLOW_SPACE_MAX,

@@ -35,6 +35,9 @@ const MEMBERSHIP_BINDING: u64 = 0x045E;
 /// §7.5), with an empty context.
 pub const MEMBERSHIP_EXPORTER_LABEL: &[u8] = b"EXPORTER-ndn-link/1 membership";
 
+/// The label of the value a Hub's code is proved for, on one connection.
+pub const HUB_EXPORTER_LABEL: &[u8] = b"EXPORTER-ndn-link/1 hub";
+
 /// The fixed label a binding transcript starts with (21 ASCII bytes and a
 /// zero byte).
 pub const BINDING_LABEL: &[u8] = b"ndn-link/1 membership\0";

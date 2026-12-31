@@ -172,6 +172,12 @@ pub struct Links {
     /// The dials that ask who has a key nobody here knows.
     #[cfg(feature = "collections")]
     pub(crate) asked: Mutex<HashMap<PeerId, crate::anew::Asked>>,
+    /// The codes of servers: this device's own while it waits to become a Hub, and those it dials.
+    #[cfg(feature = "pairing")]
+    pub(crate) hubs: Mutex<crate::hub::Hubs>,
+    /// What a proof is checked against while no code is open here.
+    #[cfg(feature = "pairing")]
+    pub(crate) no_hub_secret: [u8; 16],
     /// The peers a code's dial added whose link was closed to be made again
     /// because this device came to hold their namespace: the party that
     /// answers the redial must show a certificate of it
@@ -255,6 +261,14 @@ impl Links {
             first_contacts: Mutex::new(HashMap::new()),
             #[cfg(feature = "collections")]
             asked: Mutex::default(),
+            #[cfg(feature = "pairing")]
+            hubs: Mutex::default(),
+            #[cfg(feature = "pairing")]
+            no_hub_secret: {
+                let mut secret = [0; 16];
+                getrandom::getrandom(&mut secret).expect("the system's random source");
+                secret
+            },
             relinked: Mutex::new(HashSet::new()),
             hinted: Mutex::default(),
             states: LinkStates::default(),
@@ -1003,9 +1017,23 @@ impl Links {
         let asks = matches!(origin, Origin::Dialed(id) if self.asked.lock().contains_key(&id));
         #[cfg(not(feature = "collections"))]
         let asks = false;
+        // A server is told who dials it once it has proved its code.
+        #[cfg(feature = "pairing")]
+        let hub_proof = match origin {
+            Origin::Dialed(id) => self.hub_proof(&hs, id).transpose(),
+            _ => None,
+        };
+        #[cfg(not(feature = "pairing"))]
+        let hub_proof: Option<Result<bytes::Bytes, LinkError>> = None;
+        let hub_proof = match hub_proof {
+            None => None,
+            Some(Ok(proof)) => Some(proof),
+            Some(Err(e)) => return Err(e.into()),
+        };
         let enrolling = match origin {
             Origin::Dialed(id) => {
-                asks || self.first_contacts.lock().contains_key(&id)
+                asks || hub_proof.is_some()
+                    || self.first_contacts.lock().contains_key(&id)
                     || self.peers.get(id).is_some_and(|p| {
                         let judge = self.judge();
                         p.key.is_none()
@@ -1032,6 +1060,7 @@ impl Links {
             (
                 LinkHello {
                     direct_path: session,
+                    hub_proof,
                     ..LinkHello::default()
                 },
                 Vec::new(),
@@ -1121,8 +1150,28 @@ impl Links {
                 channel,
             });
         }
+        // On a direct path the binding is no secret of the connection's, and no code is proved there.
+        #[cfg(feature = "pairing")]
+        let mut by_code = match direct {
+            Some(_) => None,
+            None => match self.hub_half(&mut hs, &theirs, dialed).await {
+                Ok(half) => half,
+                Err(crate::hub::HubStop::Link(e)) => return Err(e.into()),
+                Err(crate::hub::HubStop::Refuse(refusal)) => {
+                    return Err(refuse(hs, refusal.reason, refusal.detail));
+                }
+            },
+        };
+        #[cfg(feature = "pairing")]
+        let proved = by_code.as_mut().and_then(|half| half.admitted.take());
+        #[cfg(not(feature = "pairing"))]
+        let proved: Option<crate::admission::Admitted> = None;
         let judge = self.judge();
-        let mut admitted = match judge.decide(hs.peer_key(), &theirs, &channel, dialed).await {
+        let decided = match proved {
+            Some(admitted) => Ok(admitted),
+            None => judge.decide(hs.peer_key(), &theirs, &channel, dialed).await,
+        };
+        let mut admitted = match decided {
             Ok(a) => a,
             Err(refusal) => match self.introduction_link(&refusal, peer_fp, origin) {
                 Some(a) => a,
@@ -1258,6 +1307,10 @@ impl Links {
         }
         if let Some(scope) = &mut admission.scope {
             scope.counts = Some(Arc::clone(&self.scope_counts));
+        }
+        #[cfg(feature = "pairing")]
+        if let Some(half) = &mut by_code {
+            admission.verdict.hub_offer = half.offer.take();
         }
         let terms = judge.terms(&admitted);
         let by_key = judge.rests_on_key(&admitted);
@@ -1458,6 +1511,16 @@ impl Links {
                 return Err(lost(NotLinked::refused_here(reason, why)));
             }
         };
+        #[cfg(feature = "pairing")]
+        if let Some((waits, namespace, offer)) = by_code.and_then(|half| half.waits) {
+            // If whoever waited has gone, the link ends with what was to be told.
+            let _ = waits.send(crate::hub::HubDialled {
+                key: peer_fp,
+                namespace,
+                offer,
+                link: handle.clone(),
+            });
+        }
         // The joiner's routes, after the face is in the forwarder: the routes
         // the set owes this path now are decided and given under the table's
         // lock, so a change of the set that came before or during the

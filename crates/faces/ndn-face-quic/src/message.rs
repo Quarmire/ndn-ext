@@ -65,6 +65,7 @@ use crate::membership::{MEMBERSHIP, Membership};
 pub(crate) const LINK_HELLO: u64 = 0x0450;
 const LINK_VERSION: u64 = 0x0451;
 pub(crate) const LINK_VERDICT: u64 = 0x0452;
+const HUB_OFFER: u64 = 0x0453;
 const ENROLLMENT_LINK: u64 = 0x0454;
 pub(crate) const OBSERVED_ADDRESS: u64 = 0x0458;
 const DIRECT_PATH: u64 = 0x045A;
@@ -76,6 +77,8 @@ pub(crate) const PRESENCE: u64 = 0x0446;
 const PRESENT_DEVICE: u64 = 0x0448;
 const KEY_DIGEST: u64 = 0x044A;
 pub(crate) const DEPARTURE: u64 = 0x044C;
+/// What proves that the sender has the code of a server that waits to become a Hub.
+const HUB_PROOF: u64 = 0x046E;
 /// The hello's `ChannelCaps`: one octet, a bit set.
 pub(crate) const CHANNEL_CAPS: u64 = 0x044E;
 
@@ -149,6 +152,10 @@ pub struct LinkHello {
     /// predates the field. Only a link whose two hellos both have the bit
     /// carries channel frames.
     pub channel_caps: u8,
+    /// `Some`: the sender has the code of the server it dialled, which waits to become a Hub, and
+    /// this proves it for this connection. Of whatever length it came: what is wrong is judged as
+    /// a wrong proof is, and tells the sender nothing.
+    pub hub_proof: Option<Bytes>,
 }
 
 impl Default for LinkHello {
@@ -159,6 +166,7 @@ impl Default for LinkHello {
             follows: Vec::new(),
             direct_path: None,
             channel_caps: CHANNEL_CAPS_V1 | ROUTES_MANY_GROUPS,
+            hub_proof: None,
         }
     }
 }
@@ -262,6 +270,9 @@ impl LinkHello {
                 w.write_tlv(DIRECT_PATH, session);
             }
             w.write_tlv(CHANNEL_CAPS, &[self.channel_caps]);
+            if let Some(proof) = &self.hub_proof {
+                w.write_tlv(HUB_PROOF, proof);
+            }
         });
         w.finish()
     }
@@ -273,6 +284,7 @@ impl LinkHello {
         let mut follows: Vec<Name> = Vec::new();
         let mut direct_path = None;
         let mut channel_caps = 0;
+        let mut hub_proof = None;
         let mut version = None;
         let mut cur = value;
         while !cur.is_empty() {
@@ -331,6 +343,7 @@ impl LinkHello {
                         ));
                     }
                 },
+                HUB_PROOF => hub_proof = Some(Bytes::copy_from_slice(&cur[start..end])),
                 t if skippable(t) => {}
                 t => return Err(format!("unknown critical field {t:#x} in the link hello")),
             }
@@ -343,6 +356,7 @@ impl LinkHello {
                 follows,
                 direct_path,
                 channel_caps,
+                hub_proof,
             }),
             Some(v) => Err(format!(
                 "the peer speaks link protocol version {v}; this device speaks version \
@@ -354,7 +368,7 @@ impl LinkHello {
 }
 
 /// The second link message: the sender admitted the link.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct LinkVerdict {
     /// `Some`: the sender admitted the link only as an enrollment link,
     /// which carries the receiver's enrollment in these namespaces (their
@@ -362,6 +376,22 @@ pub struct LinkVerdict {
     /// receiver links again holding a certificate. Never empty: an empty
     /// list is a malformed verdict. `None`: a full link.
     pub enrollment_link: Option<Vec<Name>>,
+    /// `Some`: the sender is the server whose code the receiver's hello proved, and this proves
+    /// that it has it too.
+    pub hub_proof: Option<Bytes>,
+    /// What the device that dialled tells the server once that has proved itself: the pairing
+    /// code by which it becomes the person's Hub. Never sent before, nor to anybody else.
+    pub hub_offer: Option<Bytes>,
+}
+
+impl std::fmt::Debug for LinkVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkVerdict")
+            .field("enrollment_link", &self.enrollment_link)
+            .field("hub_proof", &self.hub_proof)
+            .field("hub_offer", &self.hub_offer.as_ref().map(|_| "<secret>"))
+            .finish()
+    }
 }
 
 impl LinkVerdict {
@@ -374,6 +404,12 @@ impl LinkVerdict {
                         w.write_raw(&ns.encode_to_tlv());
                     }
                 });
+            }
+            if let Some(proof) = &self.hub_proof {
+                w.write_tlv(HUB_PROOF, proof);
+            }
+            if let Some(offer) = &self.hub_offer {
+                w.write_tlv(HUB_OFFER, offer);
             }
         });
         w.finish()
@@ -409,6 +445,8 @@ impl LinkVerdict {
                     }
                     verdict.enrollment_link = Some(namespaces);
                 }
+                HUB_PROOF => verdict.hub_proof = Some(Bytes::copy_from_slice(&cur[start..end])),
+                HUB_OFFER => verdict.hub_offer = Some(Bytes::copy_from_slice(&cur[start..end])),
                 t if skippable(t) => {}
                 t => return Err(format!("unknown critical field {t:#x} in the link verdict")),
             }
@@ -872,6 +910,7 @@ mod tests {
                     "/b/c/32=sync/y/z".parse().unwrap(),
                 ],
                 channel_caps: 0,
+                hub_proof: Some(Bytes::from_static(&[9; 32])),
             },
             LinkHello {
                 follows: vec!["/a/32=sync/x".parse().unwrap()],
@@ -1140,6 +1179,12 @@ mod tests {
             LinkVerdict::default(),
             LinkVerdict {
                 enrollment_link: Some(vec!["/home".parse().unwrap(), "/work/lab".parse().unwrap()]),
+                ..LinkVerdict::default()
+            },
+            LinkVerdict {
+                hub_proof: Some(Bytes::from_static(&[7; 32])),
+                hub_offer: Some(Bytes::from_static(b"a code")),
+                ..LinkVerdict::default()
             },
         ] {
             let wire = verdict.encode();
