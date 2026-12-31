@@ -1483,9 +1483,10 @@ impl Links {
         // A person is told of a departure by a full link only: what a peer says
         // on an enrollment, introduction or departure link is not heard, and a
         // grant link tells the returning person of the marks it holds (an
-        // entry that ended while they were away). It is also the only link
-        // that gets the joiner's routes.
-        let full = kind == PathKind::Link && enrolling.is_empty() && admitted.enrollment.is_none();
+        // entry that ended while they were away). Non-enrollment direct paths
+        // get the joiner's routes too, without becoming `full` links.
+        let routable_joined = enrolling.is_empty() && admitted.enrollment.is_none();
+        let full = kind == PathKind::Link && routable_joined;
         let registration = Registration {
             fingerprint: admitted.fingerprint,
             peer: admitted.peer,
@@ -1525,6 +1526,7 @@ impl Links {
                 routes: routes.clone(),
                 relay,
                 full,
+                routable_joined,
                 joined: Vec::new(),
             },
         };

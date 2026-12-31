@@ -70,9 +70,12 @@ pub(crate) struct LinkPath {
     /// current by [`LinkTable::reroute_relays`].
     pub(crate) relay: Option<RelayRoutes>,
     /// A full link: a path of kind [`PathKind::Link`] that is no enrollment,
-    /// introduction or departure link. Only a full link gets the joiner's
-    /// routes.
+    /// introduction or departure link.
     pub(crate) full: bool,
+    /// A non-enrollment path (link or direct path): neither side admitted it
+    /// as an enrollment, introduction, news or departure link. Only such a
+    /// path gets the joiner's routes ([`LinkTable::reroute_joined`]).
+    pub(crate) routable_joined: bool,
     /// The prefixes of the joiner's routes ([`LinkTable::reroute_joined`])
     /// this path's face got, and no other route of it is among them.
     pub(crate) joined: Vec<Name>,
@@ -1343,7 +1346,7 @@ impl LinkTable {
                 let wanted = joined.wanted(fingerprint, &p.identities);
                 let cost = joined.cost(&p.identities);
                 let path = &mut p.path;
-                let routed = path.full && path.kind == PathKind::Link && !path.handle.is_closed();
+                let routed = path.routable_joined && !path.handle.is_closed();
                 let now: Vec<Name> = if routed {
                     wanted
                         .iter()
@@ -1527,6 +1530,7 @@ mod tests {
                     routes: routes.collect(),
                     relay: None,
                     full: kind == PathKind::Link,
+                    routable_joined: true,
                     joined: Vec::new(),
                 },
                 terms: vec![Terms::default(); identities.len()],
@@ -1871,5 +1875,167 @@ mod tests {
         ] {
             assert!(text.contains(must), "`{must}` is not in: {text}");
         }
+    }
+
+    fn device_of(ns: &str, role: ndn_cert::roles::Role, dev: &str) -> Identity {
+        let device = n(&format!("{ns}/{}/{dev}", role.as_str()));
+        Identity {
+            namespace: n(ns),
+            version: 1,
+            device: device.clone(),
+            role,
+            certificates: vec![n(&format!("{device}/KEY/k/CA/v=1"))],
+            served: None,
+            lapses: None,
+        }
+    }
+
+    fn own_bob() -> JoinedSet {
+        JoinedSet::of_collections(crate::joined::CollectionPaths {
+            joined: Vec::new(),
+            own: Some((n("/ann"), vec![n("/bob")])),
+        })
+    }
+
+    /// A non-enrollment direct path to one's own Admin or Member device gets
+    /// `CollectionPaths::own` and loses it when the identity is dropped or the
+    /// path closes.
+    #[tokio::test]
+    async fn a_direct_path_to_own_admin_or_member_gets_own_collection_routes_and_loses_them() {
+        use ndn_cert::roles::Role;
+        for role in [Role::Admin, Role::Member] {
+            let mut wire = Wire::new();
+            let table = LinkTable::default();
+            let reg = wire
+                .path(PathKind::Direct, vec![device_of("/ann", role, "desk")])
+                .await;
+            let face = reg.path.face;
+            let handle = reg.path.handle.clone();
+            let _up = put(&table, reg);
+
+            let mut added = Vec::new();
+            table.reroute_joined(Some(own_bob()), |c| {
+                if c.face == face {
+                    added.extend(c.added.iter().map(|r| r.prefix.clone()));
+                }
+            });
+            assert_eq!(added, vec![n("/bob")], "{role:?} direct path gets /bob");
+
+            // Dropping the identity removes the route on the next reroute.
+            let revoking = Arc::new(
+                SignedTrustContext::hierarchical(n("/ann"))
+                    .with_version(2)
+                    .with_revocation(n(&format!("/ann/{}/desk/KEY/k", role.as_str()))),
+            );
+            let _ = table.close_revoked(&revoking);
+            let mut removed = Vec::new();
+            table.reroute_joined(None, |c| {
+                if c.face == face {
+                    removed.extend(c.removed.clone());
+                }
+            });
+            assert_eq!(
+                removed,
+                vec![n("/bob")],
+                "{role:?} loses /bob on drop_identities"
+            );
+            assert!(handle.is_closed());
+        }
+
+        // Closing the direct path without dropping identities also removes /bob.
+        let mut wire = Wire::new();
+        let table = LinkTable::default();
+        let reg = wire
+            .path(
+                PathKind::Direct,
+                vec![device_of("/ann", Role::Admin, "desk")],
+            )
+            .await;
+        let face = reg.path.face;
+        let handle = reg.path.handle.clone();
+        let _up = put(&table, reg);
+        let mut added = Vec::new();
+        table.reroute_joined(Some(own_bob()), |c| {
+            if c.face == face {
+                added.extend(c.added.iter().map(|r| r.prefix.clone()));
+            }
+        });
+        assert_eq!(added, vec![n("/bob")]);
+        handle.close(CloseReason::Released, "done");
+        let mut removed = Vec::new();
+        table.reroute_joined(None, |c| {
+            if c.face == face {
+                removed.extend(c.removed.clone());
+            }
+        });
+        assert_eq!(removed, vec![n("/bob")], "loses /bob on close");
+    }
+
+    /// A direct path to a Node or Guest device, or an enrollment direct path,
+    /// gets no `CollectionPaths::own` routes.
+    #[tokio::test]
+    async fn a_direct_path_to_node_or_guest_gets_no_own_collection_routes() {
+        use ndn_cert::roles::Role;
+        for role in [Role::Node, Role::Guest] {
+            let mut wire = Wire::new();
+            let table = LinkTable::default();
+            let reg = wire
+                .path(PathKind::Direct, vec![device_of("/ann", role, "box")])
+                .await;
+            let _up = put(&table, reg);
+            let mut added = Vec::new();
+            table.reroute_joined(Some(own_bob()), |c| {
+                added.extend(c.added.iter().map(|r| r.prefix.clone()));
+            });
+            assert!(added.is_empty(), "{role:?} direct path must get no /bob");
+        }
+
+        // An enrollment direct path gets no joined routes even for Admin.
+        let mut wire = Wire::new();
+        let table = LinkTable::default();
+        let mut reg = wire
+            .path(
+                PathKind::Direct,
+                vec![device_of("/ann", Role::Admin, "desk")],
+            )
+            .await;
+        reg.enrolling = vec![n("/ann")];
+        reg.path.routable_joined = false;
+        let _up = put(&table, reg);
+        let mut added = Vec::new();
+        table.reroute_joined(Some(own_bob()), |c| {
+            added.extend(c.added.iter().map(|r| r.prefix.clone()));
+        });
+        assert!(added.is_empty(), "enrollment direct path must get no /bob");
+    }
+
+    /// `path.full` stays `false` on `PathKind::Direct`: `persons_links` and
+    /// `add_routes` are unchanged.
+    #[tokio::test]
+    async fn direct_path_keeps_full_false_for_persons_links_and_add_routes() {
+        use ndn_cert::roles::Role;
+        let mut wire = Wire::new();
+        let table = LinkTable::default();
+        let reg = wire
+            .path(
+                PathKind::Direct,
+                vec![device_of("/ann", Role::Admin, "desk")],
+            )
+            .await;
+        assert!(!reg.path.full, "direct path is never full");
+        let _up = put(&table, reg);
+        #[cfg(feature = "collections")]
+        assert!(
+            table.persons_links().is_empty(),
+            "persons_links excludes direct paths"
+        );
+        let extra = vec![Route {
+            prefix: n("/extra"),
+            cost: 0,
+        }];
+        let mut applied = Vec::new();
+        table.add_routes(&PHONE, &extra, true, |f, r| applied.push((f, r.to_vec())));
+        table.add_routes(&PHONE, &extra, false, |f, r| applied.push((f, r.to_vec())));
+        assert!(applied.is_empty(), "add_routes excludes direct paths");
     }
 }
