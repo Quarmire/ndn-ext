@@ -3304,23 +3304,41 @@ impl Transport for SpscFace {
     }
 
     /// Whether the lane of `class` toward the app has a free slot: what `forward_side_from` reads
-    /// first. A lane the app has not opened has nothing to wait for.
+    /// first. A lane the app has not opened, or one already closed/corrupted (which refuses
+    /// `Closed`, not `Full`), has nothing to wait for.
     fn side_room(&self, class: SideClass) -> bool {
         match self.lane_for(class) {
-            Ok((lane, _)) => lane.has_room_e2a(),
+            Ok((lane, _)) => lane.closed_reason().is_some() || lane.has_room_e2a(),
             Err(_) => true,
         }
     }
 
     /// [`side_room`](Self::side_room) for this frame, with the refusals `forward_side_from`
-    /// makes first: a frame it refuses another way (an NDN packet, one over the lane's slot) is
-    /// no frame to wait for a free slot for, since waiting would end in the same refusal, later.
-    /// A slot takes any frame that fits it, so a free slot is room.
+    /// makes first: a frame it refuses another way (an NDN packet, one over the lane's slot, or a
+    /// closed lane) is no frame to wait for a free slot for, since waiting would end in the same
+    /// refusal, later. A slot takes any frame that fits it, so a free slot is room.
     fn side_room_for(&self, frame: &[u8], class: SideClass) -> bool {
         match self.lane_for(class) {
-            Ok((lane, max)) => Self::check_frame(frame, max).is_err() || lane.has_room_e2a(),
+            Ok((lane, max)) => {
+                lane.closed_reason().is_some()
+                    || Self::check_frame(frame, max).is_err()
+                    || lane.has_room_e2a()
+            }
             Err(_) => true,
         }
+    }
+
+    /// Event-driven wait for room in the channel lane toward the app via its `RoomPipe`.
+    /// Cancel-safe (delegates to [`await_room`]).
+    async fn side_room_ready(&self, class: SideClass, needed: usize) -> Option<()> {
+        let Ok((lane, max)) = self.lane_for(class) else {
+            return Some(());
+        };
+        if needed > max || lane.closed_reason().is_some() {
+            return Some(());
+        }
+        let _ = lane.wait_room_e2a().await;
+        Some(())
     }
 
     /// The stream lane is read apart from the NDN ring: the forwarder holds a stream frame
@@ -3353,6 +3371,11 @@ impl Transport for SpscFace {
     /// drops the send, or the app's process ends (`Closed`, with the reason).
     async fn send_bytes(&self, pkt: Bytes) -> Result<(), FaceError> {
         self.send_flagged(&pkt, 0).await
+    }
+
+    /// Push a whole batch under one push lock, one atomic tail advance, and one wakeup.
+    async fn send_batch(&self, wires: &[Bytes]) -> Result<(), FaceError> {
+        SpscFace::send_batch(self, wires).await
     }
 }
 

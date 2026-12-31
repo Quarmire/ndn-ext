@@ -402,6 +402,8 @@ pub(crate) struct SideCarrier {
     /// queue's lock when `forward_side` queued nothing.
     queued_octets: AtomicUsize,
     wake: tokio::sync::Notify,
+    /// Notified whenever the stream queue drains octets or the carrier closes/narrows.
+    room_notify: tokio::sync::Notify,
     /// The peer is granted no stream until the scope carries.
     narrow: AtomicBool,
     /// The scope was seen to carry while `narrow`.
@@ -451,6 +453,7 @@ impl SideCarrier {
             queue: Mutex::new(Queue::default()),
             queued_octets: AtomicUsize::new(0),
             wake: tokio::sync::Notify::new(),
+            room_notify: tokio::sync::Notify::new(),
             narrow: AtomicBool::new(false),
             widened: tokio::sync::Notify::new(),
             stall_ms: AtomicU64::new(STREAM_STALL.as_millis() as u64),
@@ -597,6 +600,48 @@ impl SideCarrier {
             .quota
             .as_ref()
             .is_none_or(|quota| quota.would_admit(Flow::Tx, len))
+    }
+
+    /// Event-driven wait for stream queue room for `needed` octets; datagrams and
+    /// quota-only blocks have no drain notification and return `None` so callers
+    /// use bounded backoff.
+    pub(crate) async fn room_ready(&self, class: SideClass, needed: usize) -> Option<()> {
+        if class != SideClass::Stream {
+            return None;
+        }
+        let need_octets = needed.saturating_add(4);
+        if need_octets > STREAM_QUEUE_MAX {
+            return Some(());
+        }
+        loop {
+            let notified = self.room_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.carrying() || self.is_closed() {
+                return Some(());
+            }
+            let queue_fits = self
+                .queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .octets
+                + need_octets
+                <= STREAM_QUEUE_MAX;
+            if queue_fits {
+                if self
+                    .quota
+                    .as_ref()
+                    .is_some_and(|q| !q.would_admit(Flow::Tx, needed))
+                {
+                    return None;
+                }
+                return Some(());
+            }
+            tokio::select! {
+                () = notified => {}
+                _ = self.connection.closed() => return Some(()),
+            }
+        }
     }
 
     /// Octets waiting in the connection's datagram send buffer, by the connection's own count
@@ -851,6 +896,8 @@ impl SideCarrier {
                 queue.frames.clear();
                 queue.octets = 0;
                 self.queued_octets.store(0, Ordering::Release);
+                drop(queue);
+                self.room_notify.notify_waiters();
                 bump(&self.counters.refused);
                 return Err(SideRefused::NotCarried);
             }
@@ -872,12 +919,15 @@ impl SideCarrier {
             if batch.is_empty() {
                 return Ok(());
             }
+            self.room_notify.notify_waiters();
             if let Err(e) = self.write_frames(stream, batch).await {
                 // The stream is gone: what was queued for it goes with it.
                 let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
                 queue.frames.clear();
                 queue.octets = 0;
                 self.queued_octets.store(0, Ordering::Release);
+                drop(queue);
+                self.room_notify.notify_waiters();
                 return Err(e);
             }
         }
@@ -1087,7 +1137,10 @@ async fn side_writer(side: Arc<SideCarrier>) {
     loop {
         tokio::select! {
             () = side.wake.notified() => {}
-            _ = side.connection.closed() => return,
+            _ = side.connection.closed() => {
+                side.room_notify.notify_waiters();
+                return;
+            }
         }
         let mut stream = side.stream_tx.lock().await;
         if let Err(e) = side.write_queued(&mut stream).await {

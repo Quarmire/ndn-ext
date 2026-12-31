@@ -453,6 +453,14 @@ impl Transport for Faulted {
         self.inner.send_batch(wires).await
     }
 
+    async fn send_batch_with_source(
+        &self,
+        wires: &[Bytes],
+        source: FaceId,
+    ) -> Result<(), FaceError> {
+        self.inner.send_batch_with_source(wires, source).await
+    }
+
     async fn send_bytes_with_source(&self, wire: Bytes, source: FaceId) -> Result<(), FaceError> {
         self.inner.send_bytes_with_source(wire, source).await
     }
@@ -499,6 +507,9 @@ impl Transport for Faulted {
     }
     fn side_room_for(&self, frame: &[u8], class: ndn_transport::SideClass) -> bool {
         self.inner.side_room_for(frame, class)
+    }
+    async fn side_room_ready(&self, class: ndn_transport::SideClass, needed: usize) -> Option<()> {
+        self.inner.side_room_ready(class, needed).await
     }
     fn side_stream_lane(&self) -> bool {
         self.inner.side_stream_lane()

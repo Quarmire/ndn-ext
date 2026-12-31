@@ -279,3 +279,66 @@ async fn a_shm_face_has_no_more_trust_than_its_requester() {
         assert_eq!(got, trust, "for {from:?}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_requests_from_same_connection_create_only_one_face() {
+    let f = Arc::new(Forwarder::with(1).await);
+    let faces = ShmFaces::new(32);
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let f = Arc::clone(&f);
+        let faces = Arc::clone(&faces);
+        let barrier = Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            f.ask(&faces, 1).await
+        }));
+    }
+    let mut ok = 0usize;
+    let mut taken = 0usize;
+    for task in tasks {
+        match task.await.unwrap() {
+            Ok(_) => ok += 1,
+            Err(ProvisionError::Taken(_)) => taken += 1,
+            Err(other) => panic!("unexpected refusal: {:?}", refused::<()>(Err(other))),
+        }
+    }
+    assert_eq!(ok, 1, "one connection must get at most one SHM face");
+    assert_eq!(taken, 7);
+    assert_eq!(f.shm_faces(), 1);
+    assert_eq!(faces.holders(), [FaceId(1)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_requests_cannot_exceed_faces_max() {
+    let f = Arc::new(Forwarder::with(12).await);
+    let faces = ShmFaces::new(3);
+    let barrier = Arc::new(tokio::sync::Barrier::new(12));
+    let mut tasks = Vec::new();
+    for program in 1..=12u64 {
+        let f = Arc::clone(&f);
+        let faces = Arc::clone(&faces);
+        let barrier = Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            f.ask(&faces, program).await
+        }));
+    }
+    let mut ok = 0usize;
+    let mut full = 0usize;
+    for task in tasks {
+        match task.await.unwrap() {
+            Ok(_) => ok += 1,
+            Err(ProvisionError::Full(_)) => full += 1,
+            Err(other) => panic!("unexpected refusal: {:?}", refused::<()>(Err(other))),
+        }
+    }
+    assert_eq!(
+        ok, 3,
+        "global faces_max must never be exceeded under concurrency"
+    );
+    assert_eq!(full, 9);
+    assert_eq!(f.shm_faces(), 3);
+    assert_eq!(faces.holders().len(), 3);
+}

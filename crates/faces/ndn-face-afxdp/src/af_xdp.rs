@@ -27,7 +27,7 @@ use bytes::Bytes;
 use tokio::sync::{Mutex as TokioMutex, mpsc};
 use xdpilone::{IfInfo, Socket, SocketConfig, Umem, UmemConfig};
 
-use ndn_transport::{FaceError, FaceId, FaceKind, Transport};
+use ndn_transport::{FaceError, FaceId, FaceKind, SIDE_MARKER, SideClass, SideRefused, Transport};
 
 use ndn_face::NDN_ETHERTYPE;
 use ndn_face::l2::af_packet::MacAddr;
@@ -131,14 +131,25 @@ impl AfXdpFace {
     }
 }
 
-impl Drop for AfXdpFace {
-    fn drop(&mut self) {
-        // Signal the io-thread, then join so it can flush queued TX frames
-        // (it does a final drain on cancel) before the UMEM/socket tear down.
-        self.cancel.store(true, Ordering::Relaxed);
+impl AfXdpFace {
+    /// Signal the io-thread to flush queued TX frames and wait synchronously
+    /// for teardown. Call from a blocking context when deterministic cleanup
+    /// before return is needed; dropping `AfXdpFace` signals shutdown without
+    /// blocking an async runtime worker thread.
+    pub fn shutdown(mut self) {
+        self.cancel.store(true, Ordering::Release);
         if let Some(h) = self.io.take() {
             let _ = h.join();
         }
+    }
+}
+
+impl Drop for AfXdpFace {
+    fn drop(&mut self) {
+        // Signal the io-thread without blocking the caller (often a Tokio
+        // worker dropping an `Arc<Face>`): the thread exits after its brief
+        // drain and releases the UMEM/XSK/BPF resources on its own.
+        self.cancel.store(true, Ordering::Release);
     }
 }
 
@@ -163,6 +174,37 @@ impl Transport for AfXdpFace {
         Some(self.mtu)
     }
 
+    fn side_frame_max(&self) -> usize {
+        self.mtu
+    }
+
+    fn side_carries(&self, class: SideClass) -> bool {
+        class == SideClass::Datagram
+    }
+
+    fn side_room(&self, class: SideClass) -> bool {
+        class != SideClass::Datagram || self.tx.capacity() > 0
+    }
+
+    fn forward_side(&self, frame: Bytes, class: SideClass) -> Result<(), SideRefused> {
+        if class != SideClass::Datagram {
+            return Err(SideRefused::NotCarried);
+        }
+        if frame.first() != Some(&SIDE_MARKER) {
+            return Err(SideRefused::Malformed);
+        }
+        if frame.len() > self.mtu {
+            return Err(SideRefused::TooLarge {
+                size: frame.len(),
+                max: self.mtu,
+            });
+        }
+        self.tx.try_send(frame).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => SideRefused::Full,
+            mpsc::error::TrySendError::Closed(_) => SideRefused::Closed,
+        })
+    }
+
     async fn recv_bytes(&self) -> Result<Bytes, FaceError> {
         let mut rx = self.rx.lock().await;
         rx.recv().await.ok_or(FaceError::Closed)
@@ -170,6 +212,16 @@ impl Transport for AfXdpFace {
 
     async fn send_bytes(&self, pkt: Bytes) -> Result<(), FaceError> {
         self.tx.send(pkt).await.map_err(|_| FaceError::Closed)
+    }
+
+    async fn send_batch(&self, wires: &[Bytes]) -> Result<(), FaceError> {
+        for pkt in wires {
+            self.tx
+                .send(pkt.clone())
+                .await
+                .map_err(|_| FaceError::Closed)?;
+        }
+        Ok(())
     }
 }
 
@@ -359,11 +411,16 @@ impl IoState {
         cq.release();
     }
 
-    /// Transmit queued payloads, prepending the Ethernet header into a free
-    /// UMEM frame. Returns whether anything was submitted.
+    /// Transmit queued payloads in one batched TX ring commit, prepending the
+    /// Ethernet header into free UMEM frames. Returns whether anything was
+    /// submitted.
     fn drain_tx(&mut self, tx_rx: &mut mpsc::Receiver<Bytes>) -> bool {
-        let mut sent = false;
-        while let Ok(pkt) = tx_rx.try_recv() {
+        const TX_BATCH: usize = 64;
+        let mut descs = Vec::with_capacity(TX_BATCH);
+        while descs.len() < TX_BATCH {
+            let Ok(pkt) = tx_rx.try_recv() else {
+                break;
+            };
             let Some(base) = self.free_tx.pop() else {
                 break; // no free TX frame; drop (Phase A)
             };
@@ -377,20 +434,28 @@ impl IoState {
                 std::ptr::copy_nonoverlapping(self.eth_hdr.as_ptr(), dst, ETH_HDR);
                 std::ptr::copy_nonoverlapping(pkt.as_ptr(), dst.add(ETH_HDR), pkt.len());
             }
-            let desc = xdpilone::xdp::XdpDesc {
+            descs.push(xdpilone::xdp::XdpDesc {
                 addr: base,
                 len: total as u32,
                 options: 0,
-            };
-            let mut wtx = self.tx.transmit(1);
-            wtx.insert(std::iter::once(desc));
+            });
+        }
+        if descs.is_empty() {
+            return false;
+        }
+        let inserted = {
+            let mut wtx = self.tx.transmit(descs.len() as u32);
+            let inserted = wtx.insert(descs.iter().copied());
             wtx.commit();
-            sent = true;
+            inserted
+        };
+        for unused in &descs[inserted as usize..] {
+            self.free_tx.push(unused.addr);
         }
         if self.tx.needs_wakeup() {
             self.tx.wake();
         }
-        sent
+        inserted > 0
     }
 }
 

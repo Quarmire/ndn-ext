@@ -1214,6 +1214,10 @@ impl Transport for LinkFace {
         self.side.room_for(frame.len(), class)
     }
 
+    async fn side_room_ready(&self, class: SideClass, needed: usize) -> Option<()> {
+        self.side.room_ready(class, needed).await
+    }
+
     /// The channel stream's frames come through [`recv_side_stream`](Self::recv_side_stream),
     /// not `recv_bytes`, on a link that can carry them.
     fn side_stream_lane(&self) -> bool {

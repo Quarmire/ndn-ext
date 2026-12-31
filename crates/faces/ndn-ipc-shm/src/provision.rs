@@ -27,14 +27,62 @@ const FETCHED_WITHIN: Duration = Duration::from_secs(10);
 /// Says whether a face is made for the socket face that asks, and if not, why.
 pub type Judge = Arc<dyn Fn(FaceId) -> Result<(), String> + Send + Sync>;
 
+/// Active and in-flight SHM face reservations guarded by one mutex so
+/// concurrent `faces/create shm://` requests cannot race per-connection
+/// uniqueness or the global `faces_max` bound.
+#[derive(Default)]
+struct State {
+    /// Per requesting socket face: `None` while a provision is in flight,
+    /// `Some(token)` once registered on the engine (pruned once cancelled).
+    made: HashMap<FaceId, Option<CancellationToken>>,
+    /// Number of provisions currently in flight (before registration on the
+    /// engine), counted toward `faces_max`.
+    in_flight: usize,
+}
+
+impl State {
+    fn prune(&mut self) {
+        self.made
+            .retain(|_, slot| slot.as_ref().is_none_or(|face| !face.is_cancelled()));
+    }
+}
+
+/// RAII reservation of one SHM face slot; rolls back on error or drop.
+struct Reservation<'a> {
+    faces: &'a ShmFaces,
+    from: Option<FaceId>,
+    committed: bool,
+}
+
+impl Reservation<'_> {
+    fn commit(mut self, gone: CancellationToken) {
+        let mut st = self.faces.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight = st.in_flight.saturating_sub(1);
+        if let Some(from) = self.from {
+            st.made.insert(from, Some(gone));
+        }
+        self.committed = true;
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut st = self.faces.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.in_flight = st.in_flight.saturating_sub(1);
+            if let Some(from) = self.from {
+                st.made.remove(&from);
+            }
+        }
+    }
+}
+
 /// Makes `shm://` faces for the programs that ask: one for each connection, and at most so many on
 /// the forwarder. One that nobody fetches within 10 s is removed.
 pub struct ShmFaces {
     faces_max: usize,
     judge: Option<Judge>,
-    /// By the socket face it was made for, the token of the shared-memory face: cancelled once that
-    /// is gone.
-    made: Mutex<HashMap<FaceId, CancellationToken>>,
+    state: Mutex<State>,
 }
 
 impl ShmFaces {
@@ -53,40 +101,62 @@ impl ShmFaces {
         Arc::new(ShmFaces {
             faces_max,
             judge,
-            made: Mutex::default(),
+            state: Mutex::default(),
         })
     }
 
     /// The socket faces that have a shared-memory face now.
     pub fn holders(&self) -> Vec<FaceId> {
-        let mut made = self.made.lock().unwrap();
-        made.retain(|_, face| !face.is_cancelled());
-        made.keys().copied().collect()
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.prune();
+        st.made
+            .iter()
+            .filter_map(|(face, slot)| slot.as_ref().map(|_| *face))
+            .collect()
     }
 
-    /// Whether `req` may have a face, but for its token.
-    fn may(&self, req: &ProvisionRequest<'_>) -> Result<(), ProvisionError> {
-        if let Some(from) = req.source_face {
-            if self.holders().contains(&from) {
+    /// Atomically check per-connection uniqueness and `faces_max`, reserving a
+    /// slot until [`Reservation::commit`] or drop.
+    fn reserve(&self, req: &ProvisionRequest<'_>) -> Result<Reservation<'_>, ProvisionError> {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.prune();
+            if let Some(from) = req.source_face
+                && st.made.contains_key(&from)
+            {
                 return Err(ProvisionError::Taken(
                     "this connection has its shared memory already: use that, or connect again"
                         .into(),
                 ));
             }
-            if let Some(judge) = &self.judge {
-                judge(from).map_err(ProvisionError::Full)?;
+            let live = req
+                .engine
+                .faces()
+                .face_entries()
+                .iter()
+                .filter(|(_, k)| *k == FaceKind::Shm)
+                .count();
+            if live + st.in_flight >= self.faces_max {
+                return Err(ProvisionError::Full(format!(
+                    "this forwarder has its {} shared-memory connections: close a program that \
+                     uses it, then try again",
+                    self.faces_max
+                )));
+            }
+            st.in_flight += 1;
+            if let Some(from) = req.source_face {
+                st.made.insert(from, None);
             }
         }
-        let all = req.engine.faces().face_entries();
-        let now = all.iter().filter(|(_, k)| *k == FaceKind::Shm).count();
-        if now >= self.faces_max {
-            return Err(ProvisionError::Full(format!(
-                "this forwarder has its {} shared-memory connections: close a program that uses \
-                 it, then try again",
-                self.faces_max
-            )));
+        let guard = Reservation {
+            faces: self,
+            from: req.source_face,
+            committed: false,
+        };
+        if let (Some(from), Some(judge)) = (req.source_face, &self.judge) {
+            judge(from).map_err(ProvisionError::Full)?;
         }
-        Ok(())
+        Ok(guard)
     }
 }
 
@@ -108,7 +178,7 @@ impl FaceProvisioner for ShmFaces {
                     .into(),
             )
         })?;
-        self.may(&req)?;
+        let reservation = self.reserve(&req)?;
 
         let engine = req.engine;
         let face_id = engine.faces().alloc_id();
@@ -143,9 +213,7 @@ impl FaceProvisioner for ShmFaces {
             None => engine.add_face(face, CancellationToken::new()),
         }
         let gone = ends_with(engine, face_id);
-        if let Some(from) = req.source_face {
-            self.made.lock().unwrap().insert(from, gone.clone());
-        }
+        reservation.commit(gone.clone());
         let handover = Handover {
             listener,
             path: Socket(path),

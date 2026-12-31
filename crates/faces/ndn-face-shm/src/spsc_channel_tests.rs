@@ -806,3 +806,60 @@ async fn the_handoff_hands_over_the_lanes_when_the_face_has_them() {
         std::fs::remove_file(&path).ok();
     }
 }
+
+#[tokio::test]
+async fn transport_send_batch_and_side_room_ready_work_over_erased_face() {
+    let (spsc, handle) = channel_pair(110, 16, 256);
+    assert!(handle.open_channel());
+    let face = std::sync::Arc::new(ndn_transport::Face::from_transport(spsc));
+
+    // Verify Face::send_batch routes through SpscFace::send_batch for full batches.
+    let batch: Vec<Bytes> = (0u8..12)
+        .map(|i| Bytes::from(vec![0x05, 0x02, 0xBB, i]))
+        .collect();
+    face.send_batch(&batch, Some(FaceId(3))).await.unwrap();
+    for expected in &batch {
+        assert_eq!(handle.recv_bytes().await.as_ref(), Some(expected));
+    }
+
+    // Fill the stream lane completely, then confirm side_room_ready wakes via RoomPipe.
+    for i in 0..STREAM_LANE_CAPACITY {
+        face.forward_side(marked(60, i as u8), SideClass::Stream)
+            .unwrap();
+    }
+    assert!(!face.side_room(SideClass::Stream));
+
+    let sample = marked(60, 0);
+    let waiter = {
+        let face = std::sync::Arc::clone(&face);
+        let len = sample.len();
+        tokio::spawn(async move { face.side_room_ready(SideClass::Stream, len).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    assert!(handle.recv_stream().await.is_some());
+    let woke = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+        .await
+        .expect("side_room_ready must wake via RoomPipe")
+        .unwrap();
+    assert_eq!(woke, Some(()));
+    assert!(face.side_room(SideClass::Stream));
+
+    // Re-fill and drop the peer handle: side_room_ready must wake on PeerGone
+    // and side_room_for must report true so callers hit Closed instead of stalling.
+    face.forward_side(marked(60, 99), SideClass::Stream)
+        .unwrap();
+    assert!(!face.side_room_for(&sample, SideClass::Stream));
+    let waiter = {
+        let face = std::sync::Arc::clone(&face);
+        let len = sample.len();
+        tokio::spawn(async move { face.side_room_ready(SideClass::Stream, len).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    drop(handle);
+    let woke = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+        .await
+        .expect("peer death must wake side_room_ready")
+        .unwrap();
+    assert_eq!(woke, Some(()));
+    assert!(face.side_room_for(&sample, SideClass::Stream));
+}
