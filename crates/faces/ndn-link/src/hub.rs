@@ -523,14 +523,23 @@ mod tests {
         seed: u8,
         shown: impl FnOnce(&Handshaken) -> Option<Bytes>,
     ) -> Seen {
+        let proof = |hs: &Handshaken| LinkHello {
+            hub_proof: shown(hs),
+            ..LinkHello::default()
+        };
+        stranger_with(server, seed, proof).await
+    }
+
+    async fn stranger_with(
+        server: &Party,
+        seed: u8,
+        hello: impl FnOnce(&Handshaken) -> LinkHello,
+    ) -> Seen {
         let key = Arc::new(key(seed));
         let at = "127.0.0.1:0".parse().unwrap();
         let from = LinkEndpoint::bind(at, key, &LinkTransportConfig::default(), false).unwrap();
         let mut hs = from.connect(server.addr.unwrap(), None).await.unwrap();
-        let hello = LinkHello {
-            hub_proof: shown(&hs),
-            ..LinkHello::default()
-        };
+        let hello = hello(&hs);
         let (theirs, end) = match hs.exchange_hello(&hello, T).await {
             Ok(theirs) => (Some(theirs), hs.hear(T).await.map(|_| ())),
             Err(e) => (None, Err(e)),
@@ -595,6 +604,12 @@ mod tests {
         seen.push(stranger(&server, 40, |_| Some(Bytes::from_static(b"short"))).await);
         seen.push(stranger(&server, 40, made(9, HubSide::Dials)).await);
         seen.push(stranger(&server, 40, made(2, HubSide::Waits)).await);
+        // Somebody who looks for a person where the server is now: it knows nobody.
+        let looks = |_: &Handshaken| LinkHello {
+            line_proofs: vec![[7; 32]],
+            ..LinkHello::default()
+        };
+        seen.push(stranger_with(&server, 40, looks).await);
         for (hello, reason, text) in &seen {
             assert!(hello.as_ref().is_none_or(|h| *h == LinkHello::default()));
             assert_eq!(*reason, Some(CloseReason::Unrecognized));

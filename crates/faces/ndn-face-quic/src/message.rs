@@ -79,6 +79,10 @@ const KEY_DIGEST: u64 = 0x044A;
 pub(crate) const DEPARTURE: u64 = 0x044C;
 /// What proves that the sender has the code of a server that waits to become a Hub.
 const HUB_PROOF: u64 = 0x046E;
+/// What shows that the sender knows a person's trust context: ndn-link's second block.
+const LINE_PROOFS: u64 = 0x0900;
+/// How many proofs of a trust context a hello has at most; a receiver passes over the rest.
+pub const LINE_PROOFS_MAX: usize = 4;
 /// The hello's `ChannelCaps`: one octet, a bit set.
 pub(crate) const CHANNEL_CAPS: u64 = 0x044E;
 
@@ -156,6 +160,10 @@ pub struct LinkHello {
     /// this proves it for this connection. Of whatever length it came: what is wrong is judged as
     /// a wrong proof is, and tells the sender nothing.
     pub hub_proof: Option<Bytes>,
+    /// For versions the sender holds of the trust context of the person it looks for, what shows
+    /// that to whoever holds one of them too, for this connection alone; nobody else can tell
+    /// whom the sender looks for. At most [`LINE_PROOFS_MAX`].
+    pub line_proofs: Vec<[u8; 32]>,
 }
 
 impl Default for LinkHello {
@@ -167,6 +175,7 @@ impl Default for LinkHello {
             direct_path: None,
             channel_caps: CHANNEL_CAPS_V1 | ROUTES_MANY_GROUPS,
             hub_proof: None,
+            line_proofs: Vec::new(),
         }
     }
 }
@@ -273,6 +282,10 @@ impl LinkHello {
             if let Some(proof) = &self.hub_proof {
                 w.write_tlv(HUB_PROOF, proof);
             }
+            if !self.line_proofs.is_empty() {
+                let shown = self.line_proofs.len().min(LINE_PROOFS_MAX);
+                w.write_tlv(LINE_PROOFS, self.line_proofs[..shown].as_flattened());
+            }
         });
         w.finish()
     }
@@ -285,6 +298,7 @@ impl LinkHello {
         let mut direct_path = None;
         let mut channel_caps = 0;
         let mut hub_proof = None;
+        let mut line_proofs = Vec::new();
         let mut version = None;
         let mut cur = value;
         while !cur.is_empty() {
@@ -344,6 +358,11 @@ impl LinkHello {
                     }
                 },
                 HUB_PROOF => hub_proof = Some(Bytes::copy_from_slice(&cur[start..end])),
+                // What is wrong in it counts as no proof, and nobody is told.
+                LINE_PROOFS => {
+                    let (proofs, _) = cur[start..end].as_chunks::<32>();
+                    line_proofs = proofs.iter().take(LINE_PROOFS_MAX).copied().collect();
+                }
                 t if skippable(t) => {}
                 t => return Err(format!("unknown critical field {t:#x} in the link hello")),
             }
@@ -357,6 +376,7 @@ impl LinkHello {
                 direct_path,
                 channel_caps,
                 hub_proof,
+                line_proofs,
             }),
             Some(v) => Err(format!(
                 "the peer speaks link protocol version {v}; this device speaks version \
@@ -911,6 +931,7 @@ mod tests {
                 ],
                 channel_caps: 0,
                 hub_proof: Some(Bytes::from_static(&[9; 32])),
+                line_proofs: vec![[3; 32], [4; 32]],
             },
             LinkHello {
                 follows: vec!["/a/32=sync/x".parse().unwrap()],
@@ -1192,6 +1213,26 @@ mod tests {
             assert_eq!(t, LINK_VERDICT);
             assert_eq!(LinkVerdict::decode(&wire[start..end]).unwrap(), verdict);
         }
+    }
+
+    /// More proofs than a hello may have, or half a one, are passed over.
+    #[test]
+    fn a_hello_takes_four_proofs_of_a_line_at_most() {
+        for (octets, taken) in [(6 * 32, 4), (2 * 32 + 7, 2), (31, 0), (0, 0)] {
+            let mut w = TlvWriter::new();
+            w.write_tlv(LINK_VERSION, &[LINK_PROTOCOL_VERSION]);
+            w.write_tlv(LINE_PROOFS, &vec![5; octets]);
+            let hello = LinkHello::decode(&w.finish()).unwrap();
+            assert_eq!(hello.line_proofs, vec![[5; 32]; taken]);
+        }
+        let many = LinkHello {
+            line_proofs: vec![[6; 32]; 9],
+            ..LinkHello::default()
+        };
+        let wire = many.encode();
+        let (_, start, end) = split_tlv(&wire).unwrap();
+        let hello = LinkHello::decode(&wire[start..end]).unwrap();
+        assert_eq!(hello.line_proofs.len(), LINE_PROOFS_MAX);
     }
 
     #[test]

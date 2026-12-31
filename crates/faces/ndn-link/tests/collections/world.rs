@@ -137,8 +137,12 @@ impl World {
     }
 
     pub async fn device_with(&self, person: &str, label: &'static str, setup: Setup) -> Dev {
+        self.device_of(&n(person), label, setup).await
+    }
+
+    async fn device_of(&self, person: &Name, label: &'static str, setup: Setup) -> Dev {
         let dir = Arc::new(tempfile::tempdir().unwrap());
-        let p = self.p(person);
+        let p = &self.0[person];
         let own = async || {
             let k = Arc::new(Keyring::new());
             p.put_in(&k).await;
@@ -250,6 +254,7 @@ struct Trust {
     keyring: Arc<Keyring>,
     certs: Arc<CertCache>,
     own: Bytes,
+    world: World,
 }
 
 impl LinkTrust for Trust {
@@ -258,6 +263,12 @@ impl LinkTrust for Trust {
     }
     fn own_chain(&self) -> Vec<Bytes> {
         vec![self.own.clone()]
+    }
+    fn kept_versions(&self, namespace: &Name) -> Vec<Bytes> {
+        let held = self.keyring.held(namespace).map_or(0, |c| c.version());
+        let person = self.world.0.get(namespace);
+        let all = person.into_iter().flat_map(|p| p.versions().cloned());
+        all.take(held as usize).collect()
     }
     fn known_certificate(&self, name: &Name) -> Option<Certificate> {
         self.certs.get_valid(name)
@@ -621,6 +632,7 @@ impl Dev {
                     keyring: Arc::clone(&kept.forwarder),
                     certs: Arc::clone(&kept.certs),
                     own: own.unwrap().1.clone(),
+                    world: world.clone(),
                 }),
                 faces: Arc::new(Faces {
                     engine: EngineFaces(engine.clone()),
@@ -798,6 +810,22 @@ impl Dev {
         self.recovers_so_far(lost, knows, remembers, false).await
     }
 
+    /// Its person recovers on an empty computer that is at its address since: that knows nobody, and
+    /// nothing but its own trust context.
+    pub async fn recovers_on_an_empty_one(self, label: &'static str, lost: &[&str]) -> Dev {
+        let of = &self.world.0[&self.kept.person];
+        let person = of.recovered(label, lost, false).await;
+        let (world, name) = (self.world.with(person.clone()), person.ns.clone());
+        let there = Setup {
+            at: Some(self.addr),
+            ..Setup::default()
+        };
+        self.stop().await;
+        let dev = world.device_of(&name, label, there).await;
+        dev.serves_its_context().await;
+        dev
+    }
+
     /// The same, `halfway` with the first of the two versions alone.
     pub async fn recovers_so_far(
         self,
@@ -847,7 +875,7 @@ impl Dev {
         dev
     }
 
-    async fn serves_its_context(&self) {
+    pub async fn serves_its_context(&self) {
         let person = &self.world.0[&self.kept.person];
         let versions: BTreeMap<Name, Bytes> = (person.versions())
             .map(|w| {
@@ -891,11 +919,25 @@ impl Dev {
         self.hears_up_to(person, 3).await;
     }
 
-    pub async fn hears_up_to(&self, person: &str, last: u64) {
+    /// As a host's refresh does: it walks to the newest version, and takes them in after.
+    pub async fn hears_of_all(&self, person: &str) {
+        let news = self.news_of(person, 2..=3).await;
+        for news in news {
+            self.takes(person, &news).await;
+        }
+        self.policy.refresh().await.unwrap();
+    }
+
+    async fn news_of(
+        &self,
+        person: &str,
+        versions: std::ops::RangeInclusive<u64>,
+    ) -> Vec<ndn_packet::Data> {
+        let mut all = Vec::new();
         let held = ndn_packet::Data::decode(self.world.p(person).context.clone()).unwrap();
         let c = held.name.components();
         let of = Name::from_components(c[..c.len() - 1].iter().cloned());
-        for v in 2..=last {
+        for v in versions {
             let mut news = None;
             until("the news come", LONG, async || {
                 let mut asks = self.engine.app_consumer(self.cancel.child_token());
@@ -905,11 +947,23 @@ impl Dev {
                 news.is_some()
             })
             .await;
-            let news = news.unwrap();
-            for keyring in [&self.kept.keyring, &self.kept.forwarder] {
-                let held = keyring.held(&n(person)).unwrap();
-                let (now, _) = ndn_cert::open_context_update(&held, &news).await.unwrap();
-                keyring.adopt_update_from(&held, Arc::new(now)).unwrap();
+            all.extend(news);
+        }
+        all
+    }
+
+    async fn takes(&self, person: &str, news: &ndn_packet::Data) {
+        for keyring in [&self.kept.keyring, &self.kept.forwarder] {
+            let held = keyring.held(&n(person)).unwrap();
+            let (now, _) = ndn_cert::open_context_update(&held, news).await.unwrap();
+            keyring.adopt_update_from(&held, Arc::new(now)).unwrap();
+        }
+    }
+
+    pub async fn hears_up_to(&self, person: &str, last: u64) {
+        for v in 2..=last {
+            for news in self.news_of(person, v..=v).await {
+                self.takes(person, &news).await;
             }
         }
         self.policy.refresh().await.unwrap();

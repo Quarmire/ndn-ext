@@ -3,12 +3,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use ndn_face_quic::{LinkEndpoint, LinkHello, LinkKey, LinkTransportConfig};
 use ndn_link::Introductions;
 use ndn_packet::Name;
 use ndn_policy::PolicyId;
+use ndn_security::Ed25519Signer;
 use tokio::time::sleep;
 
-use super::world::{Dev, LONG, Setup, World, until};
+use super::people::n;
+use super::world::{Dev, LONG, Setup, World, keyword, until};
 use super::{Role, SOON, lets_in};
 
 /// An offer to whoever comes, of nothing.
@@ -335,4 +338,117 @@ async fn wy12_a_new_code_works_once_he_has_heard() {
             tablet.gets(&bob.write(of, "his").await, LONG).await;
         }
     }
+}
+
+/// She recovers on an empty computer at the tablet's old address, which knows nobody. Bob, who knew
+/// only the tablet, hears of it there, though his hello says nothing of him; and so does her own
+/// desktop. Over that link they read the versions and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn w1k_who_knew_only_the_lost_computer_hears_of_the_recovery() {
+    for hers in [false, true] {
+        let w = World::new().await;
+        let (tablet, dev) = if hers {
+            let tablet = w.device("/alice", "tablet").await;
+            let desktop = w.device("/alice", "desktop").await;
+            desktop.dial(&tablet).await;
+            until("remembered", LONG, async || desktop.remembers(tablet.key)).await;
+            (tablet, desktop)
+        } else {
+            let (tablet, bob, _p) = before(&w, true).await;
+            (tablet, bob)
+        };
+        let old = tablet.key;
+        let new = (tablet.recovers_on_an_empty_one("tablet", &["laptop"])).await;
+        assert_ne!(new.key, old);
+        let of = n("/alice/32=trust-context");
+        {
+            let who = if hers {
+                "her desktop is there"
+            } else {
+                "Bob is there"
+            };
+            until(who, LONG, async || new.linked(dev.key)).await;
+            let link = new.links.report().links;
+            let link = link.iter().find(|l| l.key == Some(dev.key)).unwrap();
+            assert_eq!(link.device, None);
+            let reads = async |name: Name| dev.ask(new.key, &name).await.is_ok();
+            until("the first version", LONG, async || {
+                reads(of.clone().append_version(1)).await
+            })
+            .await;
+            for shut in ["32=stood/x", "32=cut/x", "32=sync/x"] {
+                let name =
+                    shut.split('/')
+                        .fold(of.clone(), |name, c| match c.strip_prefix("32=") {
+                            Some(word) => name.append_component(keyword(word)),
+                            None => name.append(c),
+                        });
+                assert!(!reads(name.clone()).await, "{name}");
+            }
+            // Nothing is asked of them.
+            let asked = dev.interests_over_links();
+            let more = of.clone().append_version(99);
+            assert!(new.ask(dev.key, &more).await.is_err());
+            assert_eq!(dev.interests_over_links(), asked);
+            dev.hears_of_all("/alice").await;
+            until("known by its new key", LONG, async || {
+                dev.remembers(new.key)
+            })
+            .await;
+        }
+    }
+}
+
+/// The new computer has a code open while Bob, who knows it by now, dials with his name: it knows
+/// nobody of his and gives him a link for joiners. Once it holds his context that link, which has
+/// carried nothing, ends, and he is judged by what holds then.
+#[tokio::test(flavor = "multi_thread")]
+async fn w1k_a_link_for_joiners_ends_once_its_person_is_known() {
+    let w = World::new().await;
+    let (tablet, bob, _p) = before(&w, true).await;
+    let new = (tablet.recovers_on_an_empty_one("tablet", &["laptop"])).await;
+    until("there", LONG, async || new.linked(bob.key)).await;
+    new.links.set_introductions(Arc::new(Anybody));
+    bob.hears_of_all("/alice").await;
+    until("linked by his name", LONG, async || {
+        bob.remembers(new.key) && new.linked(bob.key)
+    })
+    .await;
+    let first = new.face(bob.key);
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(new.face(bob.key), first, "it stays");
+    new.knows("/bob").await;
+    until("it ends", SOON, async || new.face(bob.key) != first).await;
+}
+
+/// A device's hello shows, beside its certificates, that it knows its own person's trust context,
+/// and differently on each connection, so that what one hears of it is good nowhere else.
+#[tokio::test(flavor = "multi_thread")]
+async fn w1k_a_hello_shows_the_line_of_its_own_person() {
+    let w = World::new().await;
+    let tablet = w.device("/alice", "tablet").await;
+    let at = "127.0.0.1:0".parse().unwrap();
+    let signer = Ed25519Signer::from_seed(&[77; 32], n("/x"));
+    let key = LinkKey::from_signer(Arc::new(signer)).unwrap();
+    let (of, transport) = (key.fingerprint(), LinkTransportConfig::default());
+    let there = LinkEndpoint::bind(at, Arc::new(key), &transport, true).unwrap();
+    let addr = there.local_addr().unwrap();
+    let hears = async || {
+        let hear = async {
+            let mut hs = there.accept().await.unwrap().handshake().await.unwrap();
+            hs.exchange_hello(&LinkHello::default(), SOON)
+                .await
+                .unwrap()
+        };
+        let dial = (tablet.links).dial_by_key(of, None, vec![addr], SOON, Vec::new());
+        tokio::join!(hear, dial).0
+    };
+    let (one, another) = (hears().await, hears().await);
+    assert_eq!(one.certificates, another.certificates);
+    assert!(!one.line_proofs.is_empty());
+    assert!(
+        one.line_proofs
+            .iter()
+            .all(|p| !another.line_proofs.contains(p))
+    );
 }

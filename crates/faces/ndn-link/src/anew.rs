@@ -77,9 +77,13 @@ impl Links {
         at: SocketAddr,
     ) -> Answered {
         let judge = self.judge();
-        let person = (judge.person_of(&record.device))
-            .filter(|p| judge.own_role_in(p).is_none())
-            .filter(|p| !self.introductions.shared_with(p).is_empty());
+        // This device's own person too: it may be the one device it knows of theirs.
+        let own = (judge.own_key.as_ref()).and_then(|key| self.trust.keyring().held_for(key));
+        let own = own.map(|ctx| ctx.namespace().clone());
+        let person = (judge.person_of(&record.device)).filter(|p| {
+            own.as_ref() == Some(p)
+                || (judge.own_role_in(p).is_none() && !self.introductions.shared_with(p).is_empty())
+        });
         let Some(person) = person else {
             return Answered::Nobody;
         };
@@ -125,6 +129,11 @@ impl Links {
     pub(crate) fn end_asked(&self, (news, id): (LinkHandle, PeerId)) {
         self.forget_asked(id);
         news.close(CloseReason::Idle, "this device looked for news here");
+    }
+
+    /// The person whose device the dial `id` asks for.
+    pub(crate) fn asked_for(&self, id: PeerId) -> Option<Name> {
+        self.asked.lock().get(&id).map(|a| a.person.clone())
     }
 
     fn forget_asked(&self, id: PeerId) {

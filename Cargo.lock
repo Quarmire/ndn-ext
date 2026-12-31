@@ -3383,6 +3383,7 @@ dependencies = [
  "bytes",
  "futures",
  "getrandom 0.2.17",
+ "hmac 0.13.0",
  "ndn-access",
  "ndn-app",
  "ndn-cert",

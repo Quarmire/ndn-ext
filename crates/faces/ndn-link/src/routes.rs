@@ -67,6 +67,8 @@ pub(crate) fn routes_for(
                 cost: 0,
             }];
         }
+        // Nothing is asked of who only reads.
+        Some(Enrollment::News(..)) if admitted.reads_only => return Vec::new(),
         // Behind every other route of the namespace: the link answers for its
         // trust context alone, and refuses the rest at once.
         Some(Enrollment::News(ns, _)) => {
@@ -401,6 +403,7 @@ mod tests {
             follows: Vec::new(),
             ca: Vec::new(),
             end: std::sync::Arc::default(),
+            reads_only: false,
         }
     }
 
@@ -713,6 +716,12 @@ mod tests {
             narrow.grant = Some(grant(&["/bob"]));
             assert!(routes_for(&peers, &narrow, false, None).is_empty());
         }
+        // Nor does one over which the other device reads the versions, else others' news were asked of it.
+        let news = Enrollment::News(n("/bob"), None);
+        let mut reads = admitted(None, None, Some(news));
+        assert_eq!(routes_for(&peers, &reads, false, None).len(), 1);
+        reads.reads_only = true;
+        assert!(routes_for(&peers, &reads, false, None).is_empty());
     }
 
     /// A full link whose peer says it follows space groups gets exactly those

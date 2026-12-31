@@ -21,7 +21,8 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::admission::{
-    Admitted, Enrollment, Identity, Judge, device_of, hello_chain, list, own_memberships,
+    Admitted, Enrollment, Identity, Judge, decode_certificate, device_of, hello_chain, list,
+    own_memberships,
 };
 use crate::asleep::{RelayService, Sleepers};
 use crate::candidates::CandidateSource;
@@ -32,6 +33,7 @@ use crate::grants::Grants;
 use crate::host::{FaceSink, LinkTrust, PathCandidate, PathSource};
 use crate::introduce::Introductions;
 use crate::joined::{CollectionPaths, JoinedRoutes, JoinedSet};
+use crate::line_proof::Side;
 use crate::peer::{LinkMode, LinkReliability, PeerId, PeerSpec, Peers};
 use crate::policy::{Backoff, ENROLLMENT_IDLE, MESSAGE_DEADLINE, NEWS_LIFE};
 use crate::presence::{DirectOptions, MemberEntry, Present};
@@ -178,6 +180,8 @@ pub struct Links {
     /// What a proof is checked against while no code is open here.
     #[cfg(feature = "pairing")]
     pub(crate) no_hub_secret: [u8; 16],
+    /// The trust contexts' versions kept here, as proofs are made of them.
+    pub(crate) lines: crate::line_proof::Lines,
     /// The peers a code's dial added whose link was closed to be made again
     /// because this device came to hold their namespace: the party that
     /// answers the redial must show a certificate of it
@@ -258,6 +262,7 @@ impl Links {
             pairing_codes: Mutex::new(None),
             followed_groups: Mutex::new(Vec::new()),
             introduced: Mutex::new(HashMap::new()),
+            lines: Default::default(),
             first_contacts: Mutex::new(HashMap::new()),
             #[cfg(feature = "collections")]
             asked: Mutex::default(),
@@ -878,6 +883,8 @@ impl Links {
             followed_groups: &self.followed_groups,
             memory: self.memory.get().map(Arc::as_ref),
             own_key: self.key.current().ok().map(|k| k.key_name().clone()),
+            lines: &self.lines,
+            news_need_proof: crate::policy::NEWS_NEED_PROOF,
         }
     }
 
@@ -1014,9 +1021,13 @@ impl Links {
         // on the link made again once this device holds its namespace. So is
         // whoever answers with another key than a device had.
         #[cfg(feature = "collections")]
-        let asks = matches!(origin, Origin::Dialed(id) if self.asked.lock().contains_key(&id));
+        let asked_for = match origin {
+            Origin::Dialed(id) => self.asked_for(id),
+            _ => None,
+        };
         #[cfg(not(feature = "collections"))]
-        let asks = false;
+        let asked_for: Option<Name> = None;
+        let asks = asked_for.is_some();
         // A server is told who dials it once it has proved its code.
         #[cfg(feature = "pairing")]
         let hub_proof = match origin {
@@ -1056,10 +1067,22 @@ impl Links {
                 return Err(NotLinked::refused_here(CloseReason::Protocol, detail));
             }
         };
+        // Whoever looks for news of a person shows that it knows their trust context: this device's
+        // own, or that of who is asked for. A device that asks to be let in again shows nothing, nor
+        // does one that was cut off: the news alone wouldn't let it in.
+        let side = match origin {
+            Origin::Dialed(_) | Origin::Direct(_) => Side::Dials,
+            Origin::Accepted => Side::Listens,
+        };
+        let proofs_of = |person: &Name| {
+            let trust = self.trust.as_ref();
+            self.lines.proofs(trust, person, side, &channel)
+        };
         let (ours, shown, told) = if enrolling {
             (
                 LinkHello {
                     direct_path: session,
+                    line_proofs: asked_for.as_ref().map(proofs_of).unwrap_or_default(),
                     hub_proof,
                     ..LinkHello::default()
                 },
@@ -1083,9 +1106,14 @@ impl Links {
             let told = relay
                 .and_then(|id| self.peers.get(id))
                 .and_then(|p| self.judge().told_follows(&p));
+            let certificates = hello_chain(self.trust.as_ref());
+            let own = self.judge().own_devices();
+            let own = own.first().filter(|_| !certificates.is_empty());
+            let own = own.map(|device| self.judge().namespace_of(device));
             (
                 LinkHello {
-                    certificates: hello_chain(self.trust.as_ref()),
+                    certificates,
+                    line_proofs: own.as_ref().map(proofs_of).unwrap_or_default(),
                     memberships,
                     follows: told.clone().unwrap_or_default(),
                     direct_path: session,
@@ -1474,6 +1502,12 @@ impl Links {
             enrolling: enrolling.clone(),
             news: match &admitted.enrollment {
                 Some(Enrollment::News(ns, _)) => Some(ns.clone()),
+                _ => None,
+            },
+            stranger: match &admitted.enrollment {
+                Some(Enrollment::Introduction(_)) => (theirs.certificates.first())
+                    .and_then(decode_certificate)
+                    .map(|cert| (*cert.name).clone()),
                 _ => None,
             },
             path: LinkPath {

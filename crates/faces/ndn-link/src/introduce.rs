@@ -613,6 +613,7 @@ impl Links {
             follows: Vec::new(),
             ca: Vec::new(),
             end: Arc::default(),
+            reads_only: false,
         })
     }
 

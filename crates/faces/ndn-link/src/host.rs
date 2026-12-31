@@ -69,6 +69,14 @@ pub trait LinkTrust: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The versions kept here of the trust context of `namespace`, whole signed packets. What a hello
+    /// shows, and is checked against, so that who looks for the namespace's person hears of a
+    /// recovery (ndn-link.md §5.11). None, the default: this device shows and checks nothing. Read
+    /// once for each version held.
+    fn kept_versions(&self, _namespace: &Name) -> Vec<Bytes> {
+        Vec::new()
+    }
+
     /// A certificate this device already has — one it serves, or one it
     /// validated and cached — by name (a key name picks the newest valid
     /// one). Never fetched: a peer's chain is validated before its link is

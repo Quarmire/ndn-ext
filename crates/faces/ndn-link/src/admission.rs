@@ -30,6 +30,7 @@ use crate::departures::{Departures, departing};
 use crate::grants::{Grant, GrantOutcome, Grants, is_data_ask};
 use crate::host::{LinkTrust, OwnMembership};
 use crate::introduce::Introductions;
+use crate::line_proof::{Lines, Side};
 use crate::peer::{PeerId, Peers};
 use crate::policy::{
     DATA_ASKS, ENROLLMENT_ANSWERS, ENROLLMENT_INTERESTS, MAX_CHAIN, NEWS_INTERESTS,
@@ -333,6 +334,9 @@ pub(crate) struct Admitted {
     /// What closes the link from its own scope once the reason it was admitted for is gone
     /// (an enrollment link at this device's CA, §8.1): bound to the link once it is up.
     pub(crate) end: Arc<LinkEnd>,
+    /// A link for a trust context's news whose peer said nothing of itself but that it knows that
+    /// context: it reads the versions there are, and nothing is taken from it.
+    pub(crate) reads_only: bool,
 }
 
 impl Admitted {
@@ -364,6 +368,7 @@ impl Admitted {
             follows: Vec::new(),
             ca: Vec::new(),
             end: Arc::default(),
+            reads_only: false,
         }
     }
 }
@@ -426,6 +431,32 @@ impl Admitted {
     }
 }
 
+/// What a peer showed of itself on one connection, and which side of it the peer is.
+struct Shown<'a> {
+    key: &'a PeerKey,
+    hello: &'a LinkHello,
+    channel: &'a ChannelBinding,
+    by: Side,
+}
+
+/// This device's trust data as it was at an earlier version of a trust context.
+struct Then(Arc<Keyring>);
+
+impl LinkTrust for Then {
+    fn keyring(&self) -> &Arc<Keyring> {
+        &self.0
+    }
+    fn own_chain(&self) -> Vec<Bytes> {
+        Vec::new()
+    }
+    fn known_certificate(&self, _: &Name) -> Option<Certificate> {
+        None
+    }
+    fn known_certificate_of_key(&self, _: &KeyFingerprint) -> Option<Certificate> {
+        None
+    }
+}
+
 /// The admission rules over the host's trust data and peers.
 pub(crate) struct Judge<'a> {
     pub(crate) trust: &'a dyn LinkTrust,
@@ -467,6 +498,10 @@ pub(crate) struct Judge<'a> {
     /// The name of the key this device links with, whether or not a certificate
     /// of it holds.
     pub(crate) own_key: Option<Name>,
+    /// The trust contexts' versions kept here, as proofs are made of them.
+    pub(crate) lines: &'a Lines,
+    /// [`NEWS_NEED_PROOF`](crate::policy::NEWS_NEED_PROOF).
+    pub(crate) news_need_proof: bool,
 }
 
 impl Judge<'_> {
@@ -1357,6 +1392,15 @@ impl Judge<'_> {
             let introductions = dialed.is_none().then(|| self.open_introductions());
             Admitted::for_news(fingerprint, peer, ns, introductions.flatten())
         };
+        let shown = Shown {
+            key,
+            hello,
+            channel,
+            by: match dialed {
+                Some(_) => Side::Listens,
+                None => Side::Dials,
+            },
+        };
         let proven = match self.identify(key, hello, channel).await {
             Err(refusal)
                 if refusal.detail.is(code::ISSUER_REVOKED)
@@ -1364,7 +1408,10 @@ impl Judge<'_> {
                     || refusal.detail.is(code::ROOT_COLLIDES) =>
             {
                 let ns = self.news_of(hello, &fingerprint, dialed, dialed);
-                return ns.map(|ns| for_news(dialed, ns)).ok_or(refusal);
+                return match ns {
+                    Some(ns) if self.may_have_news(&ns, &shown).await => Ok(for_news(dialed, ns)),
+                    _ => Err(refusal),
+                };
             }
             proven => proven?,
         };
@@ -1401,8 +1448,27 @@ impl Judge<'_> {
             && !listed
             && !hello.certificates.is_empty()
             && let Some(ns) = self.news_of(hello, &fingerprint, None, dialed)
+            && self.may_have_news(&ns, &shown).await
         {
             return Ok(for_news(None, ns));
+        }
+        let bare = dialed.is_none() && hello.certificates.is_empty();
+        // Who dialled in, says nothing of itself and shows that it knows this person's trust context
+        // looks for the device that was here before a recovery. It asks for no certificate: then it
+        // would show nothing.
+        if unproven
+            && bare
+            && !listed
+            && let Some(own) = self.proves_own_line(&shown)
+        {
+            let known = self.news_of(hello, &fingerprint, peer, dialed);
+            return Ok(match known {
+                Some(ns) => for_news(peer, ns),
+                None => Admitted {
+                    reads_only: true,
+                    ..Admitted::for_news(fingerprint, None, own, None)
+                },
+            });
         }
         // An entry with its key links a device without a certificate. One this device dialled,
         // of a person who recovered, was cut off: with the entry's routes the Interests for the
@@ -1448,13 +1514,21 @@ impl Judge<'_> {
             Some(admitted) => admitted,
             None => match decide_known(self, fingerprint, identities, peer, dialed, may_ask) {
                 Err(refusal) if unproven => {
-                    let bare = dialed.is_none() && hello.certificates.is_empty();
                     let known = self.news_of(hello, &fingerprint, peer, dialed);
-                    let ns = known.or_else(|| {
-                        self.cut_off()
-                            .filter(|_| bare && peer.is_none() && revoked.is_none())
-                    });
-                    return ns.map(|ns| for_news(peer, ns)).ok_or(refusal);
+                    if let Some(ns) = known
+                        && self.may_have_news(&ns, &shown).await
+                    {
+                        return Ok(for_news(peer, ns));
+                    }
+                    // Without a certificate it may be a new computer that recovers through this one,
+                    // and knows no version: it may read them.
+                    let ns = self.cut_off();
+                    let ns = ns.filter(|_| bare && peer.is_none() && revoked.is_none());
+                    let admitted = |ns| Admitted {
+                        reads_only: self.news_need_proof,
+                        ..for_news(peer, ns)
+                    };
+                    return ns.map(admitted).ok_or(refusal);
                 }
                 Err(refusal) if refusal.reason == CloseReason::NotServed => {
                     let of = |ns: &Name| {
@@ -1488,6 +1562,69 @@ impl Judge<'_> {
             admitted.ca = ca.into_iter().filter(of_held).collect();
         }
         Ok(admitted)
+    }
+
+    /// The namespace of this device's own person, if `shown` proves to know its trust context.
+    fn proves_own_line(&self, shown: &Shown<'_>) -> Option<Name> {
+        let own = self.own_devices().first().map(|d| self.namespace_of(d))?;
+        self.proves(&own, shown).then_some(own)
+    }
+
+    fn proves(&self, ns: &Name, shown: &Shown<'_>) -> bool {
+        let proofs = &shown.hello.line_proofs;
+        (self.lines).proves(self.trust, ns, shown.by, shown.channel, proofs)
+    }
+
+    /// Whether who showed a certificate of `ns` that doesn't hold may have the news of it: anybody
+    /// can make one up. Nobody is asked for more until [`NEWS_NEED_PROOF`] is set.
+    ///
+    /// [`NEWS_NEED_PROOF`]: crate::policy::NEWS_NEED_PROOF
+    async fn may_have_news(&self, ns: &Name, shown: &Shown<'_>) -> bool {
+        !self.news_need_proof
+            || shown.hello.certificates.is_empty()
+            || self.proves(ns, shown)
+            // Boxed: rarely needed, and it would make every decision's future that much larger.
+            || Box::pin(self.held_once(ns, shown)).await
+    }
+
+    /// Whether the certificate in `shown` holds by a version of `ns` kept here: that of a device
+    /// from before a recovery.
+    async fn held_once(&self, ns: &Name, shown: &Shown<'_>) -> bool {
+        let kept = self.trust.kept_versions(ns);
+        let kept: Vec<Data> = (kept.into_iter())
+            .filter_map(|w| Data::decode(w).ok())
+            .collect();
+        let mut genesis = None;
+        for data in &kept {
+            if let Ok(first) = ndn_security::self_certifying::Genesis::open_stored(data).await {
+                genesis = Some(first);
+                break;
+            }
+        }
+        for data in &kept {
+            let Ok((ctx, _)) = SignedTrustContext::open_signed(data).await else {
+                continue;
+            };
+            let keyring = Arc::new(Keyring::new());
+            let ctx = Arc::new(ctx);
+            let held = match &genesis {
+                Some(first) => keyring.adopt_genesis(first, ctx).is_ok(),
+                None => keyring.adopt(ctx).is_ok(),
+            };
+            let then = Then(keyring);
+            let judge = Judge {
+                trust: &then,
+                pairing_codes: None,
+                introductions: None,
+                own_key: None,
+                ..*self
+            };
+            let proven = judge.identify(shown.key, shown.hello, shown.channel).await;
+            if held && proven.is_ok_and(|p| p.identities.iter().any(|id| id.namespace == *ns)) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether `ctx` revokes each certificate known of `key` in its namespace, or an
@@ -1985,6 +2122,41 @@ impl Judge<'_> {
                     ..Admission::default()
                 }
             }
+            Some(Enrollment::News(ns, _)) if admitted.reads_only => {
+                let context = rdr_prefix(ns);
+                let pointer = rdr_metadata_name(ns);
+                // The versions, each by its name, and which is the newest: no list, no sync group.
+                let readable = move |name: &Name| {
+                    let after = name.components().get(context.len());
+                    let version = after.is_some_and(|c| c.as_version().is_some());
+                    name.has_prefix(&pointer) || (name.has_prefix(&context) && version)
+                };
+                Admission {
+                    verdict: LinkVerdict::default(),
+                    scope: Some(LinkScope {
+                        receives: Carries::Interests,
+                        sends: Carries::Answers,
+                        names: Box::new(readable),
+                        rate: NEWS_INTERESTS,
+                        bandwidth: None,
+                        rated: Vec::new(),
+                        interests: None,
+                        answered: None,
+                        shared: None,
+                        answers_in: None,
+                        interests_in: None,
+                        counts: None,
+                        narrowing: None,
+                        explain: format!(
+                            "the device with key {} says nothing of itself, so its link carries the \
+                             versions of the trust context of {ns} to it and nothing else; it links \
+                             fully once it knows this device by them",
+                            admitted.fingerprint
+                        ),
+                    }),
+                    ..Admission::default()
+                }
+            }
             Some(Enrollment::News(ns, introductions)) => {
                 let introduced = introductions.clone();
                 let context = rdr_prefix(ns);
@@ -2220,6 +2392,7 @@ fn decide_known(
         follows: Vec::new(),
         ca: Vec::new(),
         end: Arc::default(),
+        reads_only: false,
     };
 
     if let Some(p) = &config {
@@ -2635,6 +2808,7 @@ fn serve(
                         follows: Vec::new(),
                         ca: Vec::new(),
                         end: Arc::default(),
+                        reads_only: false,
                     });
                 }
                 GrantOutcome::No(Some(detail)) => {
@@ -2689,6 +2863,7 @@ fn serve(
         follows: Vec::new(),
         ca: Vec::new(),
         end: Arc::default(),
+        reads_only: false,
     };
     for (i, (id, quota)) in served.into_iter().enumerate() {
         admitted.identities.push(id);
@@ -2811,7 +2986,7 @@ pub(crate) async fn own_memberships(
 }
 
 /// A certificate Data wire, decoded.
-fn decode_certificate(wire: &Bytes) -> Option<Certificate> {
+pub(crate) fn decode_certificate(wire: &Bytes) -> Option<Certificate> {
     decode_with_data(wire).ok().map(|(_, cert)| cert)
 }
 
@@ -3481,6 +3656,8 @@ mod tests {
         >,
         followed_groups: parking_lot::Mutex<Vec<Name>>,
         own_key: Option<Name>,
+        lines: Lines,
+        news_need_proof: bool,
     }
 
     impl World {
@@ -3499,6 +3676,8 @@ mod tests {
                 first_contacts: Default::default(),
                 followed_groups: Default::default(),
                 own_key: None,
+                lines: Lines::default(),
+                news_need_proof: false,
             }
         }
 
@@ -3518,6 +3697,8 @@ mod tests {
                 followed_groups: &self.followed_groups,
                 memory: None,
                 own_key: self.own_key.clone(),
+                lines: &self.lines,
+                news_need_proof: self.news_need_proof,
             }
         }
     }
@@ -4425,6 +4606,7 @@ mod tests {
             follows: Vec::new(),
             ca: Vec::new(),
             end: Arc::default(),
+            reads_only: false,
         };
         assert!(!judge.admission_for(&unidentified).channel.carry);
     }
@@ -5735,6 +5917,231 @@ mod tests {
             ),
             "{refused:?}"
         );
+    }
+
+    /// A device's trust data, and the versions it keeps.
+    struct Keeps(Box<dyn LinkTrust>, Vec<Bytes>);
+
+    impl LinkTrust for Keeps {
+        fn keyring(&self) -> &Arc<Keyring> {
+            self.0.keyring()
+        }
+        fn own_chain(&self) -> Vec<Bytes> {
+            self.0.own_chain()
+        }
+        fn own_ca_keys(&self) -> Vec<OwnMembership> {
+            self.0.own_ca_keys()
+        }
+        fn kept_versions(&self, namespace: &Name) -> Vec<Bytes> {
+            let of = |w: &&Bytes| {
+                let data = Data::decode((*w).clone()).unwrap();
+                data.name.has_prefix(namespace)
+            };
+            self.1.iter().filter(of).cloned().collect()
+        }
+        fn known_certificate(&self, name: &Name) -> Option<Certificate> {
+            self.0.known_certificate(name)
+        }
+        fn known_certificate_of_key(&self, fingerprint: &KeyFingerprint) -> Option<Certificate> {
+            self.0.known_certificate_of_key(fingerprint)
+        }
+    }
+
+    impl Namespace {
+        /// `ctx`, a version of its trust context, signed by its root, which has the seed `seed`.
+        fn signed(&self, ctx: SignedTrustContext, seed: u8) -> Bytes {
+            let name = self.name.clone().append("KEY").append("root");
+            let root = Ed25519Signer::from_seed(&[seed; 32], name);
+            ctx.sign_into_data(&root).unwrap().raw().clone()
+        }
+    }
+
+    impl World {
+        fn keeping(mut self, versions: Vec<Bytes>) -> Self {
+            let none = Bare(Arc::new(Keyring::new()), None, Vec::new());
+            let trust = std::mem::replace(&mut self.trust, Box::new(none));
+            self.trust = Box::new(Keeps(trust, versions));
+            self
+        }
+    }
+
+    /// The proof of the version `packet`, made as ndn-link.md §5.11 says.
+    fn line_proof(packet: &[u8], label: &[u8], channel: &ChannelBinding) -> [u8; 32] {
+        use hmac::{Hmac, KeyInit, Mac};
+        use sha2::{Digest, Sha256};
+        let key = Sha256::digest([b"ndn-link line key\0", packet].concat());
+        let mut mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
+        mac.update(&[label, &channel[..]].concat());
+        mac.finalize().into_bytes().into()
+    }
+
+    const DIALS: &[u8] = b"ndn-link line proof, dialer\0";
+    const LISTENS: &[u8] = b"ndn-link line proof, listener\0";
+
+    /// Who says nothing of itself but that it knows this person's trust context reads its versions,
+    /// whether or not devices may ask again. A proof of another connection, of the other side or
+    /// of another context is none, and nobody is told. Without one all is as it was, and a key that
+    /// is revoked gets nothing by it.
+    #[tokio::test]
+    async fn who_shows_that_they_know_the_line_reads_the_versions() {
+        let a = namespace("/a", 10).await;
+        let version = a.signed(a.context(), 10);
+        let (bobs, _) = namespace("/b", 50)
+            .await
+            .device("member", "phone", 51)
+            .await;
+        let codes = Codes::open(&[]);
+        let world = ca_device_with(Arc::clone(&codes)).await;
+        let world = world.keeping(vec![version.clone()]);
+        let judge = world.judge();
+        let link = async |key: &PeerKey, line_proofs: Vec<[u8; 32]>| {
+            let hello = LinkHello {
+                line_proofs,
+                ..LinkHello::default()
+            };
+            judge.decide(key, &hello, &CH, None).await
+        };
+        let good = line_proof(&version, DIALS, &CH);
+        let none = [
+            Vec::new(),
+            vec![[7; 32]],
+            vec![line_proof(&version, DIALS, &[1; 32])],
+            vec![line_proof(&version, LISTENS, &CH)],
+            vec![line_proof(b"another", DIALS, &CH)],
+        ];
+        for again in [false, true] {
+            codes
+                .again
+                .store(again, std::sync::atomic::Ordering::Relaxed);
+            let admitted = link(&bobs, vec![[7; 32], good]).await;
+            let admitted = admitted.unwrap_or_else(|e| panic!("{}", e.detail.text));
+            assert_eq!(admitted.enrollment, Some(Enrollment::News(n("/a"), None)));
+            let scope = judge.scoped_admission(&admitted).scope.unwrap();
+            assert_eq!(
+                (scope.receives, scope.sends),
+                (Carries::Interests, Carries::Answers)
+            );
+            let of = rdr_prefix(&n("/a"));
+            for read in [of.clone().append_version(1), rdr_metadata_name(&n("/a"))] {
+                assert!((scope.names)(&read), "{read}");
+            }
+            let word = |w: &'static str| {
+                let word = ndn_packet::NameComponent::keyword(Bytes::from_static(w.as_bytes()));
+                of.clone().append_component(word)
+            };
+            for shut in [
+                of.clone(),
+                word("stood"),
+                word("sync"),
+                word("cut"),
+                n("/a/CA/NEW"),
+            ] {
+                assert!(!(scope.names)(&shut), "{shut}");
+            }
+            for proofs in &none {
+                match link(&bobs, proofs.clone()).await {
+                    Ok(asks) => {
+                        assert!(again && matches!(asks.enrollment, Some(Enrollment::Relay(..))))
+                    }
+                    Err(e) => assert!(!again && e.reason == CloseReason::Unrecognized),
+                }
+            }
+        }
+    }
+
+    /// A key known as revoked gets nothing by knowing the line.
+    #[tokio::test]
+    async fn a_revoked_key_reads_nothing_by_a_proof() {
+        let a = namespace("/a", 10).await;
+        let (thief, chain) = a.device("member", "phone", 23).await;
+        let (_, own) = a.device("admin", "laptop", 20).await;
+        let known = Certificate::decode(&Data::decode(chain[0].clone()).unwrap()).unwrap();
+        for revoked in [true, false] {
+            let mut ctx = a.context();
+            if revoked {
+                ctx = ctx.with_revocation(n("/a/member/phone/KEY/k"));
+            }
+            let version = a.signed(ctx, 10);
+            let ctx = Arc::new(
+                SignedTrustContext::open_signed(&Data::decode(version.clone()).unwrap())
+                    .await
+                    .unwrap()
+                    .0,
+            );
+            let keyring = Arc::new(Keyring::new());
+            keyring.adopt(ctx).unwrap();
+            let trust = Bare(keyring, Some(known.clone()), own.clone());
+            let world = World::new(trust, Vec::new(), ServePolicy::Own);
+            let world = world.keeping(vec![version.clone()]);
+            let hello = LinkHello {
+                line_proofs: vec![line_proof(&version, DIALS, &CH)],
+                ..LinkHello::default()
+            };
+            let decided = world.judge().decide(&thief, &hello, &CH, None).await;
+            assert_eq!(decided.is_err(), revoked);
+        }
+    }
+
+    /// Once news need a proof: a made-up certificate gets none, whoever dialled; one with a proof
+    /// does, that of the side that shows it; and so does a device's own from before the recovery.
+    /// A new computer that shows nothing reads the versions of one that is cut off.
+    #[tokio::test]
+    async fn news_that_need_a_proof_are_for_nobody_with_a_made_up_certificate() {
+        let a = namespace("/a", 10).await;
+        let (_, own) = a.device("admin", "laptop", 20).await;
+        let (tablet, before) = a.device("member", "tablet", 21).await;
+        let other = namespace("/a", 70).await;
+        let (stranger, made_up) = other.device("member", "tablet", 71).await;
+        let first = a.signed(a.context(), 10);
+        let after = a
+            .context()
+            .with_revocation(n("/a/CA/KEY/ca"))
+            .with_version(2);
+        let second = a.signed(after, 10);
+        let now = Data::decode(second.clone()).unwrap();
+        let world = async |own: Vec<Bytes>, needs| {
+            let ctx = SignedTrustContext::open_signed(&now).await.unwrap().0;
+            let keyring = Arc::new(Keyring::new());
+            keyring.adopt(Arc::new(ctx)).unwrap();
+            let peers = vec![PeerSpec {
+                remembered: true,
+                ..spec(None, Some("/a/member/tablet"))
+            }];
+            let world = World::new(Bare(keyring, None, own), peers, ServePolicy::Own);
+            let mut world = world.keeping(vec![first.clone(), second.clone()]);
+            world.news_need_proof = needs;
+            world
+        };
+        let is_news = |decided: Result<Admitted, Refusal>| {
+            decided.is_ok_and(|a| a.enrollment == Some(Enrollment::News(n("/a"), None)))
+        };
+        for needs in [false, true] {
+            let world = world(own.clone(), needs).await;
+            let judge = world.judge();
+            for (dialed, mine, theirs) in
+                [(None, DIALS, LISTENS), (Some(PeerId(0)), LISTENS, DIALS)]
+            {
+                let link = async |key: &PeerKey, chain: &[Bytes], label: Option<&[u8]>| {
+                    let hello = LinkHello {
+                        line_proofs: (label.iter())
+                            .map(|label| line_proof(&first, label, &CH))
+                            .collect(),
+                        ..hello(chain.to_vec())
+                    };
+                    is_news(judge.decide(key, &hello, &CH, dialed).await)
+                };
+                assert_eq!(link(&stranger, &made_up, None).await, !needs);
+                assert_eq!(link(&stranger, &made_up, Some(theirs)).await, !needs);
+                assert!(link(&stranger, &made_up, Some(mine)).await);
+                assert!(link(&tablet, &before, None).await, "{needs}, {dialed:?}");
+            }
+        }
+        let mut cut_off = world(Vec::new(), true).await;
+        cut_off.own_key = Some(n("/a/node/hub/KEY/1"));
+        let (judge, bare) = (cut_off.judge(), hello(Vec::new()));
+        let new = judge.decide(&stranger, &bare, &CH, None).await;
+        let new = new.unwrap_or_else(|e| panic!("{}", e.detail.text));
+        assert!(new.reads_only && is_news(Ok(new)));
     }
 
     /// R28: an enrollment link a CA device whose role may not relay admitted while a code was

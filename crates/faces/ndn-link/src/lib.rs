@@ -356,6 +356,7 @@ mod introduce;
 mod joined;
 #[cfg(feature = "collections")]
 mod known;
+mod line_proof;
 mod links;
 mod memory;
 mod netwatch;

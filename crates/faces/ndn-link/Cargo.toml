@@ -23,8 +23,9 @@ tokio-util    = { workspace = true, features = ["rt"] }
 parking_lot   = "0.12"
 # Punch sessions are random.
 getrandom     = { workspace = true }
-# The value a punch's memberships are bound to.
+# The value a punch's memberships are bound to; the proofs of a trust context.
 sha2          = { workspace = true }
+hmac          = "0.13"
 # What the library reports or refuses in words: `LinkDetail`, `link_code`.
 ndn-mgmt-wire = { workspace = true }
 # `EngineFaces`: the FaceSink over an ndn-rs forwarder engine; a namespace

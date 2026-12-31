@@ -176,6 +176,8 @@ struct LiveLink {
     /// The namespace whose news alone the link carries
     /// ([`Enrollment::News`](crate::admission::Enrollment)).
     news: Option<Name>,
+    /// On an introduction link, the certificate its peer showed, which nobody held here vouches for.
+    stranger: Option<Name>,
     /// Its paths: at most one of each kind (the one-link rule applies per
     /// kind).
     paths: Vec<LivePath>,
@@ -255,6 +257,8 @@ pub(crate) struct Registration {
     pub(crate) enrolling: Vec<Name>,
     /// The namespace whose news alone it carries.
     pub(crate) news: Option<Name>,
+    /// On an introduction link, the certificate its peer showed.
+    pub(crate) stranger: Option<Name>,
     pub(crate) path: LinkPath,
     /// The grant that admitted the link, when no policy did.
     pub(crate) grant: Option<Grant>,
@@ -418,6 +422,7 @@ impl LinkTable {
                     told: link.told,
                     enrolling: link.enrolling,
                     news: link.news,
+                    stranger: link.stranger,
                     paths: vec![new],
                 },
             );
@@ -1036,13 +1041,20 @@ impl LinkTable {
     }
 
     /// A version of `ns` was adopted, or this device's CA lets devices ask
-    /// again: close each link for its news, and mark its peer to be dialled
+    /// again: close each link for its news, and each introduction link whose peer showed a
+    /// certificate of `ns`, which wasn't held here then, and which introduced nobody; and mark its peer to be dialled
     /// again, so that the devices judge each other by that. The other device dials again where it dialled.
     pub(crate) fn relink_news(&self, ns: &Name) {
-        self.relink_where(|link, _| {
-            (link.news.as_ref() == Some(ns)).then(|| {
-                format!("this device judges those of {ns} by something new; it links again by it")
-            })
+        self.relink_where(|link, path| {
+            // One that carried something may be in the middle of its introduction.
+            let theirs = |cert: &Name| cert.has_prefix(ns) && path.path.handle.scope_unused();
+            (link.news.as_ref() == Some(ns) || link.stranger.as_ref().is_some_and(theirs)).then(
+                || {
+                    format!(
+                        "this device judges those of {ns} by something new; it links again by it"
+                    )
+                },
+            )
         });
     }
 
@@ -1503,6 +1515,7 @@ mod tests {
                 told: None,
                 enrolling: Vec::new(),
                 news: None,
+                stranger: None,
                 path: LinkPath {
                     face,
                     handle: ours.handle,

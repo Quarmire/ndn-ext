@@ -115,6 +115,11 @@ pub const NEWS_INTERESTS: RateLimit = RateLimit {
     burst: 2 * MAX_CATCH_UP_MISSES as u32 + 32,
     per_sec: 4,
 };
+/// Whether a certificate that doesn't hold gets the news of its namespace only from who also shows
+/// that they know its trust context, or by a version kept here that the certificate holds by
+/// (ndn-link.md §8.11). Not yet: what was released until 2026-12-30 shows nothing. To be set with the
+/// release that brings the first app with collections.
+pub const NEWS_NEED_PROOF: bool = false;
 /// Links for a namespace's news that others dialled, at once: a stranger may
 /// ask for one, so they take no enrollment's place…
 pub const NEWS_LINKS_MAX: usize = 8;
