@@ -120,6 +120,11 @@ pub const NEWS_INTERESTS: RateLimit = RateLimit {
 /// (ndn-link.md §8.11). Not yet: what was released until 2026-12-30 shows nothing. To be set with the
 /// release that brings the first app with collections.
 pub const NEWS_NEED_PROOF: bool = false;
+/// Once it is set, a certificate that a version kept here may make good is looked at once in this
+/// time from one address, at most: anybody can make one up, and each costs reading and checking.
+pub const OLD_CERTIFICATE_PAUSE: Duration = Duration::from_secs(1);
+/// From how many addresses one is looked at within [`OLD_CERTIFICATE_PAUSE`].
+pub const OLD_CERTIFICATES_AT_ONCE: usize = 16;
 /// Links for a namespace's news that others dialled, at once: a stranger may
 /// ask for one, so they take no enrollment's place…
 pub const NEWS_LINKS_MAX: usize = 8;

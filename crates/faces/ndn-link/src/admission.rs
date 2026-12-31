@@ -500,6 +500,8 @@ pub(crate) struct Judge<'a> {
     pub(crate) own_key: Option<Name>,
     /// The trust contexts' versions kept here, as proofs are made of them.
     pub(crate) lines: &'a Lines,
+    /// Where what is judged came from; unspecified where that isn't known (a punch).
+    pub(crate) from: std::net::IpAddr,
     /// [`NEWS_NEED_PROOF`](crate::policy::NEWS_NEED_PROOF).
     pub(crate) news_need_proof: bool,
 }
@@ -1582,49 +1584,52 @@ impl Judge<'_> {
     async fn may_have_news(&self, ns: &Name, shown: &Shown<'_>) -> bool {
         !self.news_need_proof
             || shown.hello.certificates.is_empty()
+            // Two sides may have no version of it in common: then neither could show anything.
+            || matches!(self_certifying_digest(ns), Ok(None))
             || self.proves(ns, shown)
             // Boxed: rarely needed, and it would make every decision's future that much larger.
             || Box::pin(self.held_once(ns, shown)).await
     }
 
     /// Whether the certificate in `shown` holds by a version of `ns` kept here: that of a device
-    /// from before a recovery.
+    /// from before a recovery. One version is tried ([`Lines::may_hold_by`]), and where one may do,
+    /// not for whoever dials in again and again ([`Lines::looks`]).
     async fn held_once(&self, ns: &Name, shown: &Shown<'_>) -> bool {
-        let kept = self.trust.kept_versions(ns);
-        let kept: Vec<Data> = (kept.into_iter())
-            .filter_map(|w| Data::decode(w).ok())
-            .collect();
-        let mut genesis = None;
-        for data in &kept {
-            if let Ok(first) = ndn_security::self_certifying::Genesis::open_stored(data).await {
-                genesis = Some(first);
-                break;
-            }
+        let Some((leaf, issuers)) = shown.hello.certificates.split_first() else {
+            return false;
+        };
+        let Ok((leaf_data, leaf)) = decode_with_data(leaf) else {
+            return false;
+        };
+        let read = issuers.iter().take(MAX_CHAIN);
+        let read: Vec<_> = read.filter_map(decode_certificate).collect();
+        if leaf.public_key != shown.key.ndn_public_key() {
+            return false;
         }
-        for data in &kept {
-            let Ok((ctx, _)) = SignedTrustContext::open_signed(data).await else {
-                continue;
-            };
-            let keyring = Arc::new(Keyring::new());
-            let ctx = Arc::new(ctx);
-            let held = match &genesis {
-                Some(first) => keyring.adopt_genesis(first, ctx).is_ok(),
-                None => keyring.adopt(ctx).is_ok(),
-            };
-            let then = Then(keyring);
-            let judge = Judge {
-                trust: &then,
-                pairing_codes: None,
-                introductions: None,
-                own_key: None,
-                ..*self
-            };
-            let proven = judge.identify(shown.key, shown.hello, shown.channel).await;
-            if held && proven.is_ok_and(|p| p.identities.iter().any(|id| id.namespace == *ns)) {
-                return true;
-            }
+        let Some(version) = self.lines.may_hold_by(self.trust, ns, &leaf, &read) else {
+            return false;
+        };
+        // No stranger brought about a link that this device dialled.
+        let dialled_here = shown.by == Side::Listens;
+        if !dialled_here && !self.lines.looks(self.from, std::time::Instant::now()) {
+            return false;
         }
-        false
+        let Ok((version, _)) = SignedTrustContext::open_signed(&version).await else {
+            return false;
+        };
+        let Ok(keyring) = Keyring::of_claim(Arc::new(version)) else {
+            return false;
+        };
+        let then = Then(Arc::new(keyring));
+        let judge = Judge {
+            trust: &then,
+            pairing_codes: None,
+            introductions: None,
+            own_key: None,
+            ..*self
+        };
+        let held = judge.identify_chain(&leaf_data, &leaf, issuers).await;
+        matches!(held, Ok(Identified::Device(id)) if id.namespace == *ns)
     }
 
     /// Whether `ctx` revokes each certificate known of `key` in its namespace, or an
@@ -3658,6 +3663,8 @@ mod tests {
         own_key: Option<Name>,
         lines: Lines,
         news_need_proof: bool,
+        /// Each judge is asked from another address.
+        judges: std::sync::atomic::AtomicU32,
     }
 
     impl World {
@@ -3678,6 +3685,7 @@ mod tests {
                 own_key: None,
                 lines: Lines::default(),
                 news_need_proof: false,
+                judges: Default::default(),
             }
         }
 
@@ -3699,6 +3707,11 @@ mod tests {
                 own_key: self.own_key.clone(),
                 lines: &self.lines,
                 news_need_proof: self.news_need_proof,
+                from: std::net::Ipv4Addr::from(
+                    self.judges
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                )
+                .into(),
             }
         }
     }
@@ -6082,30 +6095,62 @@ mod tests {
         }
     }
 
+    /// The person whose first root has the seed `seed`: a name that proves its key.
+    fn person(seed: u8) -> String {
+        let root = Ed25519Signer::from_seed(&[seed; 32], Name::root()).public_key_bytes();
+        ndn_security::self_certifying::self_certifying_name(&root).to_string()
+    }
+
+    /// The two sides hold no version in common, so none can show that it knows the other's. Where
+    /// the name doesn't prove its key that may happen to anybody, and the news come without a
+    /// proof; where it does, everybody has the first version, and they don't.
+    #[tokio::test]
+    async fn a_name_that_proves_no_key_needs_no_proof_for_the_news() {
+        for (name, gets) in [("/home/bob".to_owned(), true), (person(10), false)] {
+            let (held, new) = (namespace(&name, 10).await, namespace(&name, 70).await);
+            let (_, own) = held.device("admin", "laptop", 20).await;
+            let (tablet, chain) = new.device("member", "tablet", 71).await;
+            let keyring = Keyring::of_claim(Arc::new(held.context())).unwrap();
+            let world = Bare(Arc::new(keyring), None, own);
+            let world = World::new(world, Vec::new(), ServePolicy::Own);
+            let mut world = world.keeping(vec![held.signed(held.context(), 10)]);
+            world.news_need_proof = true;
+            let theirs = new.signed(new.context().with_version(9), 70);
+            let hello = LinkHello {
+                line_proofs: vec![line_proof(&theirs, DIALS, &CH)],
+                ..hello(chain)
+            };
+            let decided = world.judge().decide(&tablet, &hello, &CH, None).await;
+            let news = Some(Enrollment::News(n(&name), None));
+            assert_eq!(decided.is_ok_and(|a| a.enrollment == news), gets, "{name}");
+        }
+    }
+
     /// Once news need a proof: a made-up certificate gets none, whoever dialled; one with a proof
     /// does, that of the side that shows it; and so does a device's own from before the recovery.
     /// A new computer that shows nothing reads the versions of one that is cut off.
     #[tokio::test]
     async fn news_that_need_a_proof_are_for_nobody_with_a_made_up_certificate() {
-        let a = namespace("/a", 10).await;
+        let p = person(10);
+        let at = |rest: &str| n(&format!("{p}{rest}"));
+        let a = namespace(&p, 10).await;
         let (_, own) = a.device("admin", "laptop", 20).await;
         let (tablet, before) = a.device("member", "tablet", 21).await;
-        let other = namespace("/a", 70).await;
+        let other = namespace(&p, 70).await;
         let (stranger, made_up) = other.device("member", "tablet", 71).await;
         let first = a.signed(a.context(), 10);
         let after = a
             .context()
-            .with_revocation(n("/a/CA/KEY/ca"))
+            .with_revocation(at("/CA/KEY/ca"))
             .with_version(2);
         let second = a.signed(after, 10);
         let now = Data::decode(second.clone()).unwrap();
         let world = async |own: Vec<Bytes>, needs| {
             let ctx = SignedTrustContext::open_signed(&now).await.unwrap().0;
-            let keyring = Arc::new(Keyring::new());
-            keyring.adopt(Arc::new(ctx)).unwrap();
+            let keyring = Arc::new(Keyring::of_claim(Arc::new(ctx)).unwrap());
             let peers = vec![PeerSpec {
                 remembered: true,
-                ..spec(None, Some("/a/member/tablet"))
+                ..spec(None, Some(&format!("{p}/member/tablet")))
             }];
             let world = World::new(Bare(keyring, None, own), peers, ServePolicy::Own);
             let mut world = world.keeping(vec![first.clone(), second.clone()]);
@@ -6113,11 +6158,10 @@ mod tests {
             world
         };
         let is_news = |decided: Result<Admitted, Refusal>| {
-            decided.is_ok_and(|a| a.enrollment == Some(Enrollment::News(n("/a"), None)))
+            decided.is_ok_and(|a| a.enrollment == Some(Enrollment::News(at(""), None)))
         };
         for needs in [false, true] {
             let world = world(own.clone(), needs).await;
-            let judge = world.judge();
             for (dialed, mine, theirs) in
                 [(None, DIALS, LISTENS), (Some(PeerId(0)), LISTENS, DIALS)]
             {
@@ -6128,7 +6172,7 @@ mod tests {
                             .collect(),
                         ..hello(chain.to_vec())
                     };
-                    is_news(judge.decide(key, &hello, &CH, dialed).await)
+                    is_news(world.judge().decide(key, &hello, &CH, dialed).await)
                 };
                 assert_eq!(link(&stranger, &made_up, None).await, !needs);
                 assert_eq!(link(&stranger, &made_up, Some(theirs)).await, !needs);
@@ -6137,11 +6181,107 @@ mod tests {
             }
         }
         let mut cut_off = world(Vec::new(), true).await;
-        cut_off.own_key = Some(n("/a/node/hub/KEY/1"));
+        cut_off.own_key = Some(at("/node/hub/KEY/1"));
         let (judge, bare) = (cut_off.judge(), hello(Vec::new()));
         let new = judge.decide(&stranger, &bare, &CH, None).await;
         let new = new.unwrap_or_else(|e| panic!("{}", e.detail.text));
         assert!(new.reads_only && is_news(Ok(new)));
+    }
+
+    /// Once news need a proof, a device that shows none gets them by its old certificate: also one
+    /// from two recoveries ago, and not one removed for itself, unless a recovery ended who
+    /// certified it too. A made-up certificate in the same names gets none. Who asks again at once
+    /// isn't looked at.
+    #[tokio::test]
+    async fn an_old_certificate_gets_the_news_by_a_version_kept() {
+        let p = person(10);
+        let at = |rest: &str| n(&format!("{p}{rest}"));
+        let a = namespace(&p, 10).await;
+        let (_, own) = a.device("admin", "laptop", 20).await;
+        let (tablet, before) = a.device("member", "tablet", 21).await;
+        let other = namespace(&p, 70).await;
+        let (stranger, made_up) = other.device("member", "tablet", 71).await;
+        let (thief, thiefs) = a.device("member", "phone", 23).await;
+        let thiefs = Certificate::decode(&Data::decode(thiefs[0].clone()).unwrap()).unwrap();
+        let (removed, ca) = ("/member/tablet/KEY/k", "/CA/KEY/ca");
+        for (ends, gets) in [
+            (&[&[ca][..], &["/CA/KEY/2"]][..], true),
+            (&[&[removed]], false),
+            (&[&[removed], &[ca]], true),
+            (&[&["/member/phone/KEY/k"], &[ca]], true),
+        ] {
+            let version = |v: usize| {
+                let ended = ends[..v - 1].iter().copied().flatten();
+                let ctx = ended.fold(a.context(), |ctx, key| ctx.with_revocation(at(key)));
+                ctx.with_version(v as u64)
+            };
+            let newest = ends.len() + 1;
+            let kept = (1..=newest).map(|v| a.signed(version(v), 10)).collect();
+            let ctx = version(newest);
+            let keyring = Arc::new(Keyring::of_claim(Arc::new(ctx)).unwrap());
+            let world = World::new(
+                Bare(keyring, Some(thiefs.clone()), own.clone()),
+                Vec::new(),
+                ServePolicy::Own,
+            );
+            let mut world = world.keeping(kept);
+            world.news_need_proof = true;
+            let is_news = async |judge: &Judge<'_>, key: &PeerKey, chain: &[Bytes]| {
+                let decided = judge.decide(key, &hello(chain.to_vec()), &CH, None).await;
+                decided.is_ok_and(|a| a.enrollment == Some(Enrollment::News(at(""), None)))
+            };
+            let judge = world.judge();
+            assert_eq!(is_news(&judge, &tablet, &before).await, gets, "{ends:?}");
+            assert!(!is_news(&judge, &tablet, &before).await, "again at once");
+            assert!(!is_news(&world.judge(), &stranger, &made_up).await);
+            // A key known as a revoked one, with the tablet's certificate.
+            assert!(!is_news(&world.judge(), &thief, &before).await);
+            // With the real issuer beside it.
+            let mixed = [made_up[0].clone(), before[1].clone()];
+            assert!(!is_news(&world.judge(), &stranger, &mixed).await);
+        }
+    }
+
+    /// Strangers from many addresses take no old device's look away with certificates that no
+    /// version fits. With some that name the real issuers they do, but not where this device dialled.
+    #[tokio::test]
+    async fn strangers_keep_no_old_certificate_from_being_looked_at() {
+        let p = person(10);
+        let at = |rest: &str| n(&format!("{p}{rest}"));
+        let (a, other) = (namespace(&p, 10).await, namespace(&p, 70).await);
+        let (_, own) = a.device("admin", "laptop", 20).await;
+        let (tablet, before) = a.device("member", "tablet", 21).await;
+        let (stranger, made_up) = other.device("member", "tablet", 71).await;
+        let mut other_root = made_up.clone();
+        other_root[1] = before[0].clone();
+        let after = || {
+            let ended = a.context().with_revocation(at("/CA/KEY/ca"));
+            ended.with_version(2)
+        };
+        let keyring = Arc::new(Keyring::of_claim(Arc::new(after())).unwrap());
+        let peers = vec![PeerSpec {
+            remembered: true,
+            ..spec(None, Some(&format!("{p}/member/tablet")))
+        }];
+        let world = World::new(Bare(keyring, None, own), peers, ServePolicy::Own);
+        let mut world = world.keeping(vec![a.signed(a.context(), 10), a.signed(after(), 10)]);
+        world.news_need_proof = true;
+        let is_news = async |key: &PeerKey, chain: &[Bytes], dialed| {
+            let hello = hello(chain.to_vec());
+            let decided = world.judge().decide(key, &hello, &CH, dialed).await;
+            decided.is_ok_and(|a| a.enrollment == Some(Enrollment::News(at(""), None)))
+        };
+        let many = crate::policy::OLD_CERTIFICATES_AT_ONCE + 1;
+        for _ in 0..many {
+            assert!(!is_news(&stranger, &other_root, None).await);
+        }
+        assert!(is_news(&tablet, &before, None).await);
+        let mixed = [made_up[0].clone(), before[1].clone()];
+        for _ in 0..many {
+            assert!(!is_news(&stranger, &mixed, None).await);
+        }
+        assert!(!is_news(&tablet, &before, None).await);
+        assert!(is_news(&tablet, &before, Some(PeerId(0))).await);
     }
 
     /// R28: an enrollment link a CA device whose role may not relay admitted while a code was

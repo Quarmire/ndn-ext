@@ -52,7 +52,7 @@ impl Default for EnrollmentSlots {
 
 /// What counts as one address: of IPv6 the network, of which anybody in it has
 /// as many as he likes.
-fn source_of(address: IpAddr) -> IpAddr {
+pub(crate) fn source_of(address: IpAddr) -> IpAddr {
     match address.to_canonical() {
         IpAddr::V6(v6) => IpAddr::V6((v6.to_bits() >> 64 << 64).into()),
         v4 => v4,

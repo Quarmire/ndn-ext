@@ -885,6 +885,7 @@ impl Links {
             own_key: self.key.current().ok().map(|k| k.key_name().clone()),
             lines: &self.lines,
             news_need_proof: crate::policy::NEWS_NEED_PROOF,
+            from: std::net::Ipv4Addr::UNSPECIFIED.into(),
         }
     }
 
@@ -1194,7 +1195,10 @@ impl Links {
         let proved = by_code.as_mut().and_then(|half| half.admitted.take());
         #[cfg(not(feature = "pairing"))]
         let proved: Option<crate::admission::Admitted> = None;
-        let judge = self.judge();
+        let judge = Judge {
+            from: remote.ip(),
+            ..self.judge()
+        };
         let decided = match proved {
             Some(admitted) => Ok(admitted),
             None => judge.decide(hs.peer_key(), &theirs, &channel, dialed).await,
