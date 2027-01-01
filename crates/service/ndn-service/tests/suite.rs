@@ -10,9 +10,6 @@
 //! `mod` lines below, so those tests still compile only when the matching
 //! feature is enabled.
 
-#[cfg(feature = "issuance")]
-#[path = "abe_role_keys.rs"]
-mod abe_role_keys;
 #[path = "artifacts.rs"]
 mod artifacts;
 #[cfg(feature = "config")]
@@ -28,9 +25,6 @@ mod dynamic_policy;
 #[cfg(feature = "discovery")]
 #[path = "forwarding_hint_convention.rs"]
 mod forwarding_hint_convention;
-#[cfg(feature = "issuance")]
-#[path = "issuance_loop.rs"]
-mod issuance_loop;
 #[path = "key_distribution.rs"]
 mod key_distribution;
 #[path = "leaf_seal_interop.rs"]

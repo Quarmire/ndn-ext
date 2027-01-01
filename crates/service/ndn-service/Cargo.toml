@@ -12,10 +12,6 @@ autotests = false
 classification = "extension"
 
 [features]
-## The policy→issuance bridge: gate KP-ABE key issuance on the current
-## PolicyAuthority grant (`issue_decryption_key`). Off by default so the
-## authority/signed-policy core stays free of the ABE crypto dependency.
-issuance = ["dep:ndn-nacabe", "ndn-security/abe", "dep:ndn-foundation-types"]
 ## A production ProviderDirectory backed by ndn-discovery's ServiceDiscoveryProtocol
 ## (the Tier-1 DiscoveryCarrier's discovery seam). Off by default so the core
 ## stays free of the discovery machinery.
@@ -41,10 +37,6 @@ ndn-sealed-box   = { workspace = true }
 # HKDF-derived, scope-bound keyrings (ScopeKeyring::derive, SEC-19).
 hkdf             = "0.12"
 sha2             = "0.10"
-# KP-ABE key authority (issue_with_policy) for the policy→issuance bridge.
-ndn-nacabe       = { workspace = true, optional = true }
-# KGC params hash for ABE-by-role key distribution (the `issuance` feature).
-ndn-foundation-types = { workspace = true, optional = true, features = ["std"] }
 # ServiceDiscoveryProtocol-backed ProviderDirectory (the `discovery` feature).
 ndn-discovery    = { workspace = true, optional = true }
 # Declarative policy front-end (the `config` feature).
@@ -53,9 +45,6 @@ serde            = { workspace = true, optional = true, features = ["derive"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
-# End-to-end issuance-loop witness: master keys, content seal/open, recipient.
-ndn-nacabe = { workspace = true }
-ndn-foundation-types = { workspace = true, features = ["std"] }
 # Discovery-carrier witness: inner Tier-0 carrier + a macro-defined service.
 ndn-rpc = { workspace = true }
 ndn-service-macro = { workspace = true }

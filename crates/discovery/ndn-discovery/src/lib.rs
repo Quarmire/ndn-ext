@@ -3,17 +3,17 @@
 //! Re-exports the trait shapes from `ndn-discovery-core` and adds the
 //! native protocols:
 //!
-//! - [`autoconfig`] — NDN AutoConfig hub discovery (multicast + NDN-FCH)
 //! - [`probe`] — per-neighbor liveness probe
-//! - `ether_nd` — Ethernet wrapper around [`probe`]
-//! - [`service_discovery`] — NDNSD-style announce + browse with
-//!   optional body encryption
+//! - `ether_nd` — legacy Ethernet wrapper around [`probe`] (superseded for `ndn-agent` by bearer-native `ndn-face::l2` / `ndn-nan`)
+//! - [`service_discovery`] — legacy NDNSD-style announce + browse (superseded for `ndn-agent` by trust-context-scoped discovery & `/localhop` encrypted beacons)
+//!
+//! Note: `autoconfig` (NFD multicast + HTTP NDN-FCH) was retired out of `ndn-workspace` into
+//! `../ndn-workspace-archive/retired-stopgaps/ndn-discovery-autoconfig`.
 
 #![allow(missing_docs)]
 
 pub use ndn_discovery_core::{backoff, context, mac_addr, neighbor, no_discovery, protocol, scope};
 
-pub mod autoconfig;
 pub mod composite;
 pub mod config;
 #[cfg(all(feature = "ether-nd", target_os = "linux"))]
@@ -26,7 +26,6 @@ pub mod service_discovery;
 pub mod strategy;
 pub mod wire;
 
-pub use autoconfig::{AutoConfigDiscovery, build_hub_data, build_hub_discovery_interest};
 pub use composite::CompositeDiscovery;
 pub use config::{
     DigestSigner, DigestVerifier, DiscoveryConfig, DiscoveryProfile, DiscoveryScope,

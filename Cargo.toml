@@ -14,8 +14,6 @@ members = [
     "crates/service/ndn-service",
     "crates/service/ndn-rpc",
     "crates/service/ndn-radio-node",
-    "crates/service/ndn-nacabe",
-    "crates/service/ndnsf-rs",
     "crates/service/ndn-lease",
     "crates/streams/ndn-stream-session",
     "crates/faces/ndn-face-serial",
@@ -58,8 +56,6 @@ default-members = [
     "crates/service/ndn-service",
     "crates/service/ndn-rpc",
     "crates/service/ndn-radio-node",
-    "crates/service/ndn-nacabe",
-    "crates/service/ndnsf-rs",
     "crates/service/ndn-lease",
     "crates/streams/ndn-stream-session",
     "crates/faces/ndn-face-serial",
@@ -175,8 +171,6 @@ ndn-compute   = { path = "crates/compute/ndn-compute" }
 ndn-service-core = { path = "crates/service/ndn-service-core" }
 ndn-service-macro = { path = "crates/service/ndn-service-macro" }
 ndn-rpc       = { path = "crates/service/ndn-rpc" }
-ndn-nacabe    = { path = "crates/service/ndn-nacabe" }
-ndnsf-rs      = { path = "crates/service/ndnsf-rs" }
 ndn-lease     = { path = "crates/service/ndn-lease" }
 ndn-stream-session = { path = "crates/streams/ndn-stream-session" }
 ndn-ratelimit = { path = "crates/ratelimit/ndn-ratelimit" }
