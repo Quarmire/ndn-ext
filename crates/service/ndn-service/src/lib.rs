@@ -67,7 +67,6 @@ pub mod config;
 #[cfg(feature = "config")]
 pub use config::{ConfigError, ReloadReport, load_policy_toml, reload};
 
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
