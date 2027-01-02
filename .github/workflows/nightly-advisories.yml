@@ -34,7 +34,7 @@ jobs:
         with: { path: ndn-ext }
       # pinned sibling; bump deliberately when adopting newer ndn-rs (see workspace STATE.md)
       - uses: actions/checkout@v4
-        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: 5f435c5cf8c7689cd1370823a7e0722ee94bf2b9, path: ndn-rs }
+        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: 32aefe1c5c1d3e3df5c6f79aaf3c1547d7123815, path: ndn-rs }
       # pinned sibling; bump deliberately when adopting newer ndn-radio-drivers (see workspace STATE.md)
       - uses: actions/checkout@v4
         with: { repository: "${{ github.repository_owner }}/ndn-radio-drivers", ref: 75944cb6d276bb2a47ae0062afa499fa8f1fc781, path: ndn-radio-drivers }
